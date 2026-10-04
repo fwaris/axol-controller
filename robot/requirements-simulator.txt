@@ -1,0 +1,2 @@
+# Development simulator only. The real robot reuses its installed SDK environment.
+websockets==15.0.1

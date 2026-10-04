@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="Domain.fs" />
+    <Compile Include="Protocol.fs" />
+    <Compile Include="Runtime.fs" />
+    <Compile Include="ConnectionSettings.fs" />
+    <Compile Include="RobotSession.fs" />
+    <Compile Include="ManagedConnection.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="SSH.NET" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../../robot/adapter.py" LogicalName="Axol.Robot.adapter.py" />
+    <EmbeddedResource Include="../../robot/session.py" LogicalName="Axol.Robot.session.py" />
+  </ItemGroup>
+</Project>

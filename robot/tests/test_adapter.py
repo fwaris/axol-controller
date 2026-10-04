@@ -1,0 +1,175 @@
+import asyncio
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+from contextlib import contextmanager
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from adapter import Controller, Motion, Simulator, serve_controller
+from session import idle_payloads
+import session
+
+
+class ControllerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.now = 10.0
+        self.driver = Simulator()
+        self.core = Controller(self.driver, lambda: self.now)
+        self.generation = self.core.claim()
+        self.sequence = 0
+
+    async def send(self, kind, **fields):
+        self.sequence += 1
+        payload = dict(version=1, kind=kind, generation=self.generation,
+                       sequence=self.sequence, epoch=self.core.epoch)
+        payload.update(fields)
+        return await self.core.handle(payload)
+
+    async def arm_and_move(self):
+        self.assertTrue((await self.send("arm", neutral=True))["ok"])
+        self.assertTrue((await self.send("sample", deadman=True, forward=.2, left=0, counterclockwise=0))["ok"])
+        self.core.tick()
+
+    async def test_connect_never_enables_motors(self):
+        self.assertFalse(self.driver.enabled)
+        self.assertFalse(self.core.armed)
+
+    async def test_second_client_cannot_claim(self):
+        self.assertIsNone(self.core.claim())
+        self.assertEqual(self.generation, self.core.generation)
+
+    async def test_deadman_and_limits_are_enforced(self):
+        await self.send("arm", neutral=True)
+        reply = await self.send("sample", deadman=False, forward=.2, left=0, counterclockwise=0)
+        self.assertFalse(reply["ok"])
+        self.assertFalse(self.core.armed)
+
+    async def test_diagonal_and_nan_rejected(self):
+        for forward, left in ((.2, .2), (float("nan"), 0)):
+            await self.send("arm", neutral=True)
+            self.assertFalse((await self.send("sample", deadman=True, forward=forward, left=left, counterclockwise=0))["ok"])
+            self.assertEqual(Motion(), self.core.motion)
+
+    async def test_timeout_invalidates_old_epoch_before_delayed_renewal(self):
+        await self.arm_and_move()
+        old_epoch = self.core.epoch
+        self.now += .151
+        reply = await self.send("sample", epoch=old_epoch, deadman=True, forward=.2, left=0, counterclockwise=0)
+        self.assertFalse(reply["ok"])
+        self.assertFalse(self.core.armed)
+        self.assertEqual(Motion(), self.driver.requested)
+
+    async def test_status_does_not_renew_motion(self):
+        await self.arm_and_move()
+        self.now += .1
+        await self.send("status")
+        self.now += .051
+        self.core.tick()
+        self.assertFalse(self.core.armed)
+        self.assertTrue(self.driver.parked)
+
+    async def test_stop_and_reordered_motion(self):
+        await self.arm_and_move()
+        old_sequence = self.sequence
+        await self.send("stop")
+        reply = await self.send("sample", sequence=old_sequence, deadman=True, forward=.2, left=0, counterclockwise=0)
+        self.assertFalse(reply["ok"])
+        self.assertFalse(self.core.armed)
+
+    async def test_disconnect_and_new_generation_cannot_reuse_old_motion(self):
+        await self.arm_and_move()
+        self.core.release(self.generation)
+        new_generation = self.core.claim()
+        self.assertNotEqual(self.generation, new_generation)
+        self.assertFalse((await self.send("sample", deadman=True, forward=.2, left=0, counterclockwise=0))["ok"])
+        self.assertEqual(Motion(), self.driver.requested)
+
+    async def test_fault_remains_latched(self):
+        await self.arm_and_move()
+        self.driver.fault = "over-current"
+        self.core.tick()
+        self.driver.fault = None
+        self.assertFalse((await self.send("arm", neutral=True))["ok"])
+        self.assertEqual("over-current", self.core.fault)
+
+    async def test_non_neutral_arm_is_rejected(self):
+        self.assertFalse((await self.send("arm", neutral=False))["ok"])
+        self.assertFalse(self.driver.enabled)
+
+
+class SessionTests(unittest.TestCase):
+    def test_active_session_and_lockout_refused(self):
+        for operation, sessions in (({"running": True}, []),
+                                    ({"running": False, "lockout": "fault"}, []),
+                                    ({"running": False}, [{"status": "starting"}])):
+            with self.assertRaises(RuntimeError):
+                idle_payloads(operation, sessions)
+
+    def test_idle_service_accepted(self):
+        idle_payloads({"running": False, "lockout": None}, [{"status": "completed"}])
+
+    def exercise_session(self, active=True, idle_error=None, child_error=None):
+        @contextmanager
+        def fake_ownership():
+            yield 42
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state.json"
+            report = {"service": "active" if active else "inactive", "wheel_controllers": [],
+                      "interpreter": "/existing/sdk/python", "almond_home": "/existing/settings"}
+            child = MagicMock()
+            child.wait.return_value = 0
+            child.poll.return_value = 0
+            with patch.object(session, "STATE", state), \
+                 patch.object(session, "ownership", fake_ownership), \
+                 patch.object(session, "inspect_runtime", return_value=report), \
+                 patch.object(session, "check_idle", side_effect=idle_error) as idle, \
+                 patch.object(session, "command") as commands, \
+                 patch.object(session, "wheel_processes", return_value=[]), \
+                 patch.object(session.signal, "SIGHUP", 1, create=True), \
+                 patch.object(session.signal, "signal"), \
+                 patch.object(session.subprocess, "Popen", return_value=child, side_effect=child_error) as spawn:
+                args = MagicMock(port=8766)
+                if idle_error or child_error:
+                    with self.assertRaises(RuntimeError):
+                        session.run_session(args)
+                else:
+                    session.run_session(args)
+                self.assertFalse(state.exists())
+                return commands.call_args_list, idle.call_count, spawn.call_args
+
+    def test_active_service_is_restored_and_lock_inherited(self):
+        calls, idle_count, spawn = self.exercise_session()
+        self.assertEqual([("systemctl", "stop", "axol.service"), ("systemctl", "start", "axol.service")],
+                         [call.args for call in calls])
+        self.assertEqual(1, idle_count)
+        self.assertEqual((42,), spawn.kwargs["pass_fds"])
+        self.assertTrue(spawn.kwargs["start_new_session"])
+        self.assertEqual("/existing/settings", spawn.kwargs["env"]["ALMOND_HOME"])
+
+    def test_initially_inactive_service_remains_inactive(self):
+        calls, idle_count, _ = self.exercise_session(active=False)
+        self.assertEqual([], calls)
+        self.assertEqual(0, idle_count)
+
+    def test_idle_refusal_never_stops_service(self):
+        calls, _, spawn = self.exercise_session(idle_error=RuntimeError("active operation"))
+        self.assertEqual([], calls)
+        self.assertIsNone(spawn)
+
+    def test_adapter_start_failure_restores_service(self):
+        calls, _, _ = self.exercise_session(child_error=RuntimeError("spawn failure"))
+        self.assertEqual("start", calls[-1].args[1])
+
+    def test_recovery_refuses_a_live_rust_controller(self):
+        with patch.object(session, "wheel_processes", return_value=[123]), \
+             patch.object(session, "command") as commands:
+            with self.assertRaises(RuntimeError):
+                session.restore_saved_service()
+            commands.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

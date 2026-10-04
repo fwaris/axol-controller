@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+**/__pycache__/
+.venv/
+.idea/
+.vs/
+temp/
+TestResults/
+*.user
+*.log

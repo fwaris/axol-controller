@@ -1,0 +1,256 @@
+namespace Axol.Client.Tests
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Net
+open System.Net.Sockets
+open System.Threading.Tasks
+open Axol.Client
+open Xunit
+
+type SimulatorFixture(?replyDelay: float, ?enableDelay: float) =
+    let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+
+    let python =
+        Environment.GetEnvironmentVariable "AXOL_TEST_PYTHON"
+        |> Option.ofObj
+        |> Option.defaultValue (Path.Combine(root, ".venv/Scripts/python.exe"))
+
+    let listener = new TcpListener(IPAddress.Loopback, 0)
+    do listener.Start()
+    let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+    do listener.Stop()
+    let start = ProcessStartInfo(python)
+
+    do
+        start.ArgumentList.Add(Path.Combine(root, "robot/adapter.py"))
+        start.ArgumentList.Add "--simulate"
+        start.ArgumentList.Add "--port"
+        start.ArgumentList.Add(string port)
+        start.ArgumentList.Add "--simulation-reply-delay"
+        start.ArgumentList.Add(string (defaultArg replyDelay 0.0))
+        start.ArgumentList.Add "--simulation-enable-delay"
+        start.ArgumentList.Add(string (defaultArg enableDelay 0.0))
+        start.UseShellExecute <- false
+        start.CreateNoWindow <- true
+        start.RedirectStandardOutput <- true
+        start.RedirectStandardError <- true
+
+    let simulatorProcess =
+        Process.Start start
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> failwith "Simulator did not start")
+
+    do
+        let ready = simulatorProcess.StandardOutput.ReadLineAsync()
+
+        if
+            not (ready.Wait(TimeSpan.FromSeconds 5.0))
+            || (ready.Result
+                |> Option.ofObj
+                |> Option.forall (fun line -> not (line.StartsWith "READY")))
+        then
+            if not simulatorProcess.HasExited then
+                simulatorProcess.Kill true
+
+            failwith $"Simulator did not become ready: {simulatorProcess.StandardError.ReadToEnd()}"
+
+    member _.Endpoint = Uri $"ws://127.0.0.1:{port}/control"
+
+    member _.Terminate() =
+        if not simulatorProcess.HasExited then
+            simulatorProcess.Kill true
+
+        simulatorProcess.WaitForExit()
+
+    interface IDisposable with
+        member _.Dispose() =
+            if not simulatorProcess.HasExited then
+                simulatorProcess.Kill true
+
+            simulatorProcess.WaitForExit()
+            simulatorProcess.Dispose()
+
+module RuntimeTests =
+    let private feedUntil (runtime: ControllerRuntime) keys predicate =
+        task {
+            let elapsed = Stopwatch.StartNew()
+
+            while not (predicate runtime.Snapshot) && elapsed.Elapsed < TimeSpan.FromSeconds 3.0 do
+                runtime.SubmitInput
+                    { Keys = Set.ofList keys
+                      CanDrive = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                do! Task.Delay 20
+
+            Assert.True(predicate runtime.Snapshot, $"Condition timed out: {runtime.Snapshot}")
+        }
+
+    let private connected snapshot =
+        snapshot.Connection = ConnectionState.Connected
+
+    let private armed snapshot = snapshot.Robot |> Option.exists _.Armed
+
+    let private moving snapshot =
+        snapshot.Robot
+        |> Option.exists (fun robot -> robot.Armed && robot.Requested.Forward > 0.0)
+
+    let private connectAndArm (runtime: ControllerRuntime) (endpoint: Uri) =
+        task {
+            Assert.True(runtime.Connect endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+
+            runtime.SubmitInput
+                { Keys = Set.empty
+                  CanDrive = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            Assert.True(runtime.Arm() |> Result.isOk)
+            do! feedUntil runtime [] armed
+        }
+
+    [<Fact>]
+    let ``connecting does not enable wheels`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            Assert.False(runtime.Snapshot.Robot.Value.Enabled)
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``motion stops when the UI stops publishing even though the worker lives`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            do! connectAndArm runtime simulator.Endpoint
+            do! feedUntil runtime [ DriveKey.Deadman; DriveKey.Forward ] moving
+            do! Task.Delay 350
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            Assert.True(runtime.Snapshot.Robot.Value.Parked)
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``key release commands zero while preserving arm authority`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            do! connectAndArm runtime simulator.Endpoint
+            do! feedUntil runtime [ DriveKey.Deadman; DriveKey.Forward ] moving
+
+            do!
+                feedUntil runtime [] (fun state ->
+                    state.Robot
+                    |> Option.exists (fun robot -> robot.Armed && JellyMotion.isZero robot.Requested))
+
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``stop overrides held motion and held keys cannot rearm`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            do! connectAndArm runtime simulator.Endpoint
+            do! feedUntil runtime [ DriveKey.Deadman; DriveKey.Forward ] moving
+            runtime.Stop()
+
+            runtime.SubmitInput
+                { Keys = Set.ofList [ DriveKey.Deadman; DriveKey.Forward ]
+                  CanDrive = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            Assert.True(runtime.Arm() |> Result.isError)
+            do! Task.Delay 80
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``lost focus disarms and reconnect cannot resume motion`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            do! connectAndArm runtime simulator.Endpoint
+            do! feedUntil runtime [ DriveKey.Deadman; DriveKey.Forward ] moving
+
+            runtime.SubmitInput
+                { InputSnapshot.empty with
+                    CapturedAt = Stopwatch.GetTimestamp() }
+
+            do! Task.Delay 100
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            do! runtime.DisconnectAsync()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``losing the adapter closes authority`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            do! connectAndArm runtime simulator.Endpoint
+            do! feedUntil runtime [ DriveKey.Deadman; DriveKey.Forward ] moving
+            simulator.Terminate()
+            do! feedUntil runtime [] (fun state -> state.Connection = ConnectionState.Offline)
+            Assert.True(runtime.Snapshot.Robot.IsNone)
+        }
+
+    [<Fact>]
+    let ``competing client is rejected without replacing the first`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use first = new ControllerRuntime()
+            use second = new ControllerRuntime()
+            Assert.True(first.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil first [] connected
+            Assert.True(second.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil second [] (fun state -> state.Connection = ConnectionState.Offline)
+            Assert.True(connected first.Snapshot)
+            do! first.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``delayed replies disconnect rather than building a movement backlog`` () =
+        task {
+            use simulator = new SimulatorFixture(replyDelay = 0.25)
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            do! feedUntil runtime [] (fun state -> state.Connection = ConnectionState.Offline)
+            Assert.True(runtime.Snapshot.Error.IsSome)
+        }
+
+    [<Fact>]
+    let ``stop during a slow arm cannot be overwritten by its late acknowledgement`` () =
+        task {
+            use simulator = new SimulatorFixture(enableDelay = 0.25)
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+
+            runtime.SubmitInput
+                { Keys = Set.empty
+                  CanDrive = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            Assert.True(runtime.Arm() |> Result.isOk)
+            do! Task.Delay 60
+            runtime.Stop()
+            do! Task.Delay 350
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
+        }

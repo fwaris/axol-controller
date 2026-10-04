@@ -1,0 +1,289 @@
+namespace Axol.Client.Tests
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Net
+open System.Net.Sockets
+open System.Text.Json
+open System.Threading.Tasks
+open Axol.Client
+open Xunit
+
+type private SshFixture(?readyDelay: float) =
+    let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+
+    let directory =
+        Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString())
+
+    let python =
+        Environment.GetEnvironmentVariable "AXOL_TEST_PYTHON"
+        |> Option.ofObj
+        |> Option.defaultValue (Path.Combine(root, ".venv/Scripts/python.exe"))
+
+    let start = ProcessStartInfo(python)
+
+    do
+        start.ArgumentList.Add(Path.Combine(root, "robot/tests/ssh_fixture.py"))
+        start.ArgumentList.Add "--root"
+        start.ArgumentList.Add directory
+        start.ArgumentList.Add "--ready-delay"
+        start.ArgumentList.Add(string (defaultArg readyDelay 0.0))
+        start.UseShellExecute <- false
+        start.CreateNoWindow <- true
+        start.RedirectStandardOutput <- true
+        start.RedirectStandardError <- true
+
+    let server =
+        Process.Start start
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> failwith "SSH fixture failed to start")
+
+    let ready =
+        server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 10.0).GetAwaiter().GetResult()
+
+    let json =
+        JsonDocument.Parse(
+            ready
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> failwith (server.StandardError.ReadToEnd()))
+        )
+
+    let settings =
+        use port = new TcpListener(IPAddress.Loopback, 0)
+        port.Start()
+        let localPort = (port.LocalEndpoint :?> IPEndPoint).Port
+        port.Stop()
+
+        { ConnectionSettings.defaults with
+            Host = "127.0.0.1"
+            Username = "operator"
+            SshPort = json.RootElement.GetProperty("port").GetInt32()
+            RemotePort = json.RootElement.GetProperty("remote_port").GetInt32()
+            LocalPort = localPort
+            HostKey =
+                json.RootElement.GetProperty("fingerprint").GetString()
+                |> Option.ofObj
+                |> Option.defaultValue ""
+            SameSudoPassword = false
+            RememberPassword = false }
+
+    member _.Settings = settings
+    member _.Directory = directory
+
+    member _.Terminate() =
+        if not server.HasExited then
+            server.Kill true
+
+        server.WaitForExit()
+
+    member _.Events =
+        let path = Path.Combine(directory, "events.log")
+        if File.Exists path then File.ReadAllText path else ""
+
+    interface IDisposable with
+        member _.Dispose() =
+            json.Dispose()
+
+            if not server.HasExited then
+                server.Kill true
+
+            server.WaitForExit()
+            server.Dispose()
+
+module SshTests =
+    let private traceFactory (errors: System.Collections.Concurrent.ConcurrentQueue<string>) settings secrets progress =
+        let transport = SshRobotSession(settings, secrets, progress) :> IRobotSession
+
+        { new IRobotSession with
+            member _.StartAsync token =
+                task {
+                    try
+                        return! transport.StartAsync token
+                    with error ->
+                        errors.Enqueue(error.ToString())
+                        return raise error
+                }
+
+            member _.StopAsync() =
+                (task {
+                    try
+                        do! transport.StopAsync()
+                    with error ->
+                        errors.Enqueue(error.ToString())
+                        return raise error
+                }
+                :> Task)
+
+            member _.Completion = transport.Completion }
+
+    let private login =
+        LoginSecrets("dummy-ssh-test-password", "dummy-sudo-test-password")
+
+    let private waitFor predicate =
+        task {
+            let clock = Stopwatch.StartNew()
+
+            while not (predicate ()) && clock.Elapsed < TimeSpan.FromSeconds 15.0 do
+                do! Task.Delay 20
+
+            Assert.True(predicate (), "SSH fixture condition timed out")
+        }
+
+    [<Fact>]
+    let ``untrusted SSH key blocks password authentication and hardware startup`` () =
+        task {
+            use fixture = new SshFixture()
+            use runtime = new ControllerRuntime()
+
+            let connection =
+                ManagedConnection(
+                    runtime,
+                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+                    None
+                )
+
+            Assert.Equal(Ok(), connection.Connect({ fixture.Settings with HostKey = "" }, login))
+            do! waitFor (fun () -> connection.Snapshot.HostKey.IsSome)
+            Assert.Equal(fixture.Settings.HostKey, connection.Snapshot.HostKey.Value.Fingerprint)
+            Assert.DoesNotContain("SSH_AUTH", fixture.Events)
+            Assert.DoesNotContain("START", fixture.Events)
+        }
+
+    [<Fact>]
+    let ``SSH login upload sudo tunnel and disconnect use the managed lifecycle`` () =
+        task {
+            use fixture = new SshFixture()
+            use runtime = new ControllerRuntime()
+            let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
+
+            let connection = ManagedConnection(runtime, traceFactory errors, None)
+
+            Assert.Equal(Ok(), connection.Connect(fixture.Settings, login))
+
+            try
+                do! waitFor (fun () -> connection.Snapshot.Stage <> Starting)
+            with error ->
+                let details = String.concat " " errors
+
+                failwith
+                    $"{error.Message}. Snapshot: {connection.Snapshot}. Events: {fixture.Events}. Errors: {details}"
+
+            Assert.True(
+                connection.Snapshot.Error.IsNone,
+                (connection.Snapshot.Error |> Option.defaultValue "")
+                + " "
+                + String.concat " " errors
+            )
+
+            Assert.Equal(Ready, connection.Snapshot.Stage)
+            Assert.False runtime.Snapshot.Robot.Value.Armed
+            Assert.False runtime.Snapshot.Robot.Value.Enabled
+
+            Assert.True(
+                File.Exists(Path.Combine(fixture.Directory, "home/operator/.local/share/axol-controller/adapter.py"))
+            )
+
+            Assert.True(
+                File.Exists(Path.Combine(fixture.Directory, "home/operator/.local/share/axol-controller/session.py"))
+            )
+
+            runtime.SubmitInput
+                { Keys = Set.empty
+                  CanDrive = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            Assert.Equal(Ok(), runtime.Arm())
+
+            do!
+                waitFor (fun () ->
+                    runtime.SubmitInput
+                        { Keys = Set.empty
+                          CanDrive = true
+                          CapturedAt = Stopwatch.GetTimestamp() }
+
+                    runtime.Snapshot.Robot |> Option.exists _.Armed)
+
+            do! connection.DisconnectAsync()
+            Assert.Equal(Offline, connection.Snapshot.Stage)
+
+            Assert.True(
+                connection.Snapshot.Error.IsNone,
+                (connection.Snapshot.Error |> Option.defaultValue "")
+                + " "
+                + String.concat " " errors
+            )
+
+            Assert.Contains("STOP armed=False zero=True", fixture.Events)
+            Assert.Contains("RESTORED", fixture.Events)
+            Assert.DoesNotContain("PASSWORD_ON_COMMAND_LINE", fixture.Events)
+            Assert.Equal(ConnectionState.Offline, runtime.Snapshot.Connection)
+        }
+
+    [<Fact>]
+    let ``cancel during remote startup stops the adapter and confirms restoration`` () =
+        task {
+            use fixture = new SshFixture(readyDelay = 10.0)
+            use runtime = new ControllerRuntime()
+
+            let connection =
+                ManagedConnection(
+                    runtime,
+                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+                    None
+                )
+
+            Assert.Equal(Ok(), connection.Connect(fixture.Settings, login))
+            do! waitFor (fun () -> fixture.Events.Split('\n') |> Array.exists (fun line -> line.Trim() = "START"))
+            do! connection.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds 5.0)
+            Assert.Equal(Offline, connection.Snapshot.Stage)
+            Assert.Contains("RESTORED", fixture.Events)
+            Assert.Equal(ConnectionState.Offline, runtime.Snapshot.Connection)
+        }
+
+    [<Fact>]
+    let ``wrong sudo password never grants startup or wheel authority`` () =
+        task {
+            use fixture = new SshFixture()
+            use runtime = new ControllerRuntime()
+
+            let connection =
+                ManagedConnection(
+                    runtime,
+                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+                    None
+                )
+
+            Assert.Equal(
+                Ok(),
+                connection.Connect(fixture.Settings, LoginSecrets(login.Password, "incorrect-dummy-password"))
+            )
+
+            do! waitFor (fun () -> connection.Snapshot.Stage = Offline && connection.Snapshot.Error.IsSome)
+            Assert.Contains("password", connection.Snapshot.Error.Value)
+            Assert.Contains("SUDO_REJECTED", fixture.Events)
+            Assert.DoesNotContain("START", fixture.Events)
+            Assert.Equal(ConnectionState.Offline, runtime.Snapshot.Connection)
+        }
+
+    [<Fact>]
+    let ``SSH loss disarms and reports unconfirmed service restoration`` () =
+        task {
+            use fixture = new SshFixture()
+            use runtime = new ControllerRuntime()
+
+            let connection =
+                ManagedConnection(
+                    runtime,
+                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+                    None
+                )
+
+            Assert.Equal(Ok(), connection.Connect(fixture.Settings, login))
+            do! waitFor (fun () -> connection.Snapshot.Stage = Ready)
+            fixture.Terminate()
+            do! waitFor (fun () -> connection.Snapshot.Stage = Offline && connection.Snapshot.Error.IsSome)
+            Assert.Contains("could not be confirmed", connection.Snapshot.Error.Value)
+            Assert.Equal(ConnectionState.Offline, runtime.Snapshot.Connection)
+            Assert.True runtime.Snapshot.Robot.IsNone
+        }
