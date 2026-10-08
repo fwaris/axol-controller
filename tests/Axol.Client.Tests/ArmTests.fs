@@ -1,0 +1,945 @@
+namespace Axol.Client.Tests
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Net
+open System.Net.Http
+open System.Net.Sockets
+open System.Text
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+open Axol.Client
+open Xunit
+
+module ArmFixtures =
+    let pose = ArmPose.ofValues (List.replicate 14 0.0)
+
+    let telemetry () : ArmTelemetry =
+        { Generation = Guid.NewGuid()
+          Epoch = 1L
+          Phase = ReadOnlyArms
+          Enabled = false
+          ModeActive = false
+          Measured = pose
+          Target = pose
+          CapturedAt = Stopwatch.GetTimestamp()
+          ModelId = String.replicate 64 "a"
+          Simulation = true
+          Plan = None
+          Fault = None
+          Reason = "Read only"
+          MaxErrorRadians = 0.0 }
+
+    let request () =
+        { Text = "raise the left hand 5 cm"
+          RobotHost = "simulation:axol"
+          Telemetry = telemetry ()
+          SavedPoses = []
+          History = []
+          Images = [] }
+
+    let reply age =
+        JsonSerializer.SerializeToUtf8Bytes
+            {| version = 1
+               kind = "hello"
+               sequence = 0L
+               ok = true
+               error = Unchecked.defaultof<obj>
+               status =
+                {| generation = Guid.NewGuid()
+                   epoch = 1
+                   phase = "readonly"
+                   enabled = false
+                   mode_active = false
+                   measured = List.replicate 14 0.0
+                   target = List.replicate 14 0.0
+                   age_ms = age
+                   error_rad = 0.0
+                   model_id = String.replicate 64 "a"
+                   joint_names =
+                    [ for side in [ "left"; "right" ] do
+                          for name in ArmPose.jointNames do
+                              $"{side}_{name}" ]
+                   simulation = true
+                   plan = Unchecked.defaultof<obj>
+                   fault = Unchecked.defaultof<obj>
+                   reason = "read only" |} |}
+
+    let freePort () =
+        use listener = new TcpListener(IPAddress.Loopback, 0)
+        listener.Start()
+        (listener.LocalEndpoint :?> IPEndPoint).Port
+
+module MathNetProtocolTests =
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``FsIK optional audit has no movement authority`` extra =
+        let status = ArmFixtures.telemetry ()
+        let checks = if extra then FullChecks else RequiredChecks
+
+        let command =
+            PlanMathNetTranslationWithChecks(LeftArm, { Forward = 0.; Left = 0.; Up = 0.01 }, checks)
+
+        use document =
+            JsonDocument.Parse(ArmProtocol.encode status 1L ArmAuthority.empty command)
+
+        Assert.Equal(extra, document.RootElement.GetProperty("extra_checks").GetBoolean())
+        Assert.Equal("plan", document.RootElement.GetProperty("kind").GetString())
+        Assert.False(fst (document.RootElement.TryGetProperty "can_move"))
+
+    [<Fact>]
+    let ``MathNet command retains typed direction epoch and generation without movement authority`` () =
+        let status = ArmFixtures.telemetry ()
+        let delta = { Forward = 0.; Left = 0.; Up = 0.01 }
+
+        use document =
+            JsonDocument.Parse(ArmProtocol.encode status 2L ArmAuthority.empty (PlanMathNetTranslation(LeftArm, delta)))
+
+        let value = document.RootElement
+        Assert.Equal("plan", value.GetProperty("kind").GetString())
+        Assert.Equal("mathnet", value.GetProperty("planner").GetString())
+        Assert.Equal(status.Generation.ToString(), value.GetProperty("generation").GetString())
+        Assert.Equal(status.Epoch, value.GetProperty("epoch").GetInt64())
+        Assert.False(fst (value.TryGetProperty "can_move"))
+        Assert.Equal("left", value.GetProperty("action").GetProperty("side").GetString())
+
+        let actualDelta =
+            value.GetProperty("action").GetProperty("delta").EnumerateArray() |> Seq.toList
+
+        Assert.Equal(0.01, actualDelta[2].GetDouble())
+
+type ArmSimulator() =
+    let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+
+    let prefix =
+        Path.Combine(Path.GetTempPath(), "axol-arms-" + Guid.NewGuid().ToString("N"))
+
+    let start file port =
+        let info = ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
+        info.UseShellExecute <- false
+        info.CreateNoWindow <- true
+        info.RedirectStandardOutput <- true
+        info.RedirectStandardError <- true
+        info.Environment["AXOL_CONTROLLER_INTERLOCK"] <- prefix
+
+        for arg in [ Path.Combine(root, "robot", file); "--simulate"; "--port"; string port ] do
+            info.ArgumentList.Add arg
+
+        let child = Process.Start info |> Option.ofObj |> Option.get
+
+        let ready =
+            child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 8.0).GetAwaiter().GetResult()
+
+        if String.IsNullOrWhiteSpace ready then
+            failwith "Arm simulator failed before readiness."
+
+        child
+
+    let basePort = ArmFixtures.freePort ()
+    let armPort = ArmFixtures.freePort ()
+    let baseProcess = start "adapter.py" basePort
+    let armProcess = start "arm_server.py" armPort
+
+    member _.Access: ArmAccess =
+        { Endpoint = Uri $"ws://127.0.0.1:{armPort}/arms"
+          Token = "simulation" }
+
+    member _.TerminateArms() =
+        if not armProcess.HasExited then
+            armProcess.Kill true
+
+    interface IDisposable with
+        member _.Dispose() =
+            for child in [ armProcess; baseProcess ] do
+                if not child.HasExited then
+                    child.Kill true
+
+                child.WaitForExit()
+                child.Dispose()
+
+            for suffix in [ ".arms"; ".base"; ".base.new" ] do
+                if File.Exists(prefix + suffix) then
+                    File.Delete(prefix + suffix)
+
+module ArmTests =
+    [<Theory>]
+    [<InlineData("raise left hand 2 inches")>]
+    [<InlineData("raise left hand by 2 inches")>]
+    let ``literal proposal succeeds without calling an unavailable model server`` text =
+        task {
+            let handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(_, _) =
+                        failwith "Literal commands must not call the model server" }
+
+            use http = new HttpClient(handler)
+            let client = CosmosArmChat(http) :> IArmChat
+
+            let! result =
+                client.ProposeAsync(
+                    ArmChatSettings.defaults,
+                    { ArmFixtures.request () with
+                        Text = text },
+                    CancellationToken.None
+                )
+
+            match result with
+            | Ok(SuggestArmAction(TranslateHand(LeftArm, delta), _)) -> Assert.Equal(0.0508, delta.Up)
+            | other -> failwithf "Unexpected result %A" other
+        }
+
+    [<Fact>]
+    let ``literal hand requests create exact review-only proposals and reject excessive travel`` () =
+        match ArmChat.explicitProposal "raise left hand 2 inches" with
+        | Some(SuggestArmAction(TranslateHand(LeftArm, delta), explanation)) ->
+            Assert.Equal(0.0508, delta.Up)
+            Assert.Equal(0.0, delta.Forward)
+            Assert.Equal(0.0, delta.Left)
+            Assert.Contains("locally", explanation)
+        | value -> failwithf "Unexpected literal proposal %A" value
+
+        match ArmChat.explicitProposal "Please lower the right hand by 1 cm down." with
+        | Some(SuggestArmAction(TranslateHand(RightArm, delta), _)) -> Assert.Equal(-0.01, delta.Up)
+        | _ -> failwith "Expected right-hand downward proposal"
+
+        for text in [ "raise left hand 12 inches"; "raise left hand 0 cm" ] do
+            match ArmChat.explicitProposal text with
+            | Some(RejectArmRequest _) -> ()
+            | _ -> failwith "Excessive or zero travel must not use model inference"
+
+        for text in
+            [ "do not raise left hand 2 inches"
+              "do not raise left hand by 2 inches"
+              "raise left hand by 2 inches and drive forward"
+              "raise left hand by 2 inches down"
+              "raise left hand 2 inches and drive forward"
+              "raise left hand 2 inches down"
+              "raise left hand 10 cm; keep left hand stationary"
+              "raise left hand 10 cm; keep right hand stationary and drive forward"
+              "raise hand 2 inches"
+              "raise left hand toward the cup"
+              "raise left hand 2/3 inches" ] do
+            Assert.True(ArmChat.explicitProposal text |> Option.isNone)
+
+    [<Theory>]
+    [<InlineData("raise left hand 10 cm; keep right hand stationery", true)>]
+    [<InlineData("raise left hand 10 cm, keep the right hand stationary.", true)>]
+    [<InlineData("raise right hand 10 cm and keep left hand still", false)>]
+    let ``explicit lift with a fixed opposite hand has no forward component`` text left =
+        match ArmChat.explicitProposal text with
+        | Some(SuggestArmAction(TranslateHand(side, delta), _)) ->
+            Assert.Equal((if left then LeftArm else RightArm), side)
+            Assert.Equal(0.1, delta.Up)
+            Assert.Equal(0.0, delta.Forward)
+            Assert.Equal(0.0, delta.Left)
+        | value -> failwithf "Unexpected fixed-hand proposal %A" value
+
+    [<Fact>]
+    let ``inch requests retain exact distance without granting action authority`` () =
+        let request =
+            { ArmFixtures.request () with
+                Text = "Raise the left hand 2 inches straight up, preserving its orientation. Keep the right arm fixed." }
+
+        Assert.Contains("0.0508 metres", ArmChat.operatorText request.Text)
+        Assert.Equal("lower the right hand 0.0127 metres", ArmChat.operatorText "lower the right hand 0.5 inch")
+        Assert.Equal("a pose named 2 in the catalog", ArmChat.operatorText "a pose named 2 in the catalog")
+
+        for text in
+            [ "raise the left hand 2/3 inches"
+              "raise the left hand 2 / 3 inches"
+              "raise the left hand 1,000 inches" ] do
+            Assert.Equal(text, ArmChat.operatorText text)
+
+        use constrained = JsonDocument.Parse(ArmChat.schemaForRequest request)
+
+        let numbers =
+            constrained.RootElement
+                .GetProperty("properties")
+                .GetProperty("delta_m")
+                .GetProperty("anyOf")
+                .[0].GetProperty("items")
+                .GetProperty("enum")
+                .EnumerateArray()
+            |> Seq.map _.GetDouble()
+            |> Seq.toList
+
+        Assert.Equal<float list>([ 0.0; 0.0508; -0.0508 ], numbers)
+
+        Assert.Equal(
+            ArmChat.schema,
+            ArmChat.schemaForRequest
+                { request with
+                    Text = "Raise the left hand 2 inches and the right hand 1 inch" }
+        )
+
+        Assert.Equal(
+            ArmChat.schema,
+            ArmChat.schemaForRequest
+                { request with
+                    Text = "Do not raise the left hand 2 inches" }
+        )
+
+    [<Fact>]
+    let ``joint actions encode the named joint and bounded radian step`` () =
+        for side in [ LeftArm; RightArm ] do
+            for joint in ArmJoint.all do
+                let delta = -System.Math.PI / 180.0
+                let action = AdjustJoint(side, joint, delta)
+                Assert.Equal(Ok(), ArmAction.validate "axol" "model" action)
+
+                use document =
+                    JsonDocument.Parse(
+                        ArmProtocol.encode (ArmFixtures.telemetry ()) 1L ArmAuthority.empty (PlanArmAction action)
+                    )
+
+                let value = document.RootElement.GetProperty "action"
+                Assert.Equal("joint", value.GetProperty("kind").GetString())
+                Assert.Equal((if side = LeftArm then "left" else "right"), value.GetProperty("side").GetString())
+                Assert.Equal(ArmJoint.name joint, value.GetProperty("joint").GetString())
+                Assert.Equal(delta, value.GetProperty("delta_rad").GetDouble())
+
+        for delta in
+            [ 0.0
+              System.Double.NaN
+              System.Double.PositiveInfinity
+              5.001 * System.Math.PI / 180.0 ] do
+            Assert.True(
+                ArmAction.validate "axol" "model" (AdjustJoint(LeftArm, Elbow, delta))
+                |> Result.isError
+            )
+
+    [<Fact>]
+    let ``startup refusal preserves the SDK error when joint telemetry is unavailable`` () =
+        let reply =
+            System.Text.Json.Nodes.JsonNode.Parse(ArmFixtures.reply 0.0)
+            |> Option.ofObj
+            |> Option.get
+
+        let status = reply["status"] |> Option.ofObj |> Option.get
+        reply["ok"] <- System.Text.Json.Nodes.JsonValue.Create false
+        reply["error"] <- System.Text.Json.Nodes.JsonValue.Create "SDK startup failed; inspect the arm controller"
+        status["measured"] <- System.Text.Json.Nodes.JsonArray()
+        status["target"] <- System.Text.Json.Nodes.JsonArray()
+
+        match ArmProtocol.decode (Encoding.UTF8.GetBytes(reply.ToJsonString())) with
+        | Error error ->
+            Assert.Contains("SDK startup failed", error)
+            Assert.DoesNotContain("Fourteen joint", error)
+        | Ok _ -> failwith "A refused handshake must not create arm telemetry or authority"
+
+    [<Fact>]
+    let ``protocol checks joint ordering and remote telemetry age`` () =
+        let valid = ArmProtocol.decode (ArmFixtures.reply 0.0)
+        Assert.True(Result.isOk valid)
+        Assert.True(ArmProtocol.decode (ArmFixtures.reply -1.0) |> Result.isError)
+
+        let altered =
+            Encoding.UTF8.GetString(ArmFixtures.reply 0.0).Replace("left_shoulder_1", "left_wrist_3")
+            |> Encoding.UTF8.GetBytes
+
+        Assert.True(ArmProtocol.decode altered |> Result.isError)
+
+    [<Fact>]
+    let ``expired UI authority is never serialized as fresh`` () =
+        let authority =
+            { CanMove = true
+              CapturedAt = Stopwatch.GetTimestamp() - Stopwatch.Frequency }
+
+        use parsed =
+            JsonDocument.Parse(ArmProtocol.encode (ArmFixtures.telemetry ()) 1L authority ArmPulse)
+
+        Assert.False(parsed.RootElement.GetProperty("can_move").GetBoolean())
+        Assert.True(parsed.RootElement.GetProperty("age_ms").GetDouble() >= 1000.0)
+
+    [<Fact>]
+    let ``Cosmos validates constrained actions and clarification`` () =
+        let request = ArmFixtures.request ()
+
+        let content =
+            """{"status":"ready","explanation":"Raise left hand 5 cm","action":"translate","side":"left","pose_id":null,"delta_m":[0,0,0.05]}"""
+
+        match ArmChat.parse request content with
+        | Ok(SuggestArmAction(TranslateHand(LeftArm, delta), _)) -> Assert.Equal(0.05, delta.Up)
+        | value -> failwithf "Unexpected proposal: %A" value
+
+        for invalid in
+            [ content.Replace("0.05", "0.11")
+              content.Replace("left", "both")
+              content.Replace("translate", "grasp") ] do
+            Assert.True(ArmChat.parse request invalid |> Result.isError)
+
+        let clarify =
+            """{"status":"needs_clarification","explanation":"Which hand and how far?","action":null,"side":null,"pose_id":null,"delta_m":null}"""
+
+        Assert.Equal(Ok(ClarifyArmRequest "Which hand and how far?"), ArmChat.parse request clarify)
+
+        Assert.True(
+            ArmChat.parse request (clarify.Replace("\"side\":null", "\"side\":\"left\""))
+            |> Result.isError
+        )
+
+    [<Fact>]
+    let ``saved pose is bound to robot identity and persists`` () =
+        let request = ArmFixtures.request ()
+
+        let pose =
+            { Id = Guid.NewGuid()
+              Name = "rest"
+              RobotHost = request.RobotHost
+              ModelId = request.Telemetry.ModelId
+              Pose = request.Telemetry.Measured }
+
+        Assert.True(ArmAction.validate "axol" pose.ModelId (MoveToSavedPose pose) |> Result.isError)
+
+        let directory =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString())
+
+        try
+            let workspace = ArmWorkspace(Path.Combine(directory, "poses.json"))
+
+            let state =
+                { Chat = ArmChatSettings.defaults
+                  Poses = [ pose ] }
+
+            workspace.Save state
+            Assert.Equal(state, workspace.Load())
+        finally
+            if Directory.Exists directory then
+                Directory.Delete(directory, true)
+
+    [<Fact>]
+    let ``HTTP sends text-only intent prompt and schema and returns only a proposal`` () =
+        task {
+            let handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(message, token) =
+                        task {
+                            let! body = (message.Content |> Option.ofObj |> Option.get).ReadAsStringAsync token
+                            use document = JsonDocument.Parse body
+
+                            Assert.Equal(
+                                "json_schema",
+                                document.RootElement.GetProperty("response_format").GetProperty("type").GetString()
+                            )
+
+                            Assert.DoesNotContain("data:image/jpeg;base64,", body)
+                            Assert.Contains("You do not execute movement or assess reachability", body)
+
+                            Assert.Contains(
+                                "0.0508 metres",
+                                document.RootElement
+                                    .GetProperty("messages")
+                                    .[1].GetProperty("content")
+                                    .[0].GetProperty("text")
+                                    .GetString()
+                            )
+
+                            Assert.False(
+                                document.RootElement
+                                    .GetProperty("chat_template_kwargs")
+                                    .GetProperty("enable_thinking")
+                                    .GetBoolean()
+                            )
+
+                            Assert.Equal(
+                                "/v1/chat/completions",
+                                (message.RequestUri |> Option.ofObj |> Option.get).AbsolutePath
+                            )
+
+                            let content =
+                                """{"status":"ready","explanation":"Hold measured pose","action":"hold","side":null,"pose_id":null,"delta_m":null}"""
+
+                            let response = new HttpResponseMessage(HttpStatusCode.OK)
+
+                            response.Content <-
+                                new StringContent(
+                                    JsonSerializer.Serialize
+                                        {| choices = [| {| message = {| content = content |} |} |] |}
+                                )
+
+                            return response
+                        } }
+
+            use http = new HttpClient(handler)
+            let chat = CosmosArmChat(http) :> IArmChat
+
+            let! result =
+                chat.ProposeAsync(
+                    ArmChatSettings.defaults,
+                    { ArmFixtures.request () with
+                        Text = "Raise the left hand 2 inches, preserving its orientation"
+                        Images = [ [| 0xffuy; 0xd8uy; 0xffuy; 0xd9uy |] ] },
+                    CancellationToken.None
+                )
+
+            Assert.Equal(Ok(SuggestArmAction(HoldCurrent, "Hold measured pose")), result)
+        }
+
+    let private until (runtime: ArmRuntime) feed predicate =
+        task {
+            let deadline = DateTime.UtcNow.AddSeconds 10.0
+
+            while not (predicate runtime.Snapshot) && DateTime.UtcNow < deadline do
+                if feed then
+                    runtime.CaptureAuthority
+                        { CanMove = true
+                          CapturedAt = Stopwatch.GetTimestamp() }
+
+                do! Task.Delay 20
+
+            Assert.True(predicate runtime.Snapshot, sprintf "Arm condition timed out: %A" runtime.Snapshot)
+        }
+
+    let private phase value (snapshot: ArmSnapshot) =
+        snapshot.Telemetry |> Option.exists (fun telemetry -> telemetry.Phase = value)
+
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``reviewed translation completes with fresh authority and concurrent base publication`` mathNet =
+        task {
+            use simulator = new ArmSimulator()
+            let runtime = ArmRuntime()
+
+            try
+                runtime.Connect(simulator.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                runtime.Submit EnableArmJoints
+                do! until runtime false (phase HoldingArms)
+                let initial = runtime.Snapshot.Telemetry.Value.Measured
+                let delta = { Forward = 0.; Left = 0.; Up = 0.01 }
+
+                runtime.Submit(
+                    if mathNet then
+                        PlanMathNetTranslation(LeftArm, delta)
+                    else
+                        PlanArmAction(TranslateHand(LeftArm, delta))
+                )
+
+                do! until runtime false (phase ReadyArmPlan)
+                let plan = runtime.Snapshot.Telemetry.Value.Plan.Value
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                runtime.Submit(StartArmPlan plan.Id)
+                do! until runtime true (phase MovingArms)
+                let deadline = DateTime.UtcNow + plan.Duration + TimeSpan.FromSeconds 5.
+
+                while phase MovingArms runtime.Snapshot && DateTime.UtcNow < deadline do
+                    runtime.CaptureAuthority
+                        { CanMove = true
+                          CapturedAt = Stopwatch.GetTimestamp() }
+
+                    do! Task.Delay 10
+
+                let finished = runtime.Snapshot.Telemetry.Value
+                Assert.Equal(HoldingArms, finished.Phase)
+                Assert.StartsWith("Target reached; holding", finished.Reason)
+                Assert.Equal<float list>(initial.Right, finished.Measured.Right)
+
+                for actual, target in List.zip finished.Measured.Left plan.Target.Left do
+                    Assert.True(abs (actual - target) < 0.002)
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
+    [<Theory>]
+    [<InlineData(true, 0.01)>]
+    [<InlineData(true, 0.0508)>]
+    [<InlineData(false, 0.01)>]
+    [<InlineData(false, 0.0508)>]
+    let ``FsIK controller previews both hand translations without moving`` isLeft distance =
+        task {
+            use simulator = new ArmSimulator()
+            let runtime = ArmRuntime()
+
+            try
+                runtime.Connect(simulator.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                Assert.False runtime.Snapshot.Telemetry.Value.Enabled
+                runtime.Submit EnableArmJoints
+                do! until runtime false (phase HoldingArms)
+                let initial = runtime.Snapshot.Telemetry.Value
+                let side = if isLeft then LeftArm else RightArm
+
+                runtime.Submit(
+                    PlanMathNetTranslation(
+                        side,
+                        { Forward = 0.
+                          Left = 0.
+                          Up = distance }
+                    )
+                )
+
+                do! until runtime false (phase ReadyArmPlan)
+                let ready = runtime.Snapshot.Telemetry.Value
+                let plan = ready.Plan.Value
+                Assert.Equal(MathNetPlanner, plan.Planner)
+                Assert.Equal(initial.Measured, ready.Measured)
+                Assert.Equal(initial.Measured, ready.Target)
+                Assert.Equal(initial.Measured, plan.Start)
+                let index = if isLeft then 0 else 1
+                let startTip = plan.TipStart[index]
+                let targetTip = plan.TipTarget[index]
+                Assert.True(abs (targetTip.Up - startTip.Up - distance) < 1e-5)
+                Assert.True(abs (targetTip.Forward - startTip.Forward) < 1e-5)
+                Assert.True(abs (targetTip.Left - startTip.Left) < 1e-5)
+
+                Assert.Equal<float list>(
+                    (if isLeft then
+                         initial.Measured.Right
+                     else
+                         initial.Measured.Left),
+                    (if isLeft then plan.Target.Right else plan.Target.Left)
+                )
+
+                Assert.True(plan.Duration > TimeSpan.Zero && plan.Duration <= TimeSpan.FromSeconds 150.)
+                do! Task.Delay 200
+                Assert.True(phase ReadyArmPlan runtime.Snapshot)
+                Assert.Equal(initial.Measured, runtime.Snapshot.Telemetry.Value.Measured)
+                runtime.Stop()
+                do! until runtime false (phase HoldingArms)
+                Assert.True runtime.Snapshot.Telemetry.Value.Plan.IsNone
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                runtime.Submit(StartArmPlan plan.Id)
+                do! Task.Delay 150
+                Assert.Equal(initial.Measured, runtime.Snapshot.Telemetry.Value.Measured)
+                Assert.True(phase HoldingArms runtime.Snapshot)
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``MathNet runtime produces a labeled preview without moving and Stop invalidates it`` () =
+        task {
+            use simulator = new ArmSimulator()
+            let runtime = ArmRuntime()
+
+            try
+                runtime.Connect(simulator.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                runtime.Submit EnableArmJoints
+                do! until runtime false (phase HoldingArms)
+                let initial = runtime.Snapshot.Telemetry.Value
+                runtime.Submit(PlanMathNetTranslation(LeftArm, { Forward = 0.; Left = 0.; Up = 0.01 }))
+                do! until runtime false (phase ReadyArmPlan)
+                let ready = runtime.Snapshot.Telemetry.Value
+                Assert.Equal(MathNetPlanner, ready.Plan.Value.Planner)
+                Assert.Equal(initial.Measured, ready.Measured)
+                runtime.Stop()
+                do! until runtime false (phase HoldingArms)
+                let stopped = runtime.Snapshot.Telemetry.Value
+                Assert.True(stopped.Plan.IsNone)
+                Assert.True(stopped.Epoch > ready.Epoch)
+                runtime.Submit(StartArmPlan ready.Plan.Value.Id)
+                do! Task.Delay 150
+                Assert.Equal(initial.Measured, runtime.Snapshot.Telemetry.Value.Measured)
+                Assert.True(phase HoldingArms runtime.Snapshot)
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``runtime plans without moving cancels stale UI reconnects read only and detects loss`` () =
+        task {
+            use simulator = new ArmSimulator()
+            let runtime = ArmRuntime()
+
+            let statusTransitions =
+                System.Collections.Concurrent.ConcurrentQueue<ArmTelemetry>()
+
+            runtime.StatusChanged.Add statusTransitions.Enqueue
+
+            try
+                runtime.Connect(simulator.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                let initial = runtime.Snapshot.Telemetry.Value
+                Assert.False initial.Enabled
+                runtime.Submit EnableArmJoints
+                do! until runtime false (phase HoldingArms)
+
+                let! accepted =
+                    runtime.TrySubmitAsync(
+                        PlanArmAction(
+                            TranslateHand(
+                                LeftArm,
+                                { Forward = 0.0
+                                  Left = 0.0
+                                  Up = 0.0508 }
+                            )
+                        )
+                    )
+                    |> Async.StartAsTask
+
+                Assert.Equal(Ok(), accepted)
+                do! until runtime false (phase ReadyArmPlan)
+                let ready = runtime.Snapshot.Telemetry.Value
+                Assert.Equal(initial.Measured, ready.Measured)
+                Assert.Contains(statusTransitions.ToArray(), fun value -> value.Phase = PlanningArms)
+                Assert.Contains(statusTransitions.ToArray(), fun value -> value.Phase = ReadyArmPlan)
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                runtime.Submit(StartArmPlan ready.Plan.Value.Id)
+                do! until runtime true (phase MovingArms)
+                do! until runtime false (phase HoldingArms)
+                Assert.True runtime.Snapshot.Telemetry.Value.Enabled
+                Assert.True runtime.Snapshot.Telemetry.Value.Plan.IsNone
+                runtime.Submit(StartArmPlan ready.Plan.Value.Id)
+                do! Task.Delay 200
+                Assert.True(phase HoldingArms runtime.Snapshot)
+                do! runtime.DisconnectAsync()
+                runtime.Connect(simulator.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                Assert.NotEqual(initial.Generation, runtime.Snapshot.Telemetry.Value.Generation)
+                Assert.False runtime.Snapshot.ModeActive
+                simulator.TerminateArms()
+
+                do!
+                    until runtime false (function
+                        | ArmsOffline _ -> true
+                        | _ -> false)
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``plan submission reports disconnected transport rather than silently dropping`` () =
+        task {
+            let runtime = ArmRuntime()
+            let! result = runtime.TrySubmitAsync(PlanArmAction HoldCurrent) |> Async.StartAsTask
+            Assert.True(Result.isError result)
+            Assert.True(runtime.Snapshot.Telemetry.IsNone)
+        }
+
+
+    [<Fact>]
+    let ``SDK reset is a typed plan request and never a start command`` () =
+        let telemetry = ArmFixtures.telemetry ()
+
+        use document =
+            JsonDocument.Parse(ArmProtocol.encode telemetry 1L ArmAuthority.empty (PlanArmAction ReturnToSdkRest))
+
+        Assert.Equal("plan", document.RootElement.GetProperty("kind").GetString())
+        Assert.Equal("rest", document.RootElement.GetProperty("action").GetProperty("kind").GetString())
+        Assert.Equal(Ok(), ArmAction.validate "axol" telemetry.ModelId ReturnToSdkRest)
+
+
+module ArmTimeoutTests =
+    [<Theory>]
+    [<InlineData(1.0, false, false)>]
+    [<InlineData(4.0, true, false)>]
+    [<InlineData(1.0, true, true)>]
+    let ``stationary reply tolerates startup delay but timeout closes without reconnect``
+        (delay: float)
+        timedOut
+        (moving: bool)
+        =
+        task {
+            let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+            let info = ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
+            info.UseShellExecute <- false
+            info.CreateNoWindow <- true
+            info.RedirectStandardOutput <- true
+            info.RedirectStandardError <- true
+            info.ArgumentList.Add "-c"
+
+            info.ArgumentList.Add
+                """
+import asyncio,json,os,base64
+from websockets.asyncio.server import serve
+template=json.loads(base64.b64decode(os.environ['AXOL_TEST_HELLO']))
+async def peer(socket):
+    await socket.recv()
+    await socket.send(json.dumps(template))
+    first=True
+    async for raw in socket:
+        request=json.loads(raw)
+        if first: await asyncio.sleep(float(os.environ['AXOL_TEST_DELAY'])); first=False
+        reply=dict(template,kind='ack',sequence=request['sequence'])
+        await socket.send(json.dumps(reply))
+async def main():
+    async with serve(peer,'127.0.0.1',0) as server:
+        print(server.sockets[0].getsockname()[1],flush=True)
+        await asyncio.Future()
+asyncio.run(main())
+"""
+
+            let hello = Encoding.UTF8.GetString(ArmFixtures.reply 0.)
+
+            info.Environment["AXOL_TEST_HELLO"] <-
+                Convert.ToBase64String(
+                    Encoding.UTF8.GetBytes(
+                        if moving then
+                            hello.Replace("readonly", "moving")
+                        else
+                            hello
+                    )
+                )
+
+            info.Environment["AXOL_TEST_DELAY"] <- delay.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            use server = Process.Start info |> Option.ofObj |> Option.get
+
+            let port =
+                server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                |> int
+
+            let runtime = ArmRuntime()
+
+            try
+                runtime.Connect(
+                    { Endpoint = Uri $"ws://127.0.0.1:{port}/arms"
+                      Token = "simulation" },
+                    true
+                )
+
+                if timedOut then
+                    let deadline = DateTime.UtcNow.AddSeconds 7.
+
+                    while not (
+                              match runtime.Snapshot with
+                              | ArmsOffline reason -> reason.Contains "timed out"
+                              | _ -> false
+                          )
+                          && DateTime.UtcNow < deadline do
+                        do! Task.Delay 20
+
+                    match runtime.Snapshot with
+                    | ArmsOffline reason ->
+                        Assert.Contains((if moving then "750 ms" else "3000 ms"), reason)
+                        Assert.Contains("Arm", reason)
+                    | other -> failwithf "Expected acknowledgement timeout: %A" other
+                else
+                    do! Task.Delay 1600
+                    Assert.True(runtime.Snapshot.Telemetry.IsSome, sprintf "%A" runtime.Snapshot)
+                    Assert.False(runtime.Snapshot.Telemetry.Value.Enabled)
+
+                do! Task.Delay 100
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+
+                if not server.HasExited then
+                    server.Kill true
+
+                server.WaitForExit()
+        }
+
+
+module PlanningFocusTests =
+    [<Theory>]
+    [<InlineData("planning")>]
+    [<InlineData("ready")>]
+    [<InlineData("holding")>]
+    let ``idle focus loss retains planning and previews but operator Stop still wins`` (phaseName: string) =
+        task {
+            let phase =
+                match phaseName with
+                | "planning" -> PlanningArms
+                | "ready" -> ReadyArmPlan
+                | _ -> HoldingArms
+
+            let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+            let log = Path.GetTempFileName()
+
+            let readLog () =
+                use stream =
+                    new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+
+                use reader = new StreamReader(stream)
+                reader.ReadToEnd().Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries)
+
+            let info = ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
+            info.UseShellExecute <- false
+            info.CreateNoWindow <- true
+            info.RedirectStandardOutput <- true
+            info.RedirectStandardError <- true
+            info.ArgumentList.Add "-c"
+
+            info.ArgumentList.Add
+                """
+import asyncio,json,os,base64
+from websockets.asyncio.server import serve
+template=json.loads(base64.b64decode(os.environ['AXOL_TEST_HELLO']))
+template['status'].update(phase=os.environ['AXOL_TEST_PHASE'],enabled=True,mode_active=True)
+async def peer(socket):
+    await socket.recv()
+    await socket.send(json.dumps(template))
+    async for raw in socket:
+        request=json.loads(raw)
+        with open(os.environ['AXOL_TEST_LOG'],'a') as log: log.write(request['kind']+'\n')
+        if request['kind']=='stop': template['status'].update(phase='holding',epoch=2)
+        await socket.send(json.dumps(dict(template,kind='ack',sequence=request['sequence'])))
+async def main():
+    async with serve(peer,'127.0.0.1',0) as server:
+        print(server.sockets[0].getsockname()[1],flush=True)
+        await asyncio.Future()
+asyncio.run(main())
+"""
+
+            info.Environment["AXOL_TEST_HELLO"] <- Convert.ToBase64String(ArmFixtures.reply 0.)
+            info.Environment["AXOL_TEST_LOG"] <- log
+            info.Environment["AXOL_TEST_PHASE"] <- phaseName
+            use server = Process.Start info |> Option.ofObj |> Option.get
+
+            let port =
+                server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                |> int
+
+            let runtime = ArmRuntime()
+
+            let waitFor phase =
+                task {
+                    let deadline = DateTime.UtcNow.AddSeconds 5.
+
+                    while not (runtime.Snapshot.Telemetry |> Option.exists (fun t -> t.Phase = phase))
+                          && DateTime.UtcNow < deadline do
+                        do! Task.Delay 20
+
+                    Assert.True(
+                        runtime.Snapshot.Telemetry |> Option.exists (fun value -> value.Phase = phase),
+                        sprintf "%A" runtime.Snapshot
+                    )
+                }
+
+            try
+                runtime.Connect(
+                    { Endpoint = Uri $"ws://127.0.0.1:{port}/arms"
+                      Token = "simulation" },
+                    true
+                )
+
+                do! waitFor phase
+                runtime.SuspendMovement()
+                do! Task.Delay 200
+                do! waitFor phase
+                Assert.DoesNotContain("stop", readLog ())
+                runtime.Stop()
+                runtime.SuspendMovement()
+                let stopDeadline = DateTime.UtcNow.AddSeconds 5.
+
+                while not (readLog () |> Array.contains "stop") && DateTime.UtcNow < stopDeadline do
+                    do! Task.Delay 20
+
+                Assert.Contains("stop", readLog ())
+                do! waitFor HoldingArms
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+
+                if not server.HasExited then
+                    server.Kill true
+
+                server.WaitForExit()
+                File.Delete log
+        }

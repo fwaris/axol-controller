@@ -1,9 +1,11 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/Axol.MathNetPlanner/Axol.MathNetPlanner.fsproj" />
     <Project Path="src/Axol.Client/Axol.Client.fsproj" />
     <Project Path="src/Axol.Controller/Axol.Controller.fsproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Axol.Kinematics.Tests/Axol.Kinematics.Tests.fsproj" />
     <Project Path="tests/Axol.Client.Tests/Axol.Client.Tests.fsproj" />
     <Project Path="tests/Axol.Controller.Tests/Axol.Controller.Tests.fsproj" />
   </Folder>

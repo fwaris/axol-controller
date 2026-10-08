@@ -19,14 +19,14 @@ type SessionFeedback =
 type SessionSnapshot =
     | Disconnected of SessionFeedback
     | Connecting of progress: string
-    | Connected
+    | Connected of CameraAccess option
     | Disconnecting of progress: string
 
     member this.Stage =
         match this with
         | Disconnected _ -> Offline
         | Connecting _ -> Starting
-        | Connected -> Ready
+        | Connected _ -> Ready
         | Disconnecting _ -> Stopping
 
     member this.Progress =
@@ -34,7 +34,7 @@ type SessionSnapshot =
         | Disconnected feedback -> feedback.Message
         | Connecting text
         | Disconnecting text -> text
-        | Connected -> "Robot session active. Disconnect restores Axol’s previous service."
+        | Connected _ -> "Robot session active. Disconnect restores Axol’s previous service."
 
     member this.Error =
         match this with
@@ -57,6 +57,8 @@ module SessionSnapshot =
 type private SessionOperation =
     { Id: Guid
       Cancellation: CancellationTokenSource
+      Mode: RobotConnectionMode
+      SimulationEndpoint: Uri option
       Remote: IRobotSession option }
 
 type private LifecycleState =
@@ -67,27 +69,47 @@ type private LifecycleState =
     | Closing of SessionOperation * progress: string * AsyncReplyChannel<unit> list
 
 type private ConnectionMessage =
-    | BeginConnect of ConnectionSettings * LoginSecrets * AsyncReplyChannel<Result<unit, string>>
+    | BeginConnect of ConnectionSettings * LoginSecrets * RobotConnectionMode * AsyncReplyChannel<Result<unit, string>>
     | Progress of Guid * string
     | StartupFinished of Guid * Result<unit, SessionFeedback>
     | BeginDisconnect of AsyncReplyChannel<unit>
     | ShutdownFinished of Guid * SessionFeedback
     | TransportEnded of Guid option * string option
     | ReadSnapshot of AsyncReplyChannel<SessionSnapshot>
+    | ReadArmAccess of AsyncReplyChannel<ArmAccess option>
+    | ReadMode of AsyncReplyChannel<RobotConnectionMode>
 
 module private ConnectionLifecycle =
     let snapshot =
         function
         | Idle feedback -> Disconnected feedback
         | Opening(_, progress) -> Connecting progress
-        | Online _ -> Connected
+        | Online operation ->
+            let access =
+                operation.Remote
+                |> Option.bind (function
+                    | :? ICameraSession as camera -> camera.CameraAccess
+                    | _ -> None)
+                |> Option.orElseWith (fun () ->
+                    operation.SimulationEndpoint
+                    |> Option.bind (fun uri ->
+                        if uri.Port = 65535 then
+                            None
+                        else
+                            Some
+                                { Endpoint = Uri $"ws://127.0.0.1:{uri.Port + 1}/video"
+                                  Token = "simulation" }))
+
+            Connected access
         | Cancelling _ -> Disconnecting "Cancelling startup and restoring the previous service…"
         | Closing(_, progress, _) -> Disconnecting progress
 
-    let feedback (error: string option) =
+    let feedback mode (error: string option) =
         let message =
             if error.IsSome then
                 "Disconnected. Check the reported error before reconnecting."
+            elif mode = SimulatedRobot then
+                "Disconnected from the local simulator."
             else
                 "Disconnected. Previous service restored if it was running."
 
@@ -120,15 +142,13 @@ type ManagedConnection
     (
         runtime: ControllerRuntime,
         factory: ConnectionSettings -> LoginSecrets -> (string -> unit) -> IRobotSession,
-        simulation: Uri option
+        simulation: Uri option,
+        ?simulationFactory: unit -> IRobotSession
     ) =
     let changed = Event<SessionSnapshot>()
 
     let agent =
         MailboxProcessor.Start(fun inbox ->
-            let emit state =
-                changed.Trigger(ConnectionLifecycle.snapshot state)
-
             let effect work =
                 Task.Run(Func<Task>(fun () -> work () :> Task)) |> ignore
 
@@ -139,14 +159,16 @@ type ManagedConnection
                             task {
                                 try
                                     let! endpoint =
-                                        match operation.Remote, simulation with
+                                        match operation.Remote, operation.SimulationEndpoint with
                                         | Some remote, _ -> remote.StartAsync operation.Cancellation.Token
                                         | None, Some uri -> Task.FromResult uri
                                         | _ -> raise (InvalidOperationException "Missing robot transport.")
 
                                     operation.Cancellation.Token.ThrowIfCancellationRequested()
 
-                                    match runtime.Connect(endpoint, expectedSimulation = simulation.IsSome) with
+                                    match
+                                        runtime.Connect(endpoint, expectedSimulation = operation.Mode.IsSimulation)
+                                    with
                                     | Error error -> raise (InvalidOperationException error)
                                     | Ok() -> ()
 
@@ -177,10 +199,10 @@ type ManagedConnection
                                                 (Some "SSH host approval required.")
                                                 (Some host)
                                         | :? OperationCanceledException ->
-                                            ConnectionLifecycle.feedback (
-                                                Some "Connection cancelled or startup timed out."
-                                            )
-                                        | _ -> ConnectionLifecycle.feedback (Some error.Message)
+                                            ConnectionLifecycle.feedback
+                                                operation.Mode
+                                                (Some "Connection cancelled or startup timed out.")
+                                        | _ -> ConnectionLifecycle.feedback operation.Mode (Some error.Message)
 
                                     try
                                         do! ConnectionLifecycle.cleanup runtime operation
@@ -207,7 +229,7 @@ type ManagedConnection
                                     return Some failure.Message
                             }
 
-                        inbox.Post(ShutdownFinished(operation.Id, ConnectionLifecycle.feedback error))
+                        inbox.Post(ShutdownFinished(operation.Id, ConnectionLifecycle.feedback operation.Mode error))
                     })
 
             let watch operation =
@@ -238,25 +260,63 @@ type ManagedConnection
             let rec loop state =
                 async {
                     let! message = inbox.Receive()
+                    let previous = ConnectionLifecycle.snapshot state
 
                     let next =
                         match state, message with
                         | _, ReadSnapshot reply ->
                             reply.Reply(ConnectionLifecycle.snapshot state)
                             state
-                        | Idle _, BeginConnect(settings, secrets, reply) ->
+                        | _, ReadMode reply ->
+                            let mode =
+                                match state with
+                                | Idle _ -> if simulation.IsSome then SimulatedRobot else RealRobot
+                                | Opening(operation, _)
+                                | Online operation
+                                | Cancelling(operation, _)
+                                | Closing(operation, _, _) -> operation.Mode
+
+                            reply.Reply mode
+                            state
+                        | Online operation, ReadArmAccess reply ->
+                            let access =
+                                operation.Remote
+                                |> Option.bind (function
+                                    | :? IArmSession as arms -> arms.ArmAccess
+                                    | _ -> None)
+                                |> Option.orElseWith (fun () ->
+                                    operation.SimulationEndpoint
+                                    |> Option.bind (fun uri ->
+                                        if uri.Port > 65533 then
+                                            None
+                                        else
+                                            Some
+                                                { Endpoint = Uri $"ws://127.0.0.1:{uri.Port + 2}/arms"
+                                                  Token = "simulation" }))
+
+                            reply.Reply access
+                            state
+                        | _, ReadArmAccess reply ->
+                            reply.Reply None
+                            state
+                        | Idle _, BeginConnect(settings, secrets, mode, reply) ->
                             try
                                 let id = Guid.NewGuid()
 
-                                let remote =
-                                    if simulation.IsSome then
+                                let remote, endpoint =
+                                    match mode, simulation, simulationFactory with
+                                    | SimulatedRobot, Some uri, _ -> None, Some uri
+                                    | SimulatedRobot, None, Some create -> Some(create ()), None
+                                    | SimulatedRobot, None, None -> failwith "No local simulator configured."
+                                    | RealRobot, _, _ ->
+                                        Some(factory settings secrets (fun text -> inbox.Post(Progress(id, text)))),
                                         None
-                                    else
-                                        Some(factory settings secrets (fun text -> inbox.Post(Progress(id, text))))
 
                                 let operation =
                                     { Id = id
                                       Cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 60.0)
+                                      Mode = mode
+                                      SimulationEndpoint = endpoint
                                       Remote = remote }
 
                                 start operation
@@ -265,7 +325,7 @@ type ManagedConnection
                             with error ->
                                 reply.Reply(Error error.Message)
                                 state
-                        | _, BeginConnect(_, _, reply) ->
+                        | _, BeginConnect(_, _, _, reply) ->
                             reply.Reply(Error "A connection is already starting or active.")
                             state
                         | Opening(operation, _), Progress(id, text) when id = operation.Id -> Opening(operation, text)
@@ -304,7 +364,12 @@ type ManagedConnection
                             finish operation waiters feedback
                         | _ -> state
 
-                    emit next
+                    let snapshot = ConnectionLifecycle.snapshot next
+
+                    // Status reads and ignored messages must not feed new UI effects back into this mailbox.
+                    if snapshot <> previous then
+                        changed.Trigger snapshot
+
                     return! loop next
                 }
 
@@ -317,10 +382,15 @@ type ManagedConnection
 
     member _.Changed = changed.Publish
     member _.Snapshot = agent.PostAndReply ReadSnapshot
-    member _.Simulation = simulation.IsSome
+    member _.Mode = agent.PostAndReply ReadMode
+    member this.Simulation = this.Mode.IsSimulation
+    member _.ArmAccess = agent.PostAndReply ReadArmAccess
 
-    member _.Connect(settings, secrets) =
-        agent.PostAndReply(fun reply -> BeginConnect(settings, secrets, reply))
+    member _.Connect(settings, secrets, ?mode) =
+        let selected =
+            defaultArg mode (if simulation.IsSome then SimulatedRobot else RealRobot)
+
+        agent.PostAndReply(fun reply -> BeginConnect(settings, secrets, selected, reply))
 
     member _.DisconnectAsync() =
         agent.PostAndAsyncReply BeginDisconnect |> Async.StartAsTask :> Task

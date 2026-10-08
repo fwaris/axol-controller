@@ -1,8 +1,10 @@
 <Project>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <FsIKPackageVersion>0.1.0-local.7</FsIKPackageVersion>
   </PropertyGroup>
   <ItemGroup>
+    <PackageVersion Include="FsIK" Version="$(FsIKPackageVersion)" />
     <PackageVersion Include="FSharp.Core" Version="11.0.100" />
     <PackageVersion Include="Avalonia" Version="11.3.18" />
     <PackageVersion Include="Avalonia.Desktop" Version="11.3.18" />

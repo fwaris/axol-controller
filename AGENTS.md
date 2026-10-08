@@ -169,3 +169,37 @@ To the extent feasible, use .fsx script file for scripting over powershell as th
 - Limit mutable SSH, stream, timer, and socket resources to thin transport or framework boundaries.
 - Keep Connect disarmed; cancelling startup or disconnecting must stop the adapter before service restoration. Never reconnect into an old motion command.
 - Test lifecycle transitions with simulated transports; run `dotnet test Axol.slnx -c Release`, Python adapter tests, and Fantomas before delivery.
+
+## Camera streaming
+
+- Keep camera capture in separate robot processes and video traffic on a separate SSH connection from motor commands.
+- Use immutable DU camera/session states and typed Elmish messages for camera status. Coalesce JPEG frames at the transport boundary and update image controls outside Elmish; never queue every frame on the UI thread.
+- Read the existing camera assignments. Camera startup/failure must neither arm wheels nor restart the ZED daemon. Clear stale images and release cameras before restoring axol.service.
+
+## Arm pose and hold
+
+- Keep proposals, planning, enabling, and starting as distinct typed actions. Model/chat responses never grant motor authority.
+- Connect arms read-only. Exclude grippers from pose-only enable; preserve torque on Stop and disconnect. Never clear SDK faults or automatically resume an old plan.
+- Enforce stationary base operation in both UI and robot processes. Keep IK, model inference, and camera work separate from the arm target loop.
+- Bind saved poses to robot/model identity and separate simulation identity. Validate trajectories independently of model text.
+- Use simulated transports for development; physical enabling/movement requires explicit operator action and commissioning.
+
+
+## FsIK local package
+
+The geometry, bounded IK solver and trajectory implementation live in the standalone sibling FsIK repository. The controller planner, Kinematics integration tests and benchmarks reference the FsIK NuGet package; do not reintroduce a controller solver source project or linked FsIK sources.
+
+Keep the local feed in NuGet.Config and the pinned FsIKPackageVersion in Directory.Packages.props. Build the library's local package with its F# scripts/Build.fsx pack worker. Package versions are immutable: bump FsIKVersion for changed library code, validate that package against the frozen corpus and independent oracle, then bump the controller's pinned version. The BundleMathNetPlanner target tracks the pinned package DLL so the embedded Linux ARM64 worker stays current.
+
+After integration, run the complete F# controller and Python adapter suites, compile the benchmark consumer, and check Fantomas. Keep source extraction, offline validation and building separate from robot enabling or deployment. Preserve the existing JSON planner protocol, reviewed plans, model identity and explicit Start behavior.
+
+
+## Supervised navigation hold
+
+The operator-approved Cosmos navigation workflow is the explicit exception to
+stationary-base arm hold. Arm manipulation/planning still requires a stationary
+base. Only NavigationHoldingArms with a robot-verified taught pose permits bounded
+reviewed base steps; it excludes arm/gripper/lift movement. Preserve robot-side
+arm/camera freshness, 2-degree hold tracking, 150 ms UI expiry, 0.5-second step
+deadline, proposal/session/frame bindings, single-owner transport and explicit Start.
+See docs/COSMOS_NAVIGATION.md. Never broaden keyboard authority through this exception.

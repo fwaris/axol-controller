@@ -99,6 +99,8 @@ class Hardware:
 class Controller:
     """Event-loop-owned state. Expiry/stop revokes the arm epoch permanently."""
     def __init__(self, driver, clock=time.monotonic):
+        from arm_interlock import Interlock
+        self.interlock = Interlock(clock=clock)
         self.driver = driver
         self.clock = clock
         self.generation = None
@@ -106,6 +108,8 @@ class Controller:
         self.epoch = 0
         self.armed = False
         self.last_input = None
+        self.navigation = None
+        self.used_proposals = set()
         self.motion = Motion()
         self.reason = "Waiting for a controller"
         self.fault = None
@@ -116,6 +120,7 @@ class Controller:
         self.stop("New connection; explicit arming required")
         self.generation = str(uuid.uuid4())
         self.sequence = 0
+        self.used_proposals.clear()
         return self.generation
 
     def release(self, generation):
@@ -124,6 +129,7 @@ class Controller:
             self.generation = None
 
     def stop(self, reason):
+        self.navigation = None
         self.armed = False
         self.motion = Motion()
         self.last_input = None
@@ -136,6 +142,14 @@ class Controller:
                 self.fault = f"Zero command failed: {error}"
 
     def tick(self):
+        if self.navigation is not None and self.armed:
+            issue = self.interlock.navigation_error(self.navigation)
+            if issue:
+                self.stop(issue)
+            elif self.clock() >= self.navigation['deadline']:
+                self.stop('Navigation step completed; new observation and review required')
+        elif self.interlock.locked and self.armed:
+            self.stop("Arm mode locks out wheel driving")
         fault = self.driver.fault
         if fault:
             self.fault = fault
@@ -145,6 +159,7 @@ class Controller:
             self.stop("Input expired; explicit rearming required")
         if self.driver.enabled:
             self.driver.command(self.motion if self.armed else Motion())
+        self.interlock.publish_base(self.status())
 
     def status(self):
         return {"generation": self.generation, "epoch": self.epoch, "armed": self.armed,
@@ -174,7 +189,70 @@ class Controller:
                 pass  # Status queries never renew a movement lease.
             elif type(message.get("epoch")) is not int or message.get("epoch") != self.epoch:
                 raise ValueError("Expired arm epoch; explicitly rearm")
+            elif kind == 'navigation_prepare':
+                if self.armed or self.fault or self.driver.fault:
+                    raise ValueError('Stop fault-free base before navigation preparation')
+                binding = {k: str(uuid.UUID(message.get(k, ''))) for k in ('arm_generation', 'pose_id')}
+                binding['camera_source'] = self.interlock.read_snapshot('.camera-left_arm')['source_id']
+                issue = self.interlock.navigation_error(binding)
+                if issue:
+                    raise ValueError(issue)
+                if not self.driver.enabled:
+                    await self.driver.enable()
+                self.driver.command(Motion())
+                issue = self.interlock.navigation_error(binding)
+                if issue:
+                    raise ValueError(issue)
+                self.reason = 'Navigation wheels prepared stationary; observe, review and Start separately'
+            elif kind == 'navigation_start':
+                if self.armed or self.fault or self.driver.fault:
+                    raise ValueError('Navigation step requires fault-free, stopped base')
+                age = message.get('age_ms')
+                if type(age) not in (int, float) or not math.isfinite(age) or not 0 <= age <= 100 or message.get('can_move') is not True:
+                    raise ValueError('Fresh active UI required for navigation Start')
+                proposal = str(uuid.UUID(message.get('proposal_id', '')))
+                if proposal in self.used_proposals or len(self.used_proposals) >= 4096:
+                    raise ValueError('Navigation proposal consumed or session proposal budget exhausted')
+                binding = {k: str(uuid.UUID(message.get(k, ''))) for k in ('arm_generation', 'pose_id', 'camera_source')}
+                sequence_seen = message.get('camera_sequence')
+                if type(sequence_seen) is not int or sequence_seen < 1:
+                    raise ValueError('Exact reviewed camera observation required')
+                issue = self.interlock.navigation_error(binding, sequence_seen)
+                if issue:
+                    raise ValueError(issue)
+                action = message.get('action')
+                motion = {'forward': Motion(.05, 0, 0), 'turn_left': Motion(0, 0, .05),
+                          'turn_right': Motion(0, 0, -.05)}.get(action)
+                if motion is None:
+                    raise ValueError('Navigation supports only one bounded forward or yaw step')
+                # Consume before await; canceled starts never become reusable.
+                self.used_proposals.add(proposal)
+                if not self.driver.enabled:
+                    raise ValueError('Prepare navigation wheels stationary before reviewing a step')
+                issue = self.interlock.navigation_error(binding, sequence_seen)
+                if issue:
+                    raise ValueError(issue)
+                self.navigation = dict(binding, proposal_id=proposal, deadline=self.clock()+.5)
+                self.armed = True
+                self.motion = motion
+                self.last_input = self.clock()
+                self.reason = 'Executing reviewed navigation step; maximum 0.5 seconds'
+            elif kind == 'navigation_finish':
+                if self.navigation is not None:
+                    if message.get('proposal_id') != self.navigation['proposal_id']:
+                        raise ValueError('Navigation completion does not match active proposal')
+                    self.stop('Navigation step completed; new observation and review required')
+                # If a watchdog already stopped, retain its reason.
+            elif kind == 'navigation_pulse':
+                age = message.get('age_ms')
+                if self.navigation is None or message.get('proposal_id') != self.navigation['proposal_id']:
+                    raise ValueError('Expired navigation step; new review required')
+                if type(age) not in (int, float) or not math.isfinite(age) or not 0 <= age <= 100 or message.get('can_move') is not True:
+                    raise ValueError('Navigation UI heartbeat expired')
+                self.last_input = self.clock()  # Never extend the step deadline.
             elif kind == "arm":
+                if self.interlock.locked:
+                    raise ValueError("Exit arm mode before arming wheels")
                 if message.get("neutral") is not True:
                     raise ValueError("Release all keys before arming")
                 if self.armed:
@@ -188,6 +266,8 @@ class Controller:
                 self.last_input = self.clock()
                 self.reason = "Armed; hold Shift to drive"
             elif kind == "sample":
+                if self.navigation is not None:
+                    raise ValueError('Keyboard samples cannot override a navigation step')
                 values = [message.get(field) for field in ("forward", "left", "counterclockwise")]
                 if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
                     raise ValueError("Motion must contain finite numbers")
@@ -206,7 +286,14 @@ class Controller:
                 raise ValueError("Unknown command")
             return self.reply("ack", sequence)
         except Exception as error:
-            self.stop(f"Command rejected: {error}")
+            completed_pulse = (isinstance(message, dict) and message.get('kind') in ('navigation_pulse', 'navigation_finish')
+                               and message.get('proposal_id') in self.used_proposals
+                               and self.navigation is None and not self.armed
+                               and self.reason.startswith('Navigation step completed'))
+            if not completed_pulse:
+                self.stop(f"Command rejected: {error}")
+            # A delayed heartbeat is rejected, but cannot erase an already stopped completion.
+
             if not isinstance(error, ValueError):
                 self.fault = str(error)
             return self.reply("ack", sequence if type(sequence) is int else 0, str(error))
@@ -271,6 +358,12 @@ async def main_async(args):
         import os
         if not os.environ.get("AXOL_CONTROLLER_MANAGED_SESSION"):
             raise RuntimeError("Hardware mode must be started through session.py run")
+        # Match the installed SDK's control/camera core partition; never change host boot settings.
+        try:
+            from almond_axol.utils.affinity import pin_realtime
+            pin_realtime()
+        except ImportError:
+            pass
     driver = Simulator(args.simulation_enable_delay) if args.simulate else Hardware()
     controller = Controller(driver)
     stopped = asyncio.Event()

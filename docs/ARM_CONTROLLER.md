@@ -1,0 +1,376 @@
+# Arm pose and hold
+
+The Windows app uses F# discriminated unions and Elmish messages. It connects
+to a dedicated Python arm service through a separate SSH connection at
+`127.0.0.1:8768/arms`. The supervisor supplies a session token. The arm service
+binds only to Axol loopback, reads the installed settings, and uses the existing
+Rust controller. No VR is required.
+
+## Operator workflow
+
+1. Launch `scripts/Start-Controller.ps1`, open Settings, and Connect as usual.
+   Connect reads arm positions; it does **not** enable arms or wheels.
+2. Scroll to **Arms / Cosmos**. Check the workspace and supervise the robot.
+   **Enable Arms / Hold** enables seven joints per arm and holds the measured
+   pose. Gripper motors are excluded, avoiding jaw opening/calibration.
+   Base driving stays locked until disconnect.
+   Measured angles up to **0.2° outside a model limit** are accepted for
+   enabling/holding and planning, covering the observed −0.030° elbow reading. Larger
+   deviations are refused. The SDK still clamps targets to its installed
+   limits, so enabling may make a small correction. This is an application
+   allowance, not a manufacturer-specified tolerance. Planning projects a
+   boundary reading to the nearest legal angle (for example, −0.030° becomes
+   0.000°), matching SDK target clamping. Captured saved poses use the same
+   bounded projection. The review message lists each adjustment. All generated
+   starts, targets, and trajectory points satisfy the model limits. Planning
+   alone does not move the robot; you still press Start reviewed plan.
+3. Enter a name and **Capture measured pose** to save current joint angles.
+   Select a saved pose, or enter a request such as “raise the left hand 5 cm and
+   hold” and **Ask Cosmos**. Clarifications can be answered in the same input.
+4. Review the proposal, then **Apply proposal / Plan only**. This computes a
+   trajectory without movement. Review tip coordinates, all joint targets,
+   and estimated duration before **Start reviewed plan**.
+5. **Space / Stop** cancels movement and planning. Arms retain holding torque;
+   wheels stop/disarm. Focus loss, text entry, UI expiry, stale telemetry, and
+   connection loss also cancel movement. A new plan and explicit Start are
+   required to move again. Disconnect tears down the SDK while preserving
+   torque, then restores the previously running service. Arms may remain
+   energized after disconnect; Stop is not a torque-off or power-isolation action.
+
+
+## Reset to the configured rest pose
+
+After **Enable Arms / Hold**, click **Set VR baseline / Plan only**. This reads the
+installed SDK rest angles and any saved `teleop.rest_pose_left/right` overrides.
+The hardware target is the SDK IK worker's settled VR startup pose, not just these raw angles. Both arms are included; grippers are excluded. Review all joint targets and the
+duration, then press **Start reviewed plan**. After completion, request a hand
+translation and plan it from the fresh measured rest pose. Reset never starts
+automatically, and uses the SDK model regardless of the hand-planner selection.
+
+Reset uses a slow quintic joint return with the existing joint, velocity,
+acceleration, tip-speed and cross-arm limits. For SDK capsule overlaps already
+present at the start, every reset sample must preserve or improve that starting
+clearance (one micrometre numerical tolerance). Other pairs retain their normal
+clearance floors, and the endpoint must pass all original floors. Ordinary plans
+retain their existing collision checks. If these conditions cannot be met, reset
+is rejected without a startable plan.
+
+Real reset execution uses the installed SDK ContactWatchdog with the configured
+positive reset torque threshold (6 Nm fallback when teleop disables its guard).
+Missing/invalid torque feedback or a contact trip faults and stops the plan,
+retaining holding torque; inspect before reconnecting. The base, focus, epoch,
+freshness and explicit Start interlocks also remain active. External obstacles
+are not modeled, so check both arms' workspace before starting.
+
+Validation on 2026-10-07: 93 .NET tests and 84 adapter tests; Fantomas. A numerical
+run on Axol's installed SDK, using the reported straight-arm snapshot, accepted
+the rest trajectory (919 frames, 7.65 s). FsIK then accepted a left-hand +50.8 mm
+translation from that rest target (9.9083 s, measured FK delta +50.7970 mm with
+0.000316 mm forward error). This was offline planning only; no motors were
+enabled or moved by the verification. Current measured poses are revalidated
+when the operator requests a plan.
+
+## Individual joint control
+
+Under **Manual joint control**, enter a step in degrees (default 1°, maximum 5°).
+Each arm has − / + buttons for shoulder_1, shoulder_2, shoulder_3, elbow,
+wrist_1, wrist_2, and wrist_3. These buttons plan a single joint change from the
+fresh measured pose. All other joints keep their legal held positions. Review
+the joint targets and duration, then press **Start reviewed plan** to move.
+No Cosmos request is needed. Repeated planning clicks do not accumulate queued
+motion. Stop invalidates the plan and retains holding torque.
+
+Joint steps use a smooth joint-space trajectory with the same velocity,
+acceleration, tip-speed, collision, stationary-base, and expiry checks as other
+plans. A requested target outside the model limits is rejected. The existing
+0.2° measured sensor allowance applies to the planning start, not to expanding
+joint travel or suppressing SDK faults. Individual joints are operator controls;
+Cosmos still supports only the proposal types below.
+
+Supported Cosmos proposals are hold-current, move-both-arms-to-saved-pose, and translate
+one hand by up to 10 cm while preserving orientation. Translation coordinates
+are relative to the URDF robot root: **forward, left, up**, in metres, not a room
+frame. The other arm stays fixed. Rotation, model-generated joint commands, object reaching,
+grasping, pick/place, and world-fixed holding are rejected in this release.
+
+Pose and Cosmos settings persist in `%LOCALAPPDATA%\Axol.Controller\poses.json`.
+Poses are associated with the robot host and SHA-256 of the SDK URDF. Simulation
+uses a distinct identity so simulated poses cannot be selected for real hardware.
+
+## Cosmos
+
+Default OpenAI-compatible endpoint: `http://127.0.0.1:8000/v1`.
+Default served model: `nvidia/Cosmos3-Edge`. Save an alternative URL/model in the
+arm panel. The app does not launch a model server. The server must support
+`response_format: json_schema`; malformed, unsupported, or oversized replies
+are rejected. Recent camera snapshots, when available, provide context only.
+They are not calibrated obstacle clearance or 3D target measurements.
+
+Structured proposals set `chat_template_kwargs.enable_thinking=false`, using
+[NVIDIA's documented non-thinking mode](https://huggingface.co/nvidia/Cosmos3-Edge#vllm)
+with the JSON schema. The workstation's manually started container is
+`cosmos3-edge-axol`, serving the existing model directory read-only and offline
+on Windows loopback port 8000. It accepts up to three images per request for
+the head and wrist views and has no automatic restart policy. To start it:
+
+```powershell
+docker desktop start
+docker start cosmos3-edge-axol
+curl.exe http://127.0.0.1:8000/health
+```
+
+**Copy Cosmos chat** copies the full retained conversation, including replies
+above the six messages currently shown. **Clear Cosmos chat** clears the input,
+conversation, and current proposal. A late reply to a cleared request is ignored.
+These actions keep the robot connection, arm state, and saved poses unchanged.
+
+Literal requests such as **raise left hand 2 inches** or **lower right hand 1 cm**
+are parsed locally into typed proposals, with an explicit local-source label.
+They bypass inference, preserve exact units, and still require Plan, review,
+and Start. Compound or ambiguous requests continue through Cosmos.
+
+Numeric inch distances are converted to metres before inference. For an explicit
+raise/lower request with one metre distance, the numeric schema preserves that
+distance rather than letting the model round it (2 inches = 0.0508 metres).
+The model supplies a proposal; the separate robot planner checks physical
+reachability. Rejected malformed replies include a bounded excerpt of Cosmos's
+response in the chat, which can be copied for troubleshooting.
+
+Cosmos returns a typed proposal, never joint trajectories or motor authority.
+Heavy SDK IK and planning run in an isolated worker process. First use can take
+several minutes for JAX compilation; the arms keep holding meanwhile. Stop
+cancels the worker and invalidates its result.
+
+## Limits and lifecycle
+
+Targets run at 120 Hz through the installed 240 Hz Rust controller with its
+150 ms watchdog. Planned joint velocity/acceleration limits are 0.1 rad/s and
+0.2 rad/s²; gripper-tip speed is at most 0.02 m/s. Translation post-validation
+requires at most 5 mm position/path error and 5° orientation error. Measured
+joint convergence must be within 2°; failures cancel and hold.
+
+The service validates joint limits, SDK torso/arm collision distances, and a
+conservative sampled cross-arm clearance approximation. These checks do not
+model objects, people, cables, loads, or full link meshes. Use a supervised,
+clear workspace. External collision perception is a future extension.
+
+Commands use per-connection generations, increasing sequence numbers and
+motion epochs. Only one client owns the arms; the F# transport keeps one pending
+command and one unacknowledged command. The sender never refreshes an expired
+UI timestamp. A robot-local interlock confirms fresh stationary/parked base
+status before enabling and throughout execution. Reconnect returns read-only
+and cannot revive old motion.
+
+The manual supervisor stops `axol.service` only after idle/ownership checks.
+It inherits the session lock into workers and refuses restoration while any
+controller or worker remains. If arm shutdown times out or fails, it retains
+the recovery state for inspection instead of restarting a competing owner.
+`-RestoreAfterCrash` requires confirmed teardown. No boot, calibration, SDK,
+gain, or fault-reset changes are made.
+
+## Validation
+
+`scripts/Start-Controller.ps1 -Simulation` starts the base, cameras, and arms
+with a shared interlock. It exercises all app controls without hardware.
+`dotnet test Axol.slnx -c Release` covers protocol, proposal validation, HTTP
+camera context, UI review gates, expiry, reconnect, and transport loss.
+`.venv/Scripts/python.exe -m unittest discover -s robot/tests -v` covers
+planning limits, stationary-base exclusion, command rejection, stop/hold,
+watchdogs, and restoration refusal.
+
+Hardware commissioning remains necessary: support/check the arms, verify
+measured signs, enable holding first, test tiny translations individually,
+verify stopping and disconnect behavior, and measure tracking under the actual
+load. Development tests do not enable physical motors.
+
+The bundled simulator URDF is from the MIT-licensed
+[Axol SDK revision 823cc3b](https://github.com/almond-bot/axol/tree/823cc3b5a6f0e64c733ecf815e8178c917c389ae).
+Its license is retained in `robot/AXOL_SDK_LICENSE`. Hardware uses the installed
+SDK's model and planners; [Axol documentation](https://docs.almond.bot/) is the
+upstream reference.
+
+
+## Arm-channel acknowledgement timeouts
+
+Stationary arm commands/status have a bounded 3 s acknowledgement deadline to
+tolerate SDK startup and planning-related delays. Start, movement pulses, and
+every command while the latest status is Moving retain the 750 ms deadline.
+The robot's 150 ms movement-authority expiry, SDK watchdogs, telemetry limits,
+and explicit Start requirements are unchanged. No timeout retries a command or
+reconnects automatically. Errors identify the command, phase and deadline;
+disconnect/reconnect the complete session before planning again.
+
+The base and arm channels are separate: Session Ready with ArmsOffline means
+the base session remains connected, while arms have no usable telemetry or
+startable plan. A canceled arm channel can retain arm holding torque. Editing
+request text or deactivating the window revokes movement authority. While
+numerical planning is running, it may finish without granting movement authority.
+During movement these events still Stop; explicit Stop or Space also cancels
+planning. These
+Stop events do not themselves request a transport disconnect.
+
+Regression checks cover a 1 s stationary reply delay, a stationary delay beyond
+3 s, and the unchanged 750 ms deadline during movement. These use a fake server
+and never enable hardware.
+
+
+## Settled VR startup baseline
+
+VR startup constructs `IKWorker`, calls `_settle_rest_pose`, updates its rest
+angles, and computes the startup trajectory to that settled pose. The configured
+rest is only the seed. Settling holds the original hand poses and optional elbow
+hints while balancing manipulability; the worker then pins its preferred posture
+to the result. Sources: the installed SDK 0.2.17 `teleop/config.py`,
+`teleop/worker.py` (`IKWorker.__init__`, `_settle_rest_pose`, `run_ik_worker`), and
+`teleop/teleop.py` shared settings loader. Upstream:
+https://github.com/almond-bot/axol/blob/v0.2.17/almond_axol/teleop/worker.py
+
+The controller now invokes that SDK settling method using numerical dependencies
+only, without creating VRTeleop or owning the motor bus. It loads both teleop and
+kinematics settings through the same SDK `load_store/shared_config` paths and
+caches the result within the planner process, returning copies to callers. There
+is no silent raw-angle fallback in real mode if settling fails.
+
+Observed on Axol, 2026-10-07 (degrees, shoulder_1/2/3, elbow, wrist_1/2/3):
+
+| Pose | Left | Right |
+|---|---|---|
+| Raw configured rest | −9, 0, 0, +18, 0, 0, −9 | +9, 0, 0, −18, 0, 0, +9 |
+| Settled VR baseline | −12.7026, ≈0, ≈0, +25.9284, ≈0, ≈0, −13.1088 | +12.7026, ≈0, ≈0, −25.9283, ≈0, ≈0, +13.1088 |
+
+These values are diagnostic observations; the target is recomputed from the
+installed SDK and saved settings, not hard-coded from this table.
+
+Real sessions require **Set VR baseline / Plan only → review → Start reviewed
+plan** before other arm plans. Planning alone does not establish the baseline;
+successful reviewed execution does. Stop preserves an established baseline;
+reconnect clears it. Later plans start at fresh measured joints, rather than
+pretending the arms remain at rest. The baseline is also passed to SDK planning
+as its preferred posture after worker restarts. FsIK retains bounded local
+solving from the measured seed; this does not add a posture objective to FsIK or
+force the robot back to rest before every movement. Simulation uses its existing
+initialized posture and nominal default rest without requiring the hardware SDK.
+
+Numerical verification accepted recovery from the reported straight-arm pose to
+the settled baseline: 1,020 frames, 8.4917 s. A following FsIK left-hand +50.8 mm
+translation passed independent SDK checks: 8.4833 s, tip delta +50.7974 mm with
+0.000295 mm forward error. All checks were offline; no physical movement was
+performed. The rest-specific recovery bounds and contact guard remain required.
+
+
+The requested +100 mm left-hand translation also passed from the settled baseline
+with the right arm fixed: planned duration 13.9333 s, FK displacement +99.9984 mm
+up and 0.000219 mm forward. These durations describe motion playback, not IK
+solve latency. Final validation: 96 .NET tests, 86 Python adapter tests, Fantomas.
+
+
+## Disarmed base acknowledgement deadline
+
+A base reply timeout ends the managed session, including its arm and camera
+channels. Previously every non-Arm base reply had a 1 s deadline, even while
+the wheels were disarmed and the operator was enabling arms. Disarmed base
+replies now have a bounded 3 s deadline. Armed base replies retain 1 s, explicit
+wheel Arm retains 10 s, and the independent 150 ms movement lease remains
+unchanged. No command is retried, queued as a backlog, or automatically resumed.
+
+Timeout errors now identify the base command, armed state and deadline. Copied
+arm diagnostics include the session message, session error and base transport
+error, with session transitions retained in the event history. The small encoder
+boundary readings do not themselves disconnect a session.
+
+Regression coverage: 1.5 s disarmed replies remain connected, disarmed replies
+beyond 3 s disconnect, and armed replies still fail at 1 s. Final .NET validation:
+100 tests passed; formatting checked with Fantomas.
+
+
+Hardware connectivity verification on 2026-10-07: a real, disarmed base and
+read-only arm session remained Ready for 90.1 s, with 1,767 base updates and
+ArmsConnected/ReadOnlyArms at completion. No wheel Arm, Enable Arms or Start
+commands were sent. The session then disconnected orderly and restored
+axol.service. This verifies idle connectivity; arm-enabled movement still
+requires an operator-supervised trial. Complete Python adapter suite: 86 passed.
+
+
+Baseline workflow update (2026-10-07): the plan status, full preview and always
+visible Start reviewed plan button are immediately below the arm controls.
+Start remains disabled until a validated preview exists. The baseline button
+no longer depends on the unrelated manual joint-step field. A keyed preview
+container preserves editable-control focus across plan-status changes.
+Simulated transport coverage verifies focus loss during planning preserves
+numerical work but revokes authority, and explicit Stop still cancels it.
+
+The latest recorded real pose (right joint 3 approximately 1.3593 rad) fails
+the direct reset's starting-clearance recovery check: `SDK reset worsens
+starting clearance; use guarded teleoperation recovery`. No physical move was
+executed. A collision-aware SDK alternative was investigated offline; the
+corrected remote evaluation rejected it with `Plan cannot meet conservative
+motion limits`. The
+production clearance checks remain in force, and there is no startable reset
+plan for this recorded pose from either tested path. Validation: 101 .NET
+tests and all 86 Python adapter tests passed; Fantomas left all five changed
+F# files unchanged.
+
+
+Native SDK reset integration (2026-10-07)
+---------------------------------------
+The real Set VR baseline action now reuses IKWorker's settled rest pose and
+compute_reset_trajectory with the saved teleoperation and kinematics settings.
+It supersedes the direct reset interpolation and conservative reset retiming
+described above. Ordinary hand translations, saved poses and manual joint steps
+retain their existing planning limits and validation.
+
+The native reset uses the SDK collision-aware projection and command-step guard,
+rather than the additional application's monotonic-overlap recovery rule. Its
+samples remain finite and within commanded joint bounds; only the existing 0.2°
+boundary allowance may be projected to a legal joint boundary. Playback uses the
+SDK VRTeleopCore one waypoint at a time, at most once per 120 Hz time slot. It
+never skips forward after a delayed tick. Native resets have a 30-second cap.
+The configured SDK motor tracker ceilings are used so the core can follow reset
+commands. Other planned trajectories still have 0.1 rad/s, 0.2 rad/s² and 2 cm/s
+tip limits. Simulation retains its conservative interpolated reset.
+
+Connect stays read-only. Enable Arms holds the measured pose. Planning does not
+move or initialize the baseline. Start requires a reviewed current plan, fresh
+operator authority, fresh telemetry and a stationary base. Stop cancels SDK
+playback and retains measured hold. A reset contact trip enters SDK gravity
+compensation, reports a fault and requires explicit operator recovery; it never
+automatically restarts. Grippers are excluded from motor ownership and do not
+open, unlike native VR's optional gripper ramp.
+
+Commissioning: the standalone SDK physical trial completed the 259-waypoint
+reset in 2.1583 seconds with a measured worst joint error of 0.4013°. It left
+the arms holding and restored axol.service. The new app numerical planner was
+then checked on Axol from the same starting joints: the 2.1583-second reset
+and settled endpoint passed, including projection of a −0.080° left-elbow
+sensor boundary reading. No additional physical movement was made during
+app integration. Adapter regression suite: 90 tests passed.
+
+Final integration validation: 101 .NET tests and 90 adapter tests passed.
+Fantomas left ArmView.fs unchanged. The new planner and HardwareArms SDK
+playback were exercised numerically on Axol: 259 frames, zero endpoint
+error relative to the validated target, and cancellation cleared the SDK
+reset core. The desktop DLL's embedded planner/server hashes match source.
+
+
+Arm workflow simplification (2026-10-07)
+--------------------------------------
+The native VR baseline reset is now optional. Hand and joint plans start from
+the robot's latest measured pose, with all existing SDK/FsIK trajectory checks.
+A completed reset still supplies the SDK posture preference for later plans.
+Planning alone does not move or mark the reset as completed.
+
+Typing and window deactivation retain idle previews and numerical planning,
+while clearing movement authority and discarding any pending Start command.
+Active movement still stops. Explicit Stop/Space, disconnect and session loss
+still cancel plans; returning to the app never resumes movement automatically.
+Robot-side freshness, stationary-base exclusion and start-pose comparison are
+unchanged. UI planning buttons use connection/arm phase rather than flickering
+disabled on a delayed telemetry update; the robot validates its current readings
+before accepting the request. Pose capture still requires fresh measured joints.
+Planner selection is available with a reviewed preview; it affects future
+planning requests, never changes the current preview or starts motion.
+The arm panel now explains unavailable controls and identifies already-enabled
+arms. Clear-workspace confirmation remains required for enable/start controls.
+
+Native reset planning now leaves the inherited realtime CPU before JAX work,
+using the SDK IK core (or a background core when IK and realtime overlap).

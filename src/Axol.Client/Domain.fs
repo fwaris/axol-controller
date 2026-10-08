@@ -3,6 +3,12 @@ namespace Axol.Client
 open System
 open System.Diagnostics
 
+type RobotConnectionMode =
+    | RealRobot
+    | SimulatedRobot
+
+    member this.IsSimulation = this = SimulatedRobot
+
 [<RequireQualifiedAccess>]
 type DriveKey =
     | Forward
@@ -89,9 +95,29 @@ module RuntimeSnapshot =
           Robot = None
           Error = None }
 
+type NavigationDirection =
+    | ForwardStep
+    | TurnLeftStep
+    | TurnRightStep
+
+type NavigationStep =
+    { ProposalId: Guid
+      BaseGeneration: Guid
+      BaseEpoch: int64
+      ArmGeneration: Guid
+      PoseId: Guid
+      CameraSource: Guid
+      CameraSequence: int64
+      ObservedAt: int64
+      Direction: NavigationDirection }
+
 [<RequireQualifiedAccess>]
 type ControlCommand =
     | Arm
     | Stop
     | Sample of InputSnapshot
+    | NavigationStart of NavigationStep * InputSnapshot
+    | NavigationPulse of Guid * InputSnapshot
+    | NavigationFinish of Guid
+    | NavigationPrepare of armGeneration: Guid * poseId: Guid
     | Status

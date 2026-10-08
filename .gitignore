@@ -5,6 +5,9 @@
 .idea/
 .vs/
 temp/
+artifacts/
 TestResults/
 *.user
 *.log
+
+examples/box-lift/*motion.json

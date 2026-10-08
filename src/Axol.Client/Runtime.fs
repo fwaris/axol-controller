@@ -32,12 +32,19 @@ module private Wire =
             | Error error -> return raise (IOException $"Invalid robot reply: {error}")
         }
 
+type private NavigationTransport =
+    | NoNavigation
+    | PrepareNavigationTransport of Guid * Guid
+    | QueuedNavigation of NavigationStep
+    | RunningNavigation of NavigationStep * int64
+
 /// Owns one transport worker. Only fresh UI snapshots can renew a motion lease.
 type ControllerRuntime() =
     let gate = obj ()
     let changed = Event<RuntimeSnapshot>()
     let mutable snapshot = RuntimeSnapshot.offline
     let mutable input = InputSnapshot.empty
+    let mutable navigation = NoNavigation
     let mutable pendingStop = false
     let mutable pendingArm = false
     let mutable locallyStopped = true
@@ -51,6 +58,7 @@ type ControllerRuntime() =
     let stop () =
         let value =
             lock gate (fun () ->
+                navigation <- NoNavigation
                 pendingStop <- true
                 pendingArm <- false
                 locallyStopped <- true
@@ -138,8 +146,43 @@ type ControllerRuntime() =
                                 if pendingStop || (server.Armed && (not fresh || not input.CanDrive)) then
                                     pendingStop <- false
                                     pendingArm <- false
+                                    navigation <- NoNavigation
                                     locallyStopped <- true
                                     ControlCommand.Stop
+                                elif navigation <> NoNavigation then
+                                    match navigation with
+                                    | PrepareNavigationTransport(generation, pose) ->
+                                        navigation <- NoNavigation
+                                        ControlCommand.NavigationPrepare(generation, pose)
+                                    | QueuedNavigation step when
+                                        fresh
+                                        && input.CanDrive
+                                        && step.BaseGeneration = server.Generation
+                                        && step.BaseEpoch = server.Epoch
+                                        && Stopwatch.GetElapsedTime(step.ObservedAt).TotalSeconds <= 5.
+                                        ->
+                                        navigation <- RunningNavigation(step, Stopwatch.GetTimestamp())
+                                        locallyStopped <- false
+                                        ControlCommand.NavigationStart(step, input)
+                                    | RunningNavigation(_, _) when not server.Armed ->
+                                        navigation <- NoNavigation
+                                        locallyStopped <- true
+                                        ControlCommand.Status
+                                    | RunningNavigation(step, started) when
+                                        fresh
+                                        && input.CanDrive
+                                        && server.Armed
+                                        && Stopwatch.GetElapsedTime(started).TotalMilliseconds < 500.
+                                        ->
+                                        ControlCommand.NavigationPulse(step.ProposalId, input)
+                                    | RunningNavigation(step, _) ->
+                                        navigation <- NoNavigation
+                                        locallyStopped <- true
+                                        ControlCommand.NavigationFinish step.ProposalId
+                                    | _ ->
+                                        navigation <- NoNavigation
+                                        locallyStopped <- true
+                                        ControlCommand.Stop
                                 elif pendingArm then
                                     pendingArm <- false
 
@@ -165,15 +208,42 @@ type ControllerRuntime() =
                     let payload = Protocol.encode server sequence command
                     use budget = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token)
 
-                    budget.CancelAfter(
-                        if command = ControlCommand.Arm then
+                    let timeout =
+                        if
+                            command = ControlCommand.Arm
+                            || (match command with
+                                | ControlCommand.NavigationPrepare _ -> true
+                                | _ -> false)
+                        then
                             TimeSpan.FromSeconds 10.0
+                        elif not server.Armed then
+                            // A stationary reply can be delayed by SDK startup or arm enable.
+                            // This transport deadline never renews the robot's 150 ms motion lease.
+                            TimeSpan.FromSeconds 3.0
                         else
-                            TimeSpan.FromMilliseconds 120.0
-                    )
+                            TimeSpan.FromSeconds 1.0
 
-                    do! socket.SendAsync(ArraySegment payload, WebSocketMessageType.Text, true, budget.Token)
-                    let! reply = Wire.receive socket budget.Token
+                    budget.CancelAfter timeout
+
+                    let! reply =
+                        task {
+                            try
+                                do!
+                                    socket.SendAsync(
+                                        ArraySegment payload,
+                                        WebSocketMessageType.Text,
+                                        true,
+                                        budget.Token
+                                    )
+
+                                return! Wire.receive socket budget.Token
+                            with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                                return
+                                    raise (
+                                        TimeoutException
+                                            $"Base acknowledgement timed out after {timeout.TotalMilliseconds:F0} ms for {command} (armed={server.Armed})."
+                                    )
+                        }
 
                     if
                         reply.Kind <> "ack"
@@ -191,6 +261,8 @@ type ControllerRuntime() =
                     do! Task.Delay(20, cancellation.Token)
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
+            | :? OperationCanceledException ->
+                lastError <- Some "Connection ended: the robot connection or reply timed out. Rearm after reconnecting."
             | error -> lastError <- Some $"Connection ended: {error.Message}. Rearm after reconnecting."
 
             socket.Abort()
@@ -206,6 +278,7 @@ type ControllerRuntime() =
                         pendingStop <- false
                         locallyStopped <- true
                         input <- InputSnapshot.empty
+                        navigation <- NoNavigation
 
                         snapshot <-
                             { RuntimeSnapshot.offline with
@@ -248,6 +321,44 @@ type ControllerRuntime() =
                 else
                     Error "Release all keys and focus the controller before arming."
             | _ -> Error "Connect to a fault-free, disarmed robot first.")
+
+    member _.PrepareNavigation(armGeneration, poseId) =
+        lock gate (fun () ->
+            match snapshot.Connection, snapshot.Robot with
+            | ConnectionState.Connected, Some robot when
+                not robot.Armed
+                && robot.Fault.IsNone
+                && navigation = NoNavigation
+                && not pendingStop
+                ->
+                navigation <- PrepareNavigationTransport(armGeneration, poseId)
+                Ok()
+            | _ -> Error "Stop the base and wait before preparing navigation wheels")
+
+    member _.StartNavigation(step: NavigationStep) =
+        lock gate (fun () ->
+            match snapshot.Connection, snapshot.Robot with
+            | ConnectionState.Connected, Some robot when
+                not robot.Armed
+                && robot.Fault.IsNone
+                && not pendingStop
+                && not pendingArm
+                && navigation = NoNavigation
+                ->
+                if
+                    step.BaseGeneration = robot.Generation
+                    && step.BaseEpoch = robot.Epoch
+                    && input.CanDrive
+                    && InputSnapshot.isFresh (Stopwatch.GetTimestamp()) input
+                    && InputSnapshot.isNeutral input
+                    && Stopwatch.GetElapsedTime(step.ObservedAt).TotalSeconds <= 5.
+                then
+                    navigation <- QueuedNavigation step
+                    revision <- revision + 1L
+                    Ok()
+                else
+                    Error "Focus the app, release keys and review a fresh navigation observation"
+            | _ -> Error "Navigation requires a stopped, fault-free robot and no pending command")
 
     member _.Stop() = stop ()
 

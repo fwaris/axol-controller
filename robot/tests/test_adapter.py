@@ -111,25 +111,34 @@ class SessionTests(unittest.TestCase):
     def test_idle_service_accepted(self):
         idle_payloads({"running": False, "lockout": None}, [{"status": "completed"}])
 
-    def exercise_session(self, active=True, idle_error=None, child_error=None):
+    def exercise_session(self, active=True, idle_error=None, child_error=None, diagnostic_pids=()):
         @contextmanager
         def fake_ownership():
             yield 42
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "state.json"
-            report = {"service": "active" if active else "inactive", "wheel_controllers": [],
+            report = {"service": "active" if active else "inactive", "wheel_controllers": list(diagnostic_pids),
+                      "service_pid": 100,
                       "interpreter": "/existing/sdk/python", "almond_home": "/existing/settings"}
             child = MagicMock()
             child.wait.return_value = 0
             child.poll.return_value = 0
+            child.stdout.readline.side_effect = [b"ARM_READY 8768\n", b"VIDEO_READY port=8767\n"]
             with patch.object(session, "STATE", state), \
                  patch.object(session, "ownership", fake_ownership), \
                  patch.object(session, "inspect_runtime", return_value=report), \
                  patch.object(session, "check_idle", side_effect=idle_error) as idle, \
+                 patch.object(session, "idle_service_proxy", side_effect=lambda pid, _service: pid in diagnostic_pids), \
                  patch.object(session, "command") as commands, \
-                 patch.object(session, "wheel_processes", return_value=[]), \
+                 patch.object(session, "wheel_processes", side_effect=[list(diagnostic_pids), [], []] if active and idle_error is None else None,
+                              return_value=[]), \
+                 patch.object(session, "session_workers", return_value=[]), \
+                 patch("select.select", return_value=([child.stdout], [], [])), \
                  patch.object(session.signal, "SIGHUP", 1, create=True), \
+                 patch.object(session.signal, "SIGKILL", 9, create=True), \
                  patch.object(session.signal, "signal"), \
+                 patch.object(session.os, "killpg", create=True) as terminate, \
+                 patch.object(session, "camera_group_alive", return_value=False), \
                  patch.object(session.subprocess, "Popen", return_value=child, side_effect=child_error) as spawn:
                 args = MagicMock(port=8766)
                 if idle_error or child_error:
@@ -137,6 +146,18 @@ class SessionTests(unittest.TestCase):
                         session.run_session(args)
                 else:
                     session.run_session(args)
+                    self.assertEqual(3, spawn.call_count)
+                    arm_spawn, video_spawn, base_spawn = spawn.call_args_list
+                    self.assertIn("arm_server.py", arm_spawn.args[0][2])
+                    self.assertIn("AXOL_CONTROLLER_ARM_TOKEN", arm_spawn.kwargs["env"])
+                    self.assertEqual(arm_spawn.kwargs["env"]["AXOL_CONTROLLER_INTERLOCK"], base_spawn.kwargs["env"]["AXOL_CONTROLLER_INTERLOCK"])
+                    self.assertIn("video_server.py", video_spawn.args[0][2])
+                    self.assertIn("AXOL_CONTROLLER_VIDEO_TOKEN", video_spawn.kwargs["env"])
+                    self.assertEqual((42,), video_spawn.kwargs["pass_fds"])
+                    self.assertEqual(session.subprocess.PIPE, video_spawn.kwargs["stdout"])
+                    self.assertEqual(session.subprocess.DEVNULL, video_spawn.kwargs["stderr"])
+                    self.assertEqual(2, child.stdout.readline.call_count)
+                    self.assertTrue(terminate.called, "Camera group must exit before restoration")
                 self.assertFalse(state.exists())
                 return commands.call_args_list, idle.call_count, spawn.call_args
 
@@ -144,7 +165,7 @@ class SessionTests(unittest.TestCase):
         calls, idle_count, spawn = self.exercise_session()
         self.assertEqual([("systemctl", "stop", "axol.service"), ("systemctl", "start", "axol.service")],
                          [call.args for call in calls])
-        self.assertEqual(1, idle_count)
+        self.assertEqual(2, idle_count)
         self.assertEqual((42,), spawn.kwargs["pass_fds"])
         self.assertTrue(spawn.kwargs["start_new_session"])
         self.assertEqual("/existing/settings", spawn.kwargs["env"]["ALMOND_HOME"])
@@ -153,6 +174,46 @@ class SessionTests(unittest.TestCase):
         calls, idle_count, _ = self.exercise_session(active=False)
         self.assertEqual([], calls)
         self.assertEqual(0, idle_count)
+
+    def test_idle_web_diagnostics_handover_and_restore_without_motor_authority(self):
+        calls, idle_count, spawn = self.exercise_session(diagnostic_pids=(201, 202))
+        self.assertEqual([("systemctl", "stop", "axol.service"), ("systemctl", "start", "axol.service")],
+                         [call.args for call in calls])
+        self.assertEqual(2, idle_count)
+        self.assertNotIn("enable", spawn.args[0])
+
+    def test_active_service_cannot_handover_diagnostics(self):
+        calls, _, spawn = self.exercise_session(diagnostic_pids=(201,), idle_error=RuntimeError("active operation"))
+        self.assertEqual([], calls)
+        self.assertIsNone(spawn)
+
+    def test_independent_controller_blocks_handoff_before_service_stop(self):
+        with patch.object(session, "check_idle"), \
+             patch.object(session, "idle_service_proxy", return_value=False):
+            for state in ("active", "inactive"):
+                with self.assertRaisesRegex(RuntimeError, "Another Axol Rust controller"):
+                    session.check_handoff({"service": state, "service_pid": 100, "wheel_controllers": [201]})
+
+    def test_service_proxy_identity_requires_mode_and_verified_ancestry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            def process(pid, parent, mode="proxy"):
+                path = proc / str(pid)
+                path.mkdir(exist_ok=True)
+                (path / "cmdline").write_bytes(f"/sdk/axol-rt\0{mode}\0".encode())
+                (path / "status").write_text(f"Name:\taxol-rt\nPPid:\t{parent}\n")
+            process(201, 100)
+            process(202, 201)
+            process(203, 999)
+            process(204, 100, "jelly")
+            process(205, 100, "serve")
+            process(206, 207)
+            process(207, 206)
+            for pid in (201, 202):
+                self.assertTrue(session.idle_service_proxy(pid, 100, proc))
+            for pid in (203, 204, 205, 206, 999):
+                self.assertFalse(session.idle_service_proxy(pid, 100, proc))
+            self.assertFalse(session.idle_service_proxy(201, 0, proc))
 
     def test_idle_refusal_never_stops_service(self):
         calls, _, spawn = self.exercise_session(idle_error=RuntimeError("active operation"))

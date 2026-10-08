@@ -39,6 +39,14 @@ type private SshFixture(?readyDelay: float) =
         |> Option.ofObj
         |> Option.defaultWith (fun () -> failwith "SSH fixture failed to start")
 
+    // Drain the redirected diagnostic pipe throughout the server's lifetime.
+    let stderrLines = System.Collections.Concurrent.ConcurrentQueue<string>()
+
+    do
+        server.ErrorDataReceived.Add(fun event -> event.Data |> Option.ofObj |> Option.iter stderrLines.Enqueue)
+
+        server.BeginErrorReadLine()
+
     let ready =
         server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 10.0).GetAwaiter().GetResult()
 
@@ -46,7 +54,7 @@ type private SshFixture(?readyDelay: float) =
         JsonDocument.Parse(
             ready
             |> Option.ofObj
-            |> Option.defaultWith (fun () -> failwith (server.StandardError.ReadToEnd()))
+            |> Option.defaultWith (fun () -> failwith (String.concat "\n" stderrLines))
         )
 
     let settings =
@@ -77,9 +85,20 @@ type private SshFixture(?readyDelay: float) =
 
         server.WaitForExit()
 
+    member _.Errors = String.concat "\n" stderrLines
+
     member _.Events =
         let path = Path.Combine(directory, "events.log")
-        if File.Exists path then File.ReadAllText path else ""
+
+        if File.Exists path then
+            // Observe progress without denying the fixture's concurrent append.
+            use input =
+                new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+
+            use reader = new StreamReader(input)
+            reader.ReadToEnd()
+        else
+            ""
 
     interface IDisposable with
         member _.Dispose() =
@@ -167,7 +186,7 @@ module SshTests =
                 let details = String.concat " " errors
 
                 failwith
-                    $"{error.Message}. Snapshot: {connection.Snapshot}. Events: {fixture.Events}. Errors: {details}"
+                    $"{error.Message}. Snapshot: {connection.Snapshot}. Events: {fixture.Events}. Errors: {details}. Fixture diagnostics: {fixture.Errors}"
 
             Assert.True(
                 connection.Snapshot.Error.IsNone,
@@ -225,16 +244,20 @@ module SshTests =
         task {
             use fixture = new SshFixture(readyDelay = 10.0)
             use runtime = new ControllerRuntime()
+            let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
 
-            let connection =
-                ManagedConnection(
-                    runtime,
-                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
-                    None
-                )
+            let connection = ManagedConnection(runtime, traceFactory errors, None)
 
             Assert.Equal(Ok(), connection.Connect(fixture.Settings, login))
-            do! waitFor (fun () -> fixture.Events.Split('\n') |> Array.exists (fun line -> line.Trim() = "START"))
+
+            try
+                do! waitFor (fun () -> fixture.Events.Split('\n') |> Array.exists (fun line -> line.Trim() = "START"))
+            with error ->
+                let details = String.concat " " errors
+
+                failwith
+                    $"{error.Message}. Snapshot: {connection.Snapshot}. Events: {fixture.Events}. Errors: {details}. Fixture diagnostics: {fixture.Errors}"
+
             do! connection.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds 5.0)
             Assert.Equal(Offline, connection.Snapshot.Stage)
             Assert.Contains("RESTORED", fixture.Events)

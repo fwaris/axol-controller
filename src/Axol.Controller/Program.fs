@@ -37,10 +37,28 @@ module private PhysicalKeyboard =
         [ 0x57; 0x53; 0x41; 0x44; 0x51; 0x45; 0xA0; 0xA1; 0x20 ]
         |> List.forall (fun key -> (int (GetAsyncKeyState key) &&& 0x8000) = 0)
 
-type MainWindow(?settingsRepository: SettingsRepository) as this =
+type MainWindow
+    (
+        ?settingsRepository: SettingsRepository,
+        ?armWorkspace: ArmWorkspace,
+        ?armChat: IArmChat,
+        ?driveKeysReleased: unit -> bool
+    ) as this =
     inherit HostWindow()
     let runtime = new ControllerRuntime()
     let repository = defaultArg settingsRepository (SettingsRepository.Default())
+    let video = VideoRuntime()
+    let arms = ArmRuntime()
+    let workspace = defaultArg armWorkspace (ArmWorkspace.Default())
+    let http = new Net.Http.HttpClient()
+    let chat = defaultArg armChat (CosmosArmChat(http) :> IArmChat)
+    let cameras = CameraPanel(video)
+    let driveKeysReleased = defaultArg driveKeysReleased PhysicalKeyboard.allReleased
+
+    let cameraView =
+        ScrollViewer(Content = cameras, VerticalScrollBarVisibility = Primitives.ScrollBarVisibility.Auto)
+
+    do cameraView.Background <- Avalonia.Media.SolidColorBrush(Avalonia.Media.Color.Parse "#0B111B")
 
     let simulation =
         if Environment.GetEnvironmentVariable "AXOL_MODE" = "simulation" then
@@ -58,7 +76,8 @@ type MainWindow(?settingsRepository: SettingsRepository) as this =
         ManagedConnection(
             runtime,
             (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
-            simulation
+            simulation,
+            simulationFactory = (fun () -> LocalSimulationSession() :> IRobotSession)
         )
 
     let timer = DispatcherTimer(Interval = TimeSpan.FromMilliseconds 20.0)
@@ -66,38 +85,70 @@ type MainWindow(?settingsRepository: SettingsRepository) as this =
     let mutable dispatch: (Msg -> unit) option = None
     let mutable closing = false
     let mutable closeApproved = false
+    let mutable controlUiAt = 0L
+    let mutable publishedControls: (RuntimeSnapshot * ArmSnapshot) option = None
 
     let context () =
         let editing =
             this.FocusManager
             |> Option.ofObj
             |> Option.bind (fun manager -> manager.GetFocusedElement() |> Option.ofObj)
-            |> Option.exists (fun element -> element :? TextBox)
+            |> Option.exists (fun element -> element :? TextBox || element :? SelectableTextBlock)
 
         { Active = this.IsActive
           Minimized = this.WindowState = WindowState.Minimized
           EditingText = editing }
 
-    let stop () =
+    let stop cause =
         pressed <- Set.empty
         runtime.Stop()
 
+        match cause with
+        | WindowDeactivated
+        | TextEntryFocused -> arms.SuspendMovement()
+        | _ -> arms.Stop()
+
+        dispatch |> Option.iter (fun send -> send (ControlStopObserved cause))
+
     let capture () =
-        let allowed = ControllerPolicy.canDrive (context ())
+        let active = ControllerPolicy.canDrive (context ())
+        let armState = arms.Snapshot
+
+        let navigationHold =
+            armState.Telemetry
+            |> Option.exists (fun arm -> arm.Phase = NavigationHoldingArms)
+
+        let allowed = active && not armState.ModeActive
 
         if not allowed then
             pressed <- Set.empty
 
         runtime.SubmitInput
             { Keys = pressed |> Set.toList |> List.choose Keyboard.driveKey |> Set.ofList
-              CanDrive = allowed
+              CanDrive = allowed || (active && navigationHold)
               CapturedAt = Stopwatch.GetTimestamp() }
 
+        arms.CaptureAuthority
+            { CanMove = active
+              CapturedAt = Stopwatch.GetTimestamp() }
+
+        let now = Stopwatch.GetTimestamp()
+
+        // Sample visual telemetry together at 10 Hz. Per-reply dispatcher posts can
+        // outpace a full panel render and starve input, including repeated Stop clicks.
+        if Stopwatch.GetElapsedTime(controlUiAt, now).TotalMilliseconds >= 100.0 then
+            controlUiAt <- now
+            let controls = runtime.Snapshot, armState
+
+            if publishedControls <> Some controls then
+                publishedControls <- Some controls
+                dispatch |> Option.iter (fun send -> send (ControlsSampled controls))
+
     do
-        this.Title <- "Axol · Jelly manual controller"
-        this.Width <- 760.0
-        this.Height <- 790.0
-        this.MinWidth <- 650.0
+        this.Title <- "Axol · Base and arm controller"
+        this.Width <- 1120.0
+        this.Height <- 860.0
+        this.MinWidth <- 1000.0
         this.MinHeight <- 730.0
         timer.Tick.Add(fun _ -> capture ())
 
@@ -107,7 +158,7 @@ type MainWindow(?settingsRepository: SettingsRepository) as this =
                 if ControllerPolicy.canDrive (context ()) then
                     match args.Key, Keyboard.driveKey args.Key with
                     | Key.Space, _ ->
-                        stop ()
+                        stop KeyboardStop
                         args.Handled <- true
                     | _, Some _ ->
                         pressed <- Set.add args.Key pressed
@@ -129,11 +180,24 @@ type MainWindow(?settingsRepository: SettingsRepository) as this =
             RoutingStrategies.Tunnel
         )
 
-        this.Deactivated.Add(fun _ -> stop ())
+        this.Deactivated.Add(fun _ -> stop WindowDeactivated)
 
         this.GotFocus.Add(fun _ ->
-            if (context ()).EditingText then
-                stop ())
+            let focused =
+                this.FocusManager
+                |> Option.ofObj
+                |> Option.bind (fun manager -> manager.GetFocusedElement() |> Option.ofObj)
+
+            match focused with
+            | Some(:? TextBox) -> stop TextEntryFocused
+            | Some(:? SelectableTextBlock) ->
+                pressed <- Set.empty
+                runtime.Stop()
+                arms.CaptureAuthority ArmAuthority.empty
+
+                if arms.Snapshot.Telemetry |> Option.exists (fun value -> value.Phase = MovingArms) then
+                    stop ReadOnlyTextSelectedDuringMovement
+            | _ -> ())
 
         this.Closing.Add(fun args ->
             if not closeApproved then
@@ -142,9 +206,11 @@ type MainWindow(?settingsRepository: SettingsRepository) as this =
                 if not closing then
                     closing <- true
                     timer.Stop()
-                    stop ()
+                    stop WindowClosing
 
                     async {
+                        do! arms.DisconnectAsync() |> Async.AwaitTask
+                        do! video.StopAsync() |> Async.AwaitTask
                         do! connection.DisconnectAsync() |> Async.AwaitTask
 
                         Dispatcher.UIThread.Post(
@@ -156,27 +222,44 @@ type MainWindow(?settingsRepository: SettingsRepository) as this =
                     |> Async.StartImmediate)
 
         this.Closed.Add(fun _ ->
+            cameras.Stop()
             timer.Stop()
             (runtime :> IDisposable).Dispose())
 
-        runtime.Changed.Add(fun value ->
-            Dispatcher.UIThread.Post(
-                Action(fun () -> dispatch |> Option.iter (fun send -> send (RuntimeChanged value)))
-            ))
+        this.Closed.Add(fun _ -> http.Dispose())
 
         connection.Changed.Add(fun value ->
             Dispatcher.UIThread.Post(
                 Action(fun () -> dispatch |> Option.iter (fun send -> send (SessionChanged value)))
             ))
 
+        cameras.TargetPicked.Add(fun target ->
+            dispatch |> Option.iter (fun send -> send (NavigationTargetPicked target)))
+
+        video.Changed.Add(fun value ->
+            Dispatcher.UIThread.Post(Action(fun () -> dispatch |> Option.iter (fun send -> send (VideoChanged value)))))
+
+        arms.StatusChanged.Add(fun value ->
+            Dispatcher.UIThread.Post(
+                Action(fun () -> dispatch |> Option.iter (fun send -> send (ArmStatusReported value)))
+            ))
+
         let view model send =
             let handle message =
                 match message with
-                | Arm when not (PhysicalKeyboard.allReleased ()) ->
+                | Arm when not (driveKeysReleased ()) ->
                     send (InputRejected "Release all drive keys, Shift, and Space before arming.")
                 | Arm ->
                     capture ()
                     send Arm
+                | EnableArms when not (driveKeysReleased ()) ->
+                    send (InputRejected "Release drive keys before enabling arms.")
+                | StartNavigationStep when not (driveKeysReleased ()) ->
+                    send (InputRejected "Release all drive keys before navigation Start.")
+                | StartNavigationStep
+                | StartReviewedPlan ->
+                    capture ()
+                    send message
                 | Stop
                 | Disconnect ->
                     pressed <- Set.empty
@@ -184,14 +267,48 @@ type MainWindow(?settingsRepository: SettingsRepository) as this =
                 | _ -> send message
 
             dispatch <- Some handle
-            ControllerView.view model handle
+            cameras.Update model.Video
+            cameras.ShowSelection model.Navigation.Target
+            ControllerView.view model handle cameraView
+
+        let initialize () =
+            let model, cmd = ControllerEffects.initialize repository connection.Simulation ()
+
+            try
+                { model with
+                    ArmWorkspace = workspace.Load() },
+                cmd
+            with error ->
+                { model with
+                    Error = Some error.Message },
+                cmd
+
+        let copyText (text: string) : Threading.Tasks.Task =
+            task {
+                do!
+                    Dispatcher.UIThread.InvokeAsync(fun () ->
+                        match this.Clipboard |> Option.ofObj with
+                        | Some clipboard -> clipboard.SetTextAsync text
+                        | None ->
+                            Threading.Tasks.Task.FromException(
+                                InvalidOperationException
+                                    "The clipboard is unavailable. Select the text and press Ctrl+C."
+                            ))
+            }
+            :> Threading.Tasks.Task
 
         Program.mkProgram
-            (ControllerEffects.initialize repository connection.Simulation)
-            (ControllerEffects.update runtime connection repository)
+            initialize
+            (ControllerEffects.update runtime connection repository video arms workspace chat copyText)
             view
         |> Program.withHost this
-        |> Program.run
+        |> Program.runWithDispatch
+            (fun send message ->
+                if Dispatcher.UIThread.CheckAccess() then
+                    send message
+                else
+                    Dispatcher.UIThread.Post(Action(fun () -> send message)))
+            ()
 
         timer.Start()
 

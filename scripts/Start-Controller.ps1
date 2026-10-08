@@ -60,12 +60,27 @@ New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 $log = Join-Path $logDirectory 'simulator.stdout.log'
 $errorLog = Join-Path $logDirectory 'simulator.stderr.log'
 $adapterPath = Join-Path $repoRoot 'robot\adapter.py'
-$adapter = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $adapterPath + '"'), '--simulate', '--port', $LocalPort) -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errorLog
+$interlock = Join-Path $logDirectory ('axol-controller-session-' + [Guid]::NewGuid().ToString('N'))
+$simEnvironment = @{ AXOL_CONTROLLER_INTERLOCK = $interlock }
+$adapter = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $adapterPath + '"'), '--simulate', '--port', $LocalPort) -Environment $simEnvironment -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errorLog
+$video = $null
+$arms = $null
 try {
+    if ($LocalPort -le 65533) {
+        $armPath = Join-Path $repoRoot 'robot\arm_server.py'
+        $arms = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $armPath + '"'), '--simulate', '--port', ($LocalPort + 2)) -Environment $simEnvironment -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDirectory 'arms.stdout.log') -RedirectStandardError (Join-Path $logDirectory 'arms.stderr.log')
+    }
+    if ($LocalPort -lt 65535) {
+        $videoPath = Join-Path $repoRoot 'robot\video_server.py'
+        $video = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $videoPath + '"'), '--simulate', '--port', ($LocalPort + 1)) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDirectory 'video.stdout.log') -RedirectStandardError (Join-Path $logDirectory 'video.stderr.log')
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($adapter.HasExited) { throw "Simulator exited. Read $errorLog" }
-        if ((Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue) -match '^READY') { break }
+        if ($arms -and $arms.HasExited) { throw 'Arm simulator exited. Read temp/arms.stderr.log.' }
+        $baseReady = (Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue) -match '^READY'
+        $armsReady = (-not $arms) -or ((Get-Content -LiteralPath (Join-Path $logDirectory 'arms.stdout.log') -Raw -ErrorAction SilentlyContinue) -match '^ARM_READY')
+        if ($baseReady -and $armsReady) { break }
         Start-Sleep -Milliseconds 100
     }
     if ([DateTime]::UtcNow -ge $deadline) { throw 'Simulator startup timed out.' }
@@ -73,5 +88,8 @@ try {
     Write-Host 'SIMULATION: click Connect. Close the app to end the simulator.'
     $desktop.WaitForExit()
 } finally {
+    if ($arms -and -not $arms.HasExited) { $arms.Kill($true); $arms.WaitForExit() }
+    if ($video -and -not $video.HasExited) { $video.Kill($true); $video.WaitForExit() }
     if (-not $adapter.HasExited) { $adapter.Kill($true); $adapter.WaitForExit() }
+    foreach ($extension in @('.arms','.base','.base.new')) { Remove-Item -LiteralPath ($interlock + $extension) -ErrorAction SilentlyContinue }
 }

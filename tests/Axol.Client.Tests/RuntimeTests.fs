@@ -225,12 +225,55 @@ module RuntimeTests =
     [<Fact>]
     let ``delayed replies disconnect rather than building a movement backlog`` () =
         task {
+            use simulator = new SimulatorFixture(replyDelay = 3.25)
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            do! Task.Delay 3600
+            Assert.Equal(ConnectionState.Offline, runtime.Snapshot.Connection)
+            Assert.True(runtime.Snapshot.Error.IsSome)
+            Assert.Contains("timed out", runtime.Snapshot.Error.Value)
+        }
+
+    [<Fact>]
+    let ``transport jitter preserves the connection but cannot renew expired movement authority`` () =
+        task {
             use simulator = new SimulatorFixture(replyDelay = 0.25)
             use runtime = new ControllerRuntime()
             Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
             do! feedUntil runtime [] connected
-            do! feedUntil runtime [] (fun state -> state.Connection = ConnectionState.Offline)
-            Assert.True(runtime.Snapshot.Error.IsSome)
+
+            runtime.SubmitInput
+                { Keys = Set.empty
+                  CanDrive = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            Assert.True(runtime.Arm() |> Result.isOk)
+            do! feedUntil runtime [] (fun state -> state.Robot |> Option.exists _.Enabled)
+
+            runtime.SubmitInput
+                { Keys = Set.ofList [ DriveKey.Deadman; DriveKey.Forward ]
+                  CanDrive = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            do! Task.Delay 850
+            Assert.True(connected runtime.Snapshot)
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+
+            for _ in 1..20 do
+                runtime.SubmitInput
+                    { Keys = Set.ofList [ DriveKey.Deadman; DriveKey.Forward ]
+                      CanDrive = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                do! Task.Delay 20
+
+            do! Task.Delay 400
+            Assert.True(connected runtime.Snapshot)
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
         }
 
     [<Fact>]
@@ -252,5 +295,60 @@ module RuntimeTests =
             do! Task.Delay 350
             Assert.False(runtime.Snapshot.Robot.Value.Armed)
             Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
+        }
+
+
+    [<Theory>]
+    [<InlineData(1.5, false)>]
+    [<InlineData(3.5, true)>]
+    let ``disarmed base reply delay has a bounded stationary budget`` delay expires =
+        task {
+            use simulator = new SimulatorFixture(replyDelay = delay)
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            do! Task.Delay 3700
+
+            if expires then
+                Assert.Equal(ConnectionState.Offline, runtime.Snapshot.Connection)
+                Assert.Contains("Base acknowledgement timed out after 3000 ms", runtime.Snapshot.Error.Value)
+                Assert.Contains("armed=False", runtime.Snapshot.Error.Value)
+            else
+                Assert.True(connected runtime.Snapshot)
+                Assert.False(runtime.Snapshot.Robot.Value.Armed)
+                Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``armed base keeps its one second acknowledgement deadline`` () =
+        task {
+            use simulator = new SimulatorFixture(replyDelay = 1.5)
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+
+            runtime.SubmitInput
+                { Keys = Set.empty
+                  CanDrive = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            Assert.Equal(Ok(), runtime.Arm())
+            let deadline = DateTime.UtcNow.AddSeconds 7.
+
+            while runtime.Snapshot.Connection <> ConnectionState.Offline
+                  && DateTime.UtcNow < deadline do
+                runtime.SubmitInput
+                    { Keys = Set.empty
+                      CanDrive = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                do! Task.Delay 20
+
+            Assert.Equal(ConnectionState.Offline, runtime.Snapshot.Connection)
+            Assert.Contains("Base acknowledgement timed out after 1000 ms", runtime.Snapshot.Error.Value)
+            Assert.Contains("armed=True", runtime.Snapshot.Error.Value)
             do! runtime.DisconnectAsync()
         }

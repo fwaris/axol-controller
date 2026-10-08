@@ -24,15 +24,29 @@ type IRobotSession =
     abstract StopAsync: unit -> Task
     abstract Completion: Task
 
+type CameraAccess = { Endpoint: Uri; Token: string }
+
+type ICameraSession =
+    abstract CameraAccess: CameraAccess option
+
+type IArmSession =
+    abstract ArmAccess: ArmAccess option
+
 /// SSH and remote process resources live only in this transport boundary.
 type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progress: string -> unit) =
     let mutable client: SshClient option = None
     let mutable forward: ForwardedPortLocal option = None
+    let mutable videoClient: SshClient option = None
+    let mutable videoForward: ForwardedPortLocal option = None
+    let mutable armClient: SshClient option = None
+    let mutable armForward: ForwardedPortLocal option = None
+    let mutable armAccess: ArmAccess option = None
     let mutable command: SshCommand option = None
     let mutable input: Stream option = None
     let mutable execution: Task option = None
     let mutable pumps: Task array = [||]
     let mutable challenge: HostKeyChallenge option = None
+    let mutable cameraAccess: CameraAccess option = None
 
     let authenticated =
         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -141,6 +155,18 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                                 ready.TrySetResult() |> ignore
                             elif line.StartsWith "SESSION_ENDED " then
                                 ended.TrySetResult() |> ignore
+                            elif line.StartsWith "VIDEO_SESSION " then
+                                if videoForward.IsSome then
+                                    cameraAccess <-
+                                        Some
+                                            { Endpoint = Uri $"ws://127.0.0.1:{settings.LocalPort + 1}/video"
+                                              Token = line.Substring("VIDEO_SESSION ".Length) }
+                            elif line.StartsWith "ARM_SESSION " then
+                                if armForward.IsSome then
+                                    armAccess <-
+                                        Some
+                                            { Endpoint = Uri $"ws://127.0.0.1:{settings.LocalPort + 2}/arms"
+                                              Token = line.Substring("ARM_SESSION ".Length) }
                             elif line <> "" then
                                 lock output (fun () ->
                                     output.AppendLine(safeText line) |> ignore
@@ -159,26 +185,19 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
         | Some value -> HostKeyApprovalRequired value
         | None -> IOException("SSH connection failed: " + safeText error.Message, error) :> exn
 
+    let sessionEndedError () =
+        let details = lock output (fun () -> output.ToString().Trim())
+        IOException("Axol session refused or ended. " + details)
+
     let awaitMarker (marker: Task) (running: Task) (token: CancellationToken) =
-        async {
-            let! winner = Task.WhenAny([ marker; running ]).WaitAsync(token) |> Async.AwaitTask
+        task {
+            let! winner = Task.WhenAny([| marker; running |]).WaitAsync(token)
 
             if winner = running && not marker.IsCompletedSuccessfully then
-                try
-                    do! running |> Async.AwaitTask
-                with _ ->
-                    ()
-
-                raise (
-                    IOException(
-                        "Axol session refused or ended. "
-                        + lock output (fun () -> output.ToString().Trim())
-                    )
-                )
-
-            do! marker.WaitAsync(token) |> Async.AwaitTask
+                return raise (sessionEndedError ())
+            else
+                do! marker.WaitAsync(token)
         }
-        |> Async.StartAsTask
 
     let completeCommand (remote: SshCommand) =
         let status = remote.ExitStatus
@@ -192,15 +211,21 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
             completion.TrySetException(IOException message) |> ignore
 
     let observe (remote: SshCommand) (running: Task) (readers: Task array) =
-        async {
+        task {
             try
-                do! running |> Async.AwaitTask
-                do! Task.WhenAll(readers :> seq<Task>) |> Async.AwaitTask
+                do! running
+                do! Task.WhenAll(readers :> seq<Task>)
                 completeCommand remote
             with error ->
                 completion.TrySetException error |> ignore
         }
-        |> Async.Start
+        |> ignore
+
+    interface ICameraSession with
+        member _.CameraAccess = cameraAccess
+
+    interface IArmSession with
+        member _.ArmAccess = armAccess
 
     interface IRobotSession with
         member _.Completion = completion.Task
@@ -244,7 +269,16 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                     if not (sftp.Exists directory) then
                         sftp.CreateDirectory directory
 
-                for file in [ "adapter.py"; "session.py" ] do
+                for file in
+                    [ "adapter.py"
+                      "session.py"
+                      "video_server.py"
+                      "arm_interlock.py"
+                      "arm_server.py"
+                      "arm_planner.py"
+                      "axol_arms.urdf"
+                      "AXOL_SDK_LICENSE"
+                      "axol-mathnet-planner" ] do
                     use source =
                         Assembly.GetExecutingAssembly().GetManifestResourceStream("Axol.Robot." + file)
                         |> Option.ofObj
@@ -252,7 +286,60 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
 
                     do! sftp.UploadFileAsync(source, directory + "/" + file, token)
 
+                    if file = "axol-mathnet-planner" then
+                        // SSH.NET accepts chmod digits, not the POSIX bitmask.
+                        sftp.ChangePermissions(directory + "/" + file, 755s)
+
                 token.ThrowIfCancellationRequested()
+
+                // Complete both SSH handshakes before the control socket starts its timed requests.
+                if settings.LocalPort < 65535 && settings.RemotePort < 65535 then
+                    progress "Preparing the separate camera tunnel…"
+                    let cameraSsh = new SshClient(connectionInfo ())
+                    videoClient <- Some cameraSsh
+                    cameraSsh.HostKeyReceived.Add checkHostKey
+                    cameraSsh.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
+
+                    try
+                        do! cameraSsh.ConnectAsync token
+
+                        let cameraPort =
+                            new ForwardedPortLocal(
+                                "127.0.0.1",
+                                uint32 (settings.LocalPort + 1),
+                                "127.0.0.1",
+                                uint32 (settings.RemotePort + 1)
+                            )
+
+                        cameraSsh.AddForwardedPort cameraPort
+                        cameraPort.Start()
+                        videoForward <- Some cameraPort
+                    with
+                    | :? OperationCanceledException as error -> raise error
+                    | error ->
+                        cameraSsh.Dispose()
+                        videoClient <- None
+                        progress ("Camera tunnel unavailable: " + safeText error.Message)
+
+                if settings.LocalPort <= 65533 && settings.RemotePort <= 65533 then
+                    progress "Preparing the separate arm tunnel; motors stay disabled…"
+                    let armsSsh = new SshClient(connectionInfo ())
+                    armClient <- Some armsSsh
+                    armsSsh.HostKeyReceived.Add checkHostKey
+                    armsSsh.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
+                    do! armsSsh.ConnectAsync token
+
+                    let port =
+                        new ForwardedPortLocal(
+                            "127.0.0.1",
+                            uint32 (settings.LocalPort + 2),
+                            "127.0.0.1",
+                            uint32 (settings.RemotePort + 2)
+                        )
+
+                    armsSsh.AddForwardedPort port
+                    port.Start()
+                    armForward <- Some port
 
                 let tunnel =
                     new ForwardedPortLocal(
@@ -342,6 +429,10 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
 
                 command |> Option.iter _.Dispose()
                 client |> Option.iter _.Dispose()
+                videoForward |> Option.iter _.Dispose()
+                videoClient |> Option.iter _.Dispose()
+                armForward |> Option.iter _.Dispose()
+                armClient |> Option.iter _.Dispose()
 
                 match failure with
                 | Some error when startSent.Task.IsCompletedSuccessfully ->

@@ -15,6 +15,8 @@ import subprocess
 import sys
 import threading
 import urllib.request
+import secrets
+import time
 
 SERVICE = "axol.service"
 LOCK = Path("/run/axol-controller.lock")
@@ -64,12 +66,55 @@ def wheel_processes():
     owners = []
     for path in Path("/proc").glob("[0-9]*/cmdline"):
         try:
-            args = path.read_bytes().replace(b"\0", b" ").decode(errors="replace")
-            if "axol-rt" in args and re.search(r"\bjelly\b", args):
+            executable = path.read_bytes().split(b"\0", 1)[0].decode(errors="replace")
+            if "axol-rt" in Path(executable).name:
                 owners.append(int(path.parent.name))
         except (OSError, ValueError):
             pass
     return owners
+
+
+def idle_service_proxy(pid, service_pid, proc=Path("/proc")):
+    """Only idle maintenance proxies descended from this web service may hand over."""
+    if service_pid <= 0 or pid == service_pid:
+        return False
+    try:
+        args = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
+        if Path(args[0].decode()).name != "axol-rt" or args[1] != b"proxy":
+            return False
+        visited = set()
+        current = pid
+        while current > 0 and current not in visited:
+            if current == service_pid:
+                return True
+            visited.add(current)
+            lines = (proc / str(current) / "status").read_text().splitlines()
+            current = int(next(line.split()[1] for line in lines if line.startswith("PPid:")))
+    except (OSError, ValueError, UnicodeError, IndexError, StopIteration):
+        pass
+    return False
+
+
+def check_handoff(report):
+    was_active = report["service"] == "active"
+    if was_active:
+        check_idle()
+    for pid in report["wheel_controllers"]:
+        if not was_active or not idle_service_proxy(pid, report.get("service_pid", 0)):
+            raise RuntimeError("Another Axol Rust controller is running; only the idle web service's diagnostic proxies may be released")
+
+
+def session_workers():
+    workers = []
+    directory = str(Path(__file__).resolve().parent)
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            args = path.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            if directory in args and any(name in args for name in ("adapter.py", "arm_server.py", "arm_planner.py", "video_server.py")):
+                workers.append(int(path.parent.name))
+        except (OSError, ValueError):
+            pass
+    return workers
 
 
 def runtime(args):
@@ -84,12 +129,12 @@ def runtime(args):
             if line.startswith("#!/") and "python" in line:
                 candidates.append(line[2:].strip())
     candidates.extend([sys.executable])
-    probe = "import sys,json,importlib.metadata; from almond_axol.robot import JellyConfig; from almond_axol.rt.link import find_binary; import websockets; print(json.dumps({'python':sys.version.split()[0],'sdk':importlib.metadata.version('almond-axol'),'watchdogs':all(hasattr(JellyConfig,k) for k in ('can_timeout_ms','command_timeout')),'rt':str(find_binary())}))"
+    probe = "import sys,json,inspect,importlib.metadata; from almond_axol.robot import JellyConfig,Axol; from almond_axol.rt.link import find_binary; import websockets; print(json.dumps({'python':sys.version.split()[0],'sdk':importlib.metadata.version('almond-axol'),'watchdogs':all(hasattr(JellyConfig,k) for k in ('can_timeout_ms','command_timeout')),'arm_hold':all(k in inspect.signature(Axol).parameters for k in ('left_joints','right_joints','watchdog_ms')) and 'hold' in inspect.signature(Axol.enable).parameters,'rt':str(find_binary())}))"
     for candidate in dict.fromkeys(candidates):
         if candidate:
             try:
                 report = json.loads(command(candidate, "-c", probe))
-                if not report["watchdogs"] or tuple(map(int, report["python"].split(".")[:2])) < (3, 12):
+                if not report["watchdogs"] or not report["arm_hold"] or tuple(map(int, report["python"].split(".")[:2])) < (3, 12):
                     continue
                 return candidate, report
             except (OSError, subprocess.CalledProcessError, ValueError):
@@ -117,7 +162,8 @@ def inspect_runtime(args):
         raise RuntimeError(f"Existing settings not found at {settings}; supply -AlmondHome explicitly")
     json.loads(settings.read_text())
     report.update(interpreter=python, almond_home=str(home), settings=str(settings),
-                  service=service_property("ActiveState"), wheel_controllers=wheel_processes())
+                  service=service_property("ActiveState"), service_pid=int(service_property("MainPID")),
+                  wheel_controllers=wheel_processes())
     return report
 
 
@@ -133,14 +179,70 @@ def ownership():
 
 
 def restore_saved_service():
-    if wheel_processes():
-        raise RuntimeError("A Jelly Rust controller still exists; service restoration refused")
+    if wheel_processes() or session_workers():
+        raise RuntimeError("A robot controller/worker still exists; service restoration refused")
     if not STATE.exists():
         raise RuntimeError("No interrupted session state exists")
     saved = json.loads(STATE.read_text())
+    prefix = saved.get("interlock")
+    if prefix:
+        path = Path(prefix)
+        if path.parent != STATE.parent or not path.name.startswith("axol-controller-session-"):
+            raise RuntimeError("Invalid saved interlock path")
+        for extension in (".arms", ".base", ".base.new", ".navigation", ".navigation.new", ".camera-left_arm", ".camera-left_arm.new", ".camera-right_arm", ".camera-right_arm.new", ".camera-overhead", ".camera-overhead.new"):
+            path.with_suffix(extension).unlink(missing_ok=True)
     if saved["service_was_active"]:
         command("systemctl", "start", SERVICE)
     STATE.unlink()
+
+
+def camera_group_alive(group):
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = path.read_text().rpartition(")")[2].split()
+            if int(fields[2]) == group and fields[0] != "Z":
+                return True
+        except (OSError, ValueError, IndexError):
+            pass
+    return False
+
+
+def stop_camera_group(video):
+    try:
+        os.killpg(video.pid, signal.SIGTERM)
+        video.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    except ProcessLookupError:
+        pass
+    try:
+        os.killpg(video.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    video.wait()
+    deadline = time.monotonic() + 2
+    while camera_group_alive(video.pid):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Camera workers still exist; service restoration refused")
+        time.sleep(.05)
+
+
+def stop_arm_group(arms, already_signalled=False):
+    try:
+        if arms.poll() is None and not already_signalled:
+            try:
+                os.killpg(arms.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        result = arms.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        os.killpg(arms.pid, signal.SIGKILL)
+        arms.wait()
+        raise RuntimeError("Arm teardown timed out; inspect core ownership before restoring service")
+    if result:
+        raise RuntimeError(f"Arm teardown failed (exit {result}); inspect retained torque/core ownership before restoring service")
+    if camera_group_alive(arms.pid):
+        raise RuntimeError("Arm planning workers remain; service restoration refused")
 
 
 def run_session(args):
@@ -151,19 +253,29 @@ def run_session(args):
         state = report["service"]
         if state not in ("active", "inactive"):
             raise RuntimeError(f"Service is {state}; resolve it before claiming hardware")
-        if report["wheel_controllers"]:
-            raise RuntimeError("Another Jelly controller is running")
         was_active = state == "active"
+        check_handoff(report)
         if was_active:
-            check_idle()
-        STATE.write_text(json.dumps({"service_was_active": was_active, "pid": os.getpid()}))
+            check_handoff(dict(report, wheel_controllers=wheel_processes()))
+        interlock = STATE.parent / ("axol-controller-session-" + secrets.token_hex(12))
+        STATE.write_text(json.dumps({"service_was_active": was_active, "pid": os.getpid(), "interlock": str(interlock)}))
         child = None
+        video = None
+        arms = None
         interrupted = False
+        signalled = set()
+        def request_stop(process):
+            if process is not None and process.pid not in signalled and process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    signalled.add(process.pid)
+                except ProcessLookupError:
+                    pass
         def interrupt(_signal, _frame):
             nonlocal interrupted
             interrupted = True
-            if child is not None and child.poll() is None:
-                os.killpg(child.pid, signal.SIGTERM)
+            for process in (child, video, arms):
+                request_stop(process)
         previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
             if getattr(args, "stdin_control", False) is True:
@@ -174,23 +286,54 @@ def run_session(args):
             if interrupted:
                 raise RuntimeError("Session interrupted before adapter startup")
             if wheel_processes():
-                raise RuntimeError("Wheel controller remained after service stop")
-            environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1")
+                raise RuntimeError("A Rust controller remained after service stop")
+            environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1", AXOL_CONTROLLER_INTERLOCK=str(interlock))
+            if args.port <= 65533:
+                arm_token = secrets.token_hex(32)
+                arms = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("arm_server.py")), "--port", str(args.port + 2)],
+                    env=dict(environment, AXOL_CONTROLLER_ARM_TOKEN=arm_token), stdout=subprocess.PIPE, stderr=sys.stderr,
+                    start_new_session=True, pass_fds=(descriptor,))
+                import select
+                if not select.select([arms.stdout], [], [], 8)[0] or not arms.stdout.readline(256).startswith(b"ARM_READY "):
+                    raise RuntimeError("Arm service failed to start; existing SDK was not modified")
+                print(f"ARM_SESSION {arm_token}", flush=True)
+            if args.port < 65535:
+                video_token = secrets.token_hex(32)
+                print(f"VIDEO_SESSION {video_token}", flush=True)
+                try:
+                    video = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("video_server.py")),
+                                              "--port", str(args.port + 1), "--lock-fd", str(descriptor)],
+                                             env=dict(environment, AXOL_CONTROLLER_VIDEO_TOKEN=video_token),
+                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                             start_new_session=True, pass_fds=(descriptor,))
+                    # Video announces readiness after camera warmup; wheels are still disabled.
+                    ready = video.stdout.readline(256)
+                    if not ready.startswith(b"VIDEO_READY "):
+                        print("Video startup unavailable; base control remains independent", file=sys.stderr, flush=True)
+                    if interrupted:
+                        raise RuntimeError("Session interrupted during camera startup")
+                except OSError as error:
+                    print(f"Video unavailable: {error}", file=sys.stderr, flush=True)
             child = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("adapter.py")), "--port", str(args.port)],
                                      env=environment, start_new_session=True, pass_fds=(descriptor,))
             if interrupted:
-                os.killpg(child.pid, signal.SIGTERM)
+                request_stop(child)
             result = child.wait()
             if result and not interrupted:
                 raise RuntimeError(f"Adapter exited with status {result}")
         finally:
             if child is not None and child.poll() is None:
-                os.killpg(child.pid, signal.SIGTERM)
+                request_stop(child)
                 try:
                     child.wait(timeout=12)
                 except subprocess.TimeoutExpired:
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
+            # Release native camera workers before restoring the regular service.
+            if video is not None:
+                stop_camera_group(video)
+            if arms is not None:
+                stop_arm_group(arms, already_signalled=arms.pid in signalled)
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             restore_saved_service()

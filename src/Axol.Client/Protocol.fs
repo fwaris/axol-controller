@@ -26,6 +26,53 @@ module Protocol =
             writer.WriteString("kind", "arm")
             writer.WriteBoolean("neutral", true)
         | ControlCommand.Stop -> writer.WriteString("kind", "stop")
+        | ControlCommand.NavigationStart(step, input) ->
+            writer.WriteString("kind", "navigation_start")
+            writer.WriteString("proposal_id", string step.ProposalId)
+            writer.WriteString("arm_generation", string step.ArmGeneration)
+            writer.WriteString("pose_id", string step.PoseId)
+            writer.WriteString("camera_source", string step.CameraSource)
+            writer.WriteNumber("camera_sequence", step.CameraSequence)
+
+            writer.WriteString(
+                "action",
+                match step.Direction with
+                | ForwardStep -> "forward"
+                | TurnLeftStep -> "turn_left"
+                | TurnRightStep -> "turn_right"
+            )
+
+            writer.WriteBoolean(
+                "can_move",
+                input.CanDrive
+                && InputSnapshot.isFresh (Diagnostics.Stopwatch.GetTimestamp()) input
+            )
+
+            writer.WriteNumber(
+                "age_ms",
+                min 60000. (Diagnostics.Stopwatch.GetElapsedTime(input.CapturedAt).TotalMilliseconds)
+            )
+        | ControlCommand.NavigationPrepare(generation, pose) ->
+            writer.WriteString("kind", "navigation_prepare")
+            writer.WriteString("arm_generation", string generation)
+            writer.WriteString("pose_id", string pose)
+        | ControlCommand.NavigationFinish id ->
+            writer.WriteString("kind", "navigation_finish")
+            writer.WriteString("proposal_id", string id)
+        | ControlCommand.NavigationPulse(id, input) ->
+            writer.WriteString("kind", "navigation_pulse")
+            writer.WriteString("proposal_id", string id)
+
+            writer.WriteBoolean(
+                "can_move",
+                input.CanDrive
+                && InputSnapshot.isFresh (Diagnostics.Stopwatch.GetTimestamp()) input
+            )
+
+            writer.WriteNumber(
+                "age_ms",
+                min 60000. (Diagnostics.Stopwatch.GetElapsedTime(input.CapturedAt).TotalMilliseconds)
+            )
         | ControlCommand.Status -> writer.WriteString("kind", "status")
         | ControlCommand.Sample input ->
             let motion = InputSnapshot.motion input

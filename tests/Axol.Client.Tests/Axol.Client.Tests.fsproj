@@ -8,6 +8,8 @@
     <Compile Include="SettingsTests.fs" />
     <Compile Include="ConnectionTests.fs" />
     <Compile Include="SshTests.fs" />
+    <Compile Include="VideoTests.fs" />
+    <Compile Include="ArmTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />

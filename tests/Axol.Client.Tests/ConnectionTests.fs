@@ -19,6 +19,118 @@ module ConnectionTests =
         }
 
     [<Fact>]
+    let ``switching per connection chooses the transport and checks the selected handshake`` () =
+        task {
+            use fixture = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            let created = System.Collections.Concurrent.ConcurrentQueue<unit>()
+            let stopped = System.Collections.Concurrent.ConcurrentQueue<unit>()
+
+            let connection =
+                ManagedConnection(
+                    runtime,
+                    (fun _ _ _ ->
+                        created.Enqueue()
+
+                        { new IRobotSession with
+                            member _.StartAsync _ = Task.FromResult fixture.Endpoint
+                            member _.Completion = Task.Delay Timeout.Infinite
+
+                            member _.StopAsync() =
+                                stopped.Enqueue()
+                                Task.CompletedTask }),
+                    Some fixture.Endpoint
+                )
+
+            let settings = ConnectionSettings.defaults
+            let secrets = LoginSecrets("", "")
+            Assert.Equal(Ok(), connection.Connect(settings, secrets, mode = SimulatedRobot))
+            do! waitFor (fun () -> connection.Snapshot.Stage = Ready)
+            Assert.Empty created
+            Assert.Equal(SimulatedRobot, connection.Mode)
+            Assert.False runtime.Snapshot.Robot.Value.Armed
+            Assert.True(connection.Connect(settings, secrets, mode = RealRobot) |> Result.isError)
+            Assert.Equal(SimulatedRobot, connection.Mode)
+            do! connection.DisconnectAsync()
+            Assert.Equal(Ok(), connection.Connect(settings, secrets, mode = RealRobot))
+            do! waitFor (fun () -> connection.Snapshot.Stage = Offline && connection.Snapshot.Error.IsSome)
+            Assert.Single created |> ignore
+            Assert.Single stopped |> ignore
+            Assert.Contains("mode", connection.Snapshot.Error.Value)
+            Assert.Equal(Ok(), connection.Connect(settings, secrets, mode = SimulatedRobot))
+            do! waitFor (fun () -> connection.Snapshot.Stage = Ready)
+            Assert.False runtime.Snapshot.Robot.Value.Enabled
+            Assert.False runtime.Snapshot.Robot.Value.Armed
+            do! connection.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``owned local simulation provides cameras and read-only arms and can reconnect`` () =
+        task {
+            use runtime = new ControllerRuntime()
+
+            let connection =
+                ManagedConnection(
+                    runtime,
+                    (fun _ _ _ -> failwith "Simulation must never open SSH"),
+                    None,
+                    simulationFactory = (fun () -> LocalSimulationSession() :> IRobotSession)
+                )
+
+            let video = VideoRuntime()
+            let arms = ArmRuntime()
+
+            try
+                for _ in 1..2 do
+                    Assert.Equal(
+                        Ok(),
+                        connection.Connect(ConnectionSettings.defaults, LoginSecrets("", ""), mode = SimulatedRobot)
+                    )
+
+                    do! waitFor (fun () -> connection.Snapshot.Stage = Ready || connection.Snapshot.Error.IsSome)
+                    Assert.True(connection.Snapshot.Stage = Ready, sprintf "%A" connection.Snapshot)
+                    Assert.False runtime.Snapshot.Robot.Value.Enabled
+                    Assert.False runtime.Snapshot.Robot.Value.Armed
+
+                    let access =
+                        match connection.Snapshot with
+                        | Connected(Some access) -> access
+                        | _ -> failwith "Missing cameras"
+
+                    video.Start access
+                    arms.Connect(connection.ArmAccess.Value, true)
+                    do! waitFor (fun () -> video.PeekFrames().Count = 3 && arms.Snapshot.Telemetry.IsSome)
+                    Assert.Equal(ReadOnlyArms, arms.Snapshot.Telemetry.Value.Phase)
+                    Assert.False arms.Snapshot.Telemetry.Value.Enabled
+                    do! arms.DisconnectAsync()
+                    do! video.StopAsync()
+                    do! connection.DisconnectAsync()
+                    Assert.Equal(Offline, connection.Snapshot.Stage)
+                    Assert.Empty(video.PeekFrames())
+            finally
+                arms.DisconnectAsync().GetAwaiter().GetResult()
+                video.StopAsync().GetAwaiter().GetResult()
+                connection.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``reading connection status never publishes a lifecycle change`` () =
+        use runtime = new ControllerRuntime()
+
+        let connection =
+            ManagedConnection(runtime, (fun _ _ _ -> failwith "No session expected"), None)
+
+        let notifications = System.Collections.Concurrent.ConcurrentQueue<SessionSnapshot>()
+        connection.Changed.Add notifications.Enqueue
+
+        for _ in 1..10 do
+            Assert.Equal(Offline, connection.Snapshot.Stage)
+
+        // A final read also drains any notification emitted for the previous query.
+        Assert.Equal(Offline, connection.Snapshot.Stage)
+        Assert.Empty notifications
+
+    [<Fact>]
     let ``real mode rejects a simulator and tears down its owned transport`` () =
         task {
             use fixture = new SimulatorFixture()

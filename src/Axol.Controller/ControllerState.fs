@@ -1,6 +1,8 @@
 namespace Axol.Controller
 
 open System
+open System.Diagnostics
+open System.Globalization
 open Axol.Client
 open Elmish
 
@@ -18,17 +20,60 @@ module ControllerPolicy =
         && (snapshot.Robot
             |> Option.exists (fun robot -> not robot.Armed && robot.Fault.IsNone))
 
+type JointStepDirection =
+    | IncreaseAngle
+    | DecreaseAngle
+
+type ControlStopCause =
+    | KeyboardStop
+    | WindowDeactivated
+    | TextEntryFocused
+    | ReadOnlyTextSelectedDuringMovement
+    | WindowClosing
+
+module JointControl =
+    let stepRadians (text: string) =
+        match Double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture) with
+        | true, degrees when Double.IsFinite degrees && degrees > 0.0 && degrees <= 5.0 -> Ok(degrees * Math.PI / 180.0)
+        | _ -> Error "Enter a joint step greater than zero and at most 5 degrees."
+
+    let canPlan (value: ArmTelemetry) =
+        // Request planning from the latest robot readings; do not flicker UI
+        // buttons on telemetry timing. The adapter validates freshness at request.
+        value.Enabled
+        && value.Fault.IsNone
+        && (value.Phase = HoldingArms || value.Phase = ReadyArmPlan)
+
 type Model =
     { Settings: ConnectionSettings
       Secrets: LoginSecrets
       SettingsOpen: bool
-      Simulation: bool
+      Mode: RobotConnectionMode
       Session: SessionSnapshot
       Runtime: RuntimeSnapshot
+      Video: VideoState
+      Arms: ArmSnapshot
+      ArmWorkspace: ArmWorkspaceState
+      ArmText: string
+      PoseName: string
+      JointStepDegrees: string
+      HandPlanner: ArmPlanner
+      HandChecks: FsIKChecks
+      ArmProposal: ArmProposal
+      ArmHistory: (string * string) list
+      ArmJournal: string list
+      Navigation: NavigationModel
+      ClearWorkspace: bool
       Error: string option }
+
+    member this.Simulation = this.Mode.IsSimulation
 
 type Msg =
     | SettingsChanged of ConnectionSettings
+    | HostChanged of string
+    | UsernameChanged of string
+    | UseSshPasswordForSudoChanged of bool
+    | RememberPasswordChanged of bool
     | PasswordChanged of string
     | SudoPasswordChanged of string
     | ToggleSettings
@@ -36,33 +81,582 @@ type Msg =
     | TrustHostKey
     | SessionChanged of SessionSnapshot
     | RuntimeChanged of RuntimeSnapshot
+    | VideoChanged of VideoState
     | ActionFinished of Result<unit, string>
+    | CopyErrorText of string
+    | ClipboardFinished of Result<unit, string>
     | Connect
+    | SelectRobotMode of RobotConnectionMode
+    | ConnectRequestFinished of RobotConnectionMode * Result<unit, string>
     | Arm
     | Stop
     | Disconnect
     | InputRejected of string
+    | ArmsChanged of ArmSnapshot
+    | ArmStatusReported of ArmTelemetry
+    | ControlStopObserved of ControlStopCause
+    | ControlsSampled of RuntimeSnapshot * ArmSnapshot
+    | WorkspaceLoaded of ArmWorkspaceState
+    | ArmChatSettingsChanged of ArmChatSettings
+    | ArmChatBaseUrlChanged of string
+    | ArmChatModelChanged of string
+    | SaveArmSettings
+    | ArmTextChanged of string
+    | CopyCosmosChat
+    | CopyArmDiagnostics
+    | ClearCosmosChat
+    | PoseNameChanged of string
+    | JointStepDegreesChanged of string
+    | SelectHandPlanner of ArmPlanner
+    | SelectFsIKChecks of FsIKChecks
+    | PlanSdkRestPose
+    | PlanJointStep of ArmSide * ArmJoint * JointStepDirection
+    | WorkspaceClearChanged of bool
+    | CapturePose
+    | SelectPose of Guid
+    | DeletePose of Guid
+    | AskCosmos
+    | CosmosFinished of Guid * Guid * Result<ArmChatReply, string>
+    | EnableArms
+    | ApplyArmProposal
+    | ArmCommandQueued of ArmCommand * Result<unit, string>
+    | StartReviewedPlan
+    | CaptureNavigationPose
+    | SelectNavigationPose of Guid
+    | PrepareNavigation
+    | EnterNavigation
+    | PrepareNavigationWheels
+    | ExitNavigation
+    | NavigationDestinationChanged of string
+    | NavigationTargetPicked of NavigationTarget
+    | NavigationClearanceChanged of bool
+    | ObserveNavigation
+    | NavigationObserved of Guid * Guid * NavigationTarget * Result<NavigationReply, string>
+    | StartNavigationStep
+    | NavigationCommandFinished of Result<unit, string>
+    | CopyNavigationChat
+    | ClearNavigationChat
+    | ConfirmNavigationArrival
 
 type ControllerEffect =
     | SavePreferences of ConnectionSettings * LoginSecrets
-    | ConnectSession of ConnectionSettings * LoginSecrets * simulation: bool
+    | ConnectSession of ConnectionSettings * LoginSecrets * RobotConnectionMode
     | DisconnectSession
     | ArmWheels
     | StopWheels
+    | StartCameras of CameraAccess
+    | StopCameras
+    | StartArmConnection
+    | StopArms
+    | SendArmCommand of ArmCommand
+    | SaveArmWorkspace of ArmWorkspaceState
+    | InterpretArmRequest of Guid * ArmChatSettings * ArmChatRequest
+    | CopyTextToClipboard of string
+    | InterpretNavigation of Guid * Guid * ArmChatSettings * string * NavigationTarget
+    | ExecuteNavigationStep of NavigationStep
+    | PrepareNavigationBase of Guid * Guid
 
 /// Pure immutable application update. Only the effect interpreter touches resources.
 module ControllerState =
+    let robotIdentity (model: Model) =
+        if model.Simulation then
+            "simulation:" + model.Settings.Host
+        else
+            model.Settings.Host
+
     let init settings (secrets: LoginSecrets) simulation error =
         { Settings = settings
           Secrets = secrets
           SettingsOpen = not simulation && secrets.Password = ""
-          Simulation = simulation
+          Mode = if simulation then SimulatedRobot else RealRobot
           Session = SessionSnapshot.offline
           Runtime = RuntimeSnapshot.offline
+          Video = VideoStopped
+          Arms = ArmsOffline "Connect to read measured arm positions"
+          ArmWorkspace =
+            { Chat = ArmChatSettings.defaults
+              Poses = [] }
+          ArmText = ""
+          PoseName = ""
+          JointStepDegrees = "1"
+          HandPlanner = SdkPlanner
+          HandChecks = FullChecks
+          ArmProposal = NoArmProposal
+          ArmHistory = []
+          ArmJournal = []
+          Navigation = Navigation.empty
+          ClearWorkspace = false
           Error = error }
 
-    let update message (model: Model) : Model * ControllerEffect list =
+    let canSelectRobotMode (model: Model) =
+        model.Session.Stage = Offline
+        && model.Runtime.Connection = ConnectionState.Offline
+
+    let proposalForPlanning (model: Model) =
+        if model.Session.Stage <> Ready then
+            Error "Connect to the robot before applying a proposal."
+        elif not model.ClearWorkspace then
+            Error "Check the clear-workspace confirmation above Enable Arms / Hold."
+        else
+            match model.Arms.Telemetry, model.ArmProposal with
+            | None, _ -> Error "Wait for the arm connection and measured joints."
+            | Some telemetry, _ when telemetry.Fault.IsSome -> Error("Arm fault: " + telemetry.Fault.Value)
+            | Some telemetry, _ when not telemetry.Enabled ->
+                Error "Press Enable Arms / Hold, then wait for holding status."
+            | Some telemetry, _ when telemetry.Phase = PlanningArms ->
+                Error "Planning is running; initial IK warmup may take several minutes."
+            | Some telemetry, _ when not (JointControl.canPlan telemetry) ->
+                Error "Wait for fresh, stationary holding status before applying a proposal."
+            | Some telemetry, ProposedArmAction(action, _) ->
+                ArmAction.validate (robotIdentity model) telemetry.ModelId action
+                |> Result.map (fun () -> action)
+            | _ -> Error "Ask Cosmos or select a pose to create a proposal first."
+
+    let private recordArmEvent text (model: Model) =
+        { model with
+            ArmJournal = (model.ArmJournal @ [ text ]) |> List.rev |> List.truncate 50 |> List.rev }
+
+    let canSelectHandPlanner (model: Model) =
+        match model.Arms with
+        | ArmsOffline _ -> true
+        | ArmsConnected value ->
+            value.Phase = ReadOnlyArms
+            || value.Phase = HoldingArms
+            || value.Phase = ReadyArmPlan
+        | ArmsConnecting -> false
+
+    let armDiagnostics (model: Model) =
+        let transcript =
+            model.ArmHistory
+            |> List.map (fun (role, text) -> role + ":\n" + text)
+            |> String.concat "\n\n"
+
+        let age =
+            model.Arms.Telemetry
+            |> Option.map (fun value ->
+                sprintf "%.0f ms" (Stopwatch.GetElapsedTime(value.CapturedAt).TotalMilliseconds))
+            |> Option.defaultValue "unavailable"
+
+        String.concat
+            "\n\n"
+            [ "Axol arm diagnostics (joint angles in radians; tip positions in metres)"
+              "Mode: " + (if model.Simulation then "simulation" else "real")
+              "Robot: " + model.Settings.Host
+              sprintf "Session: %A; workspace confirmed: %b" model.Session.Stage model.ClearWorkspace
+              "Session message: " + model.Session.Progress
+              "Session error: " + Option.defaultValue "none" model.Session.Error
+              "Base transport error: " + Option.defaultValue "none" model.Runtime.Error
+              sprintf "Navigation: %A" model.Navigation.Stage
+              "UI error: " + Option.defaultValue "none" model.Error
+              "Arm telemetry age: " + age
+              "Hand translation planner: " + ArmPlanner.name model.HandPlanner
+              sprintf "FsIK extra geometry audit: %b" (model.HandChecks = FullChecks)
+              sprintf "Arm status:\n%A" model.Arms
+              sprintf "Base status:\n%A" model.Runtime.Robot
+              "Current request: " + model.ArmText
+              sprintf "Current proposal:\n%A" model.ArmProposal
+              "Retained arm status / Stop events (oldest first):\n"
+              + String.concat "\n" model.ArmJournal
+              "Recent chat / planning feedback:\n" + transcript ]
+
+    let private synchronizeNavigation (runtime: RuntimeSnapshot) (arms: ArmSnapshot) (model: Model) =
+        let nav = model.Navigation
+
+        let set value effects =
+            { model with Navigation = value }, effects
+
+        match nav.Stage, arms.Telemetry with
+        | PreparingNavigation pose, Some arm when
+            Navigation.poseReached pose arm && arm.Reason.StartsWith("Target reached")
+            ->
+            set
+                { nav with
+                    Stage = NavigationPosePrepared pose
+                    History =
+                        nav.History
+                        @ [ "Camera pose reached. Verify the forward view and enter Navigation hold." ] }
+                []
+        | PreparingNavigation _, Some arm when arm.Reason.StartsWith("Plan rejected") || arm.Fault.IsSome ->
+            set
+                { nav with
+                    Stage = NavigationFault arm.Reason }
+                [ StopWheels ]
+        | EnteringNavigation pose, Some arm when arm.Phase = NavigationHoldingArms ->
+            set
+                { nav with
+                    Stage = ReadyForObservation
+                    HeldPose = Some pose
+                    Target = None
+                    ClearanceConfirmed = false
+                    EarliestFrameAt = Stopwatch.GetTimestamp() }
+                [ PrepareNavigationBase(arm.Generation, pose.Id) ]
+        | _, Some arm when nav.HeldPose.IsSome && (arm.Phase <> NavigationHoldingArms || arm.Fault.IsSome) ->
+            set (Navigation.stop ("Navigation hold ended: " + arm.Reason) nav) [ StopWheels ]
+        | _, None when nav.HeldPose.IsSome -> set (Navigation.stop "Arm connection lost" nav) [ StopWheels ]
+        | (StartingNavigation proposal | MovingNavigation proposal), _ ->
+            match runtime.Robot with
+            | Some robot when
+                not robot.Armed
+                && robot.Generation = proposal.Step.BaseGeneration
+                && robot.Epoch > proposal.Step.BaseEpoch
+                && not (robot.Reason.StartsWith("Navigation step completed"))
+                ->
+                set (Navigation.stop ("Step stopped: " + robot.Reason) nav) [ StopWheels; StopArms ]
+            | Some robot when
+                not robot.Armed
+                && robot.Generation = proposal.Step.BaseGeneration
+                && robot.Epoch > proposal.Step.BaseEpoch
+                ->
+                set
+                    { nav with
+                        Stage = ReadyForObservation
+                        Target = None
+                        ClearanceConfirmed = false
+                        EarliestFrameAt = Stopwatch.GetTimestamp()
+                        History =
+                            nav.History
+                            @ [ "Step stopped. Select a fresh image and review the next step; confirm doorway passage or arrival yourself." ] }
+                    []
+            | Some robot when robot.Armed ->
+                set
+                    { nav with
+                        Stage = MovingNavigation proposal }
+                    []
+            | _ when runtime.Error.IsSome || runtime.Connection <> ConnectionState.Connected ->
+                set (Navigation.stop (runtime.Error |> Option.defaultValue "Base connection lost") nav) [ StopWheels ]
+            | _ -> model, []
+        | _ -> model, []
+
+    let rec update message (model: Model) : Model * ControllerEffect list =
         match message with
+        | CaptureNavigationPose ->
+            match model.Arms.Telemetry with
+            | Some arm when
+                arm.Phase = HoldingArms
+                && arm.Fault.IsNone
+                && ArmPose.valid arm.Measured
+                && Stopwatch.GetElapsedTime(arm.CapturedAt).TotalMilliseconds <= 100.
+                && model.ArmWorkspace.Poses.Length < 100
+                ->
+                let pose =
+                    { Id = Guid.NewGuid()
+                      Name = "Navigation camera pose"
+                      RobotHost = robotIdentity model
+                      ModelId = arm.ModelId
+                      Pose = arm.Measured }
+
+                let saved =
+                    { model.ArmWorkspace with
+                        Poses = model.ArmWorkspace.Poses @ [ pose ] }
+
+                { model with
+                    ArmWorkspace = saved
+                    Navigation =
+                        { model.Navigation with
+                            SelectedPose = Some pose.Id }
+                    Error = None },
+                [ SaveArmWorkspace saved ]
+            | _ ->
+                { model with
+                    Error =
+                        Some
+                            "Aim the left wrist camera using joint controls, verify its live view, and capture from fresh holding arms." },
+                []
+        | SelectNavigationPose id when model.Navigation.HeldPose.IsNone ->
+            { model with
+                Navigation =
+                    { model.Navigation with
+                        SelectedPose = Some id } },
+            []
+        | PrepareNavigation ->
+            let selected =
+                model.ArmWorkspace.Poses
+                |> List.tryFind (fun p -> Some p.Id = model.Navigation.SelectedPose)
+
+            match selected, model.Arms.Telemetry with
+            | Some pose, Some arms when
+                model.Session.Stage = Ready
+                && model.ClearWorkspace
+                && JointControl.canPlan arms
+                && ArmAction.validate (robotIdentity model) arms.ModelId (MoveToSavedPose pose) = Ok()
+                ->
+                let nav =
+                    { model.Navigation with
+                        Stage = PreparingNavigation pose
+                        HeldPose = None
+                        Target = None
+                        ClearanceConfirmed = false }
+
+                { model with
+                    Navigation = nav
+                    ArmProposal =
+                        ProposedArmAction(
+                            MoveToSavedPose pose,
+                            "Prepare navigation camera pose; review and explicitly Start"
+                        )
+                    Error = None },
+                [ StopWheels; SendArmCommand(PlanArmAction(MoveToSavedPose pose)) ]
+            | _ ->
+                { model with
+                    Error =
+                        Some "Select a matching camera pose, confirm the workspace and enable arms before preparation." },
+                []
+        | EnterNavigation ->
+            match model.Navigation.Stage, model.Arms.Telemetry with
+            | NavigationPosePrepared pose, Some arms when
+                model.Navigation.ClearanceConfirmed && Navigation.poseReached pose arms
+                ->
+                { model with
+                    Navigation =
+                        { model.Navigation with
+                            Stage = EnteringNavigation pose
+                            ClearanceConfirmed = false }
+                    Error = None },
+                [ SendArmCommand(EnterNavigationHold pose) ]
+            | _ ->
+                { model with
+                    Error =
+                        Some
+                            "Reach the reviewed camera pose, verify the forward view and confirm clearance before Navigation hold." },
+                []
+        | PrepareNavigationWheels ->
+            match model.Navigation.HeldPose, model.Arms.Telemetry with
+            | Some pose, Some arms when arms.Phase = NavigationHoldingArms ->
+                model, [ PrepareNavigationBase(arms.Generation, pose.Id) ]
+            | _ ->
+                { model with
+                    Error = Some "Enter Navigation hold before stationary wheel preparation" },
+                []
+        | ExitNavigation ->
+            { model with
+                Navigation = Navigation.stop "Returning to arm manipulation after base stop" model.Navigation },
+            [ StopWheels; SendArmCommand ExitNavigationHold ]
+        | NavigationDestinationChanged text ->
+            { model with
+                Navigation =
+                    { model.Navigation with
+                        Destination = text
+                        Stage =
+                            (if model.Navigation.HeldPose.IsSome then
+                                 ReadyForObservation
+                             else
+                                 model.Navigation.Stage)
+                        ClearanceConfirmed = false
+                        Target = None } },
+            [ StopWheels ]
+        | NavigationTargetPicked target when
+            model.Navigation.HeldPose.IsSome
+            && Navigation.frameFresh target.Frame
+            && target.Frame.ReceivedAt >= model.Navigation.EarliestFrameAt
+            && Double.IsFinite target.X
+            && Double.IsFinite target.Y
+            && target.X >= 0.
+            && target.X <= 1.
+            && target.Y >= 0.
+            && target.Y <= 1.
+            ->
+            { model with
+                Navigation =
+                    { model.Navigation with
+                        Target = Some target
+                        Stage = ReadyForObservation
+                        ClearanceConfirmed = false }
+                Error = None },
+            [ StopWheels ]
+        | NavigationTargetPicked _ ->
+            { model with
+                Error =
+                    Some "Enter Navigation hold and select a fresh left wrist frame captured after the previous step." },
+            []
+        | NavigationClearanceChanged value ->
+            { model with
+                Navigation =
+                    { model.Navigation with
+                        ClearanceConfirmed = value } },
+            (if value then [] else [ StopWheels ])
+        | ObserveNavigation ->
+            match model.Navigation.Stage, model.Navigation.Target, model.Arms.Telemetry with
+            | ReadyForObservation, Some target, Some arms when
+                arms.Phase = NavigationHoldingArms
+                && Navigation.frameFresh target.Frame
+                && not (String.IsNullOrWhiteSpace model.Navigation.Destination)
+                && model.Navigation.Destination.Length <= 500
+                ->
+                let id = Guid.NewGuid()
+
+                let nav =
+                    { model.Navigation with
+                        Stage = ObservingNavigation id
+                        ClearanceConfirmed = false
+                        History =
+                            model.Navigation.History
+                            @ [ "Destination: "
+                                + model.Navigation.Destination
+                                + sprintf "; frame %d, target (%.3f, %.3f)" target.Frame.Sequence target.X target.Y ] }
+
+                { model with
+                    Navigation = nav
+                    Error = None },
+                [ InterpretNavigation(id, arms.Generation, model.ArmWorkspace.Chat, nav.Destination, target) ]
+            | _ ->
+                { model with
+                    Error = Some "Enter a destination, click a fresh left wrist image and remain in Navigation hold." },
+                []
+        | NavigationObserved(id, generation, target, reply) when
+            model.Navigation.Stage = ObservingNavigation id
+            && (model.Arms.Telemetry
+                |> Option.exists (fun arm -> arm.Generation = generation && arm.Phase = NavigationHoldingArms))
+            ->
+            let nav = model.Navigation
+
+            match reply, nav.HeldPose with
+            | Ok(RecommendNavigationStep(direction, evidence)), Some pose when
+                model.Runtime.Robot.IsSome
+                && Stopwatch.GetElapsedTime(target.Frame.ReceivedAt).TotalSeconds <= 5.
+                ->
+                let step =
+                    { ProposalId = Guid.NewGuid()
+                      BaseGeneration = model.Runtime.Robot.Value.Generation
+                      BaseEpoch = model.Runtime.Robot.Value.Epoch
+                      ArmGeneration = generation
+                      PoseId = pose.Id
+                      CameraSource = target.Frame.SourceId
+                      CameraSequence = target.Frame.Sequence
+                      ObservedAt = target.Frame.ReceivedAt
+                      Direction = direction }
+
+                { model with
+                    Navigation =
+                        { nav with
+                            Stage =
+                                ReviewingNavigation
+                                    { Step = step
+                                      Evidence = evidence
+                                      Target = target }
+                            History = nav.History @ [ evidence ] } },
+                []
+            | Ok(NavigationStop text), _
+            | Ok(NavigationClarification text), _ ->
+                { model with
+                    Navigation =
+                        { nav with
+                            Stage = ReadyForObservation
+                            Target = None
+                            History = nav.History @ [ text ] } },
+                [ StopWheels ]
+            | Error error, _ ->
+                { model with
+                    Navigation =
+                        { nav with
+                            Stage = NavigationFault error
+                            History = nav.History @ [ error ] }
+                    Error = Some error },
+                [ StopWheels ]
+            | _ ->
+                { model with
+                    Navigation =
+                        { nav with
+                            Stage = ReadyForObservation
+                            Target = None
+                            History = nav.History @ [ "Observation expired during inference; select a fresh image." ] } },
+                []
+        | StartNavigationStep ->
+            match model.Navigation.Stage, model.Arms.Telemetry with
+            | ReviewingNavigation proposal, Some arms when
+                model.Session.Stage = Ready
+                && model.ClearWorkspace
+                && model.Navigation.ClearanceConfirmed
+                && Navigation.proposalFresh proposal
+                && arms.Phase = NavigationHoldingArms
+                && arms.Generation = proposal.Step.ArmGeneration
+                ->
+                { model with
+                    Navigation =
+                        { model.Navigation with
+                            Stage = StartingNavigation proposal }
+                    Error = None },
+                [ ExecuteNavigationStep proposal.Step ]
+            | _ ->
+                { model with
+                    Error =
+                        Some
+                            "Review a fresh proposal and confirm floor, doorway and surrounding clearance for this step." },
+                []
+        | NavigationCommandFinished(Error error) ->
+            { model with
+                Navigation =
+                    { model.Navigation with
+                        Stage = NavigationFault error }
+                Error = Some error },
+            [ StopWheels ]
+        | NavigationCommandFinished(Ok()) -> model, []
+        | CopyNavigationChat -> model, [ CopyTextToClipboard(String.concat "\n\n" model.Navigation.History) ]
+        | ClearNavigationChat ->
+            { model with
+                Navigation = { model.Navigation with History = [] } },
+            []
+        | ConfirmNavigationArrival ->
+            { model with
+                Navigation = Navigation.stop "Operator confirmed doorway passage / arrival" model.Navigation },
+            [ StopWheels; StopArms ]
+        | SelectRobotMode mode when canSelectRobotMode model && mode <> model.Mode ->
+            let progress =
+                if mode.IsSimulation then
+                    "Local simulator selected. Connect to view camera test images."
+                else
+                    "Real Axol selected. Connect uses the saved SSH login."
+
+            { model with
+                Mode = mode
+                Session = Disconnected(SessionSnapshot.feedback progress None None)
+                Runtime = RuntimeSnapshot.offline
+                Video = VideoStopped
+                Arms = ArmsOffline "Connect to read measured arm positions"
+                ArmProposal = NoArmProposal
+                ClearWorkspace = false
+                SettingsOpen = not mode.IsSimulation && model.Secrets.Password = ""
+                Error = None },
+            [ StopWheels; StopArms; StopCameras ]
+        | SelectRobotMode _ -> model, []
+        | ConnectRequestFinished(mode, Error error) when mode = model.Mode && model.Session.Stage = Starting ->
+            { model with
+                Session =
+                    Disconnected(
+                        SessionSnapshot.feedback "Connection could not start. Retry Connect." (Some error) None
+                    )
+                Error = Some error },
+            []
+        | ConnectRequestFinished _ -> model, []
+        | SelectHandPlanner value when canSelectHandPlanner model -> { model with HandPlanner = value }, []
+        | SelectHandPlanner _ -> model, []
+        | SelectFsIKChecks value when canSelectHandPlanner model -> { model with HandChecks = value }, []
+        | SelectFsIKChecks _ -> model, []
+        | HostChanged value -> update (SettingsChanged { model.Settings with Host = value }) model
+        | UsernameChanged value -> update (SettingsChanged { model.Settings with Username = value }) model
+        | UseSshPasswordForSudoChanged value ->
+            update
+                (SettingsChanged
+                    { model.Settings with
+                        SameSudoPassword = value })
+                model
+        | RememberPasswordChanged value ->
+            update
+                (SettingsChanged
+                    { model.Settings with
+                        RememberPassword = value })
+                model
+        | CopyErrorText text when not (String.IsNullOrWhiteSpace text) -> model, [ CopyTextToClipboard text ]
+        | CopyArmDiagnostics -> model, [ CopyTextToClipboard(armDiagnostics model) ]
+        | ClipboardFinished(Ok()) -> model, []
+        | ClipboardFinished(Error error) ->
+            { model with
+                Error =
+                    Some(
+                        [ model.Error; Some("Could not copy error details: " + error) ]
+                        |> List.choose id
+                        |> String.concat "\n"
+                    ) },
+            []
         | SettingsChanged value when model.Session.Stage = Offline ->
             let identityChanged =
                 value.Host <> model.Settings.Host
@@ -94,7 +688,7 @@ module ControllerState =
         | ToggleSettings ->
             { model with
                 SettingsOpen = not model.SettingsOpen },
-            [ StopWheels ]
+            [ StopWheels; StopArms ]
         | SaveSettings when model.Session.Stage = Offline -> model, [ SavePreferences(model.Settings, model.Secrets) ]
         | TrustHostKey when model.Session.Stage = Offline ->
             match model.Session.HostKey with
@@ -114,11 +708,302 @@ module ControllerState =
                     Error = Some "No SSH host fingerprint is awaiting approval." },
                 []
         | RuntimeChanged value -> { model with Runtime = value }, []
+        | VideoChanged value when model.Session.Stage = Ready -> { model with Video = value }, []
+        | ArmsChanged value when model.Session.Stage = Ready -> { model with Arms = value }, []
+        | ArmStatusReported value when
+            model.Session.Stage = Ready
+            && (model.Arms.Telemetry
+                |> Option.forall (fun current -> current.Generation = value.Generation))
+            ->
+            recordArmEvent (sprintf "Robot %A (epoch %d): %s" value.Phase value.Epoch value.Reason) model, []
+        | ControlStopObserved cause ->
+            let nav = model.Navigation
+
+            let canceled =
+                if nav.HeldPose.IsSome then
+                    { nav with
+                        Stage = ReadyForObservation
+                        Target = None
+                        ClearanceConfirmed = false
+                        EarliestFrameAt = Stopwatch.GetTimestamp() }
+                else
+                    nav
+
+            recordArmEvent (sprintf "UI Stop: %A" cause) { model with Navigation = canceled }, []
+        | ControlsSampled(runtime, arms) ->
+            synchronizeNavigation
+                runtime
+                arms
+                { model with
+                    Runtime = runtime
+                    Arms = if model.Session.Stage = Ready then arms else model.Arms }
+        | WorkspaceLoaded value -> { model with ArmWorkspace = value }, []
+        | ArmTextChanged value -> { model with ArmText = value }, []
+        | CopyCosmosChat when not model.ArmHistory.IsEmpty ->
+            let transcript =
+                model.ArmHistory
+                |> List.map (fun (role, text) -> role + ":\n" + text)
+                |> String.concat "\n\n"
+
+            model, [ CopyTextToClipboard transcript ]
+        | ClearCosmosChat ->
+            { model with
+                ArmHistory = []
+                ArmText = ""
+                ArmProposal = NoArmProposal },
+            []
+        | PoseNameChanged value -> { model with PoseName = value }, []
+        | JointStepDegreesChanged value -> { model with JointStepDegrees = value }, []
+        | PlanSdkRestPose ->
+            let proposed =
+                { model with
+                    ArmProposal =
+                        ProposedArmAction(
+                            ReturnToSdkRest,
+                            "Operator requested settled VR startup baseline; review both arms before Start"
+                        ) }
+
+            match proposalForPlanning proposed with
+            | Ok action ->
+                { proposed with
+                    Error = None
+                    ArmHistory =
+                        model.ArmHistory
+                        @ [ "controller",
+                            "VR baseline planning requested; both arms move only after review and explicit Start." ] },
+                [ SendArmCommand(PlanArmAction action) ]
+            | Error error -> { model with Error = Some error }, []
+        | PlanJointStep(side, joint, direction) ->
+            match model.Arms.Telemetry, JointControl.stepRadians model.JointStepDegrees with
+            | Some telemetry, Ok step when
+                model.Session.Stage = Ready
+                && model.ClearWorkspace
+                && JointControl.canPlan telemetry
+                ->
+                let delta = if direction = IncreaseAngle then step else -step
+                let action = AdjustJoint(side, joint, delta)
+
+                { model with
+                    ArmProposal = ProposedArmAction(action, "Operator joint step; review targets before starting")
+                    Error = None },
+                [ SendArmCommand(PlanArmAction action) ]
+            | _, Error error -> { model with Error = Some error }, []
+            | _ ->
+                { model with
+                    Error =
+                        Some
+                            "Joint planning requires enabled, holding arms with fresh readings and a confirmed clear workspace." },
+                []
+        | WorkspaceClearChanged value -> { model with ClearWorkspace = value }, (if value then [] else [ StopArms ])
+        | ArmChatSettingsChanged value ->
+            { model with
+                ArmWorkspace = { model.ArmWorkspace with Chat = value } },
+            []
+        | ArmChatBaseUrlChanged value ->
+            { model with
+                ArmWorkspace =
+                    { model.ArmWorkspace with
+                        Chat =
+                            { model.ArmWorkspace.Chat with
+                                BaseUrl = value } } },
+            []
+        | ArmChatModelChanged value ->
+            { model with
+                ArmWorkspace =
+                    { model.ArmWorkspace with
+                        Chat =
+                            { model.ArmWorkspace.Chat with
+                                Model = value } } },
+            []
+        | SaveArmSettings -> model, [ SaveArmWorkspace model.ArmWorkspace ]
+        | DeletePose id ->
+            let workspace =
+                { model.ArmWorkspace with
+                    Poses = model.ArmWorkspace.Poses |> List.filter (fun pose -> pose.Id <> id) }
+
+            { model with
+                ArmWorkspace = workspace
+                ArmProposal = NoArmProposal },
+            [ SaveArmWorkspace workspace ]
+        | CapturePose ->
+            match model.Arms.Telemetry with
+            | Some value when
+                Stopwatch.GetElapsedTime(value.CapturedAt).TotalMilliseconds < 200.0
+                && value.Phase <> MovingArms
+                && value.Phase <> EnablingArms
+                && value.Fault.IsNone
+                && not (String.IsNullOrWhiteSpace model.PoseName)
+                && model.PoseName.Length <= 80
+                && model.ArmWorkspace.Poses.Length < 100
+                ->
+                let pose =
+                    { Id = Guid.NewGuid()
+                      Name = model.PoseName.Trim()
+                      RobotHost = robotIdentity model
+                      ModelId = value.ModelId
+                      Pose = value.Measured }
+
+                let workspace =
+                    { model.ArmWorkspace with
+                        Poses = model.ArmWorkspace.Poses @ [ pose ] }
+
+                { model with
+                    ArmWorkspace = workspace
+                    PoseName = ""
+                    Error = None },
+                [ SaveArmWorkspace workspace ]
+            | _ ->
+                { model with
+                    Error = Some "A name and fresh stationary measured joints are required to capture a pose." },
+                []
+        | SelectPose id ->
+            match model.Arms.Telemetry, model.ArmWorkspace.Poses |> List.tryFind (fun pose -> pose.Id = id) with
+            | Some telemetry, Some pose when
+                ArmAction.validate (robotIdentity model) telemetry.ModelId (MoveToSavedPose pose) = Ok()
+                ->
+                { model with
+                    ArmProposal = ProposedArmAction(MoveToSavedPose pose, "Operator selected a saved measured pose") },
+                []
+            | _ ->
+                { model with
+                    Error = Some "This saved pose belongs to a different robot/model." },
+                []
+        | AskCosmos ->
+            match model.Arms.Telemetry, model.ArmProposal with
+            | Some telemetry, proposal when
+                not (String.IsNullOrWhiteSpace model.ArmText)
+                && (match proposal with
+                    | InterpretingArmRequest _ -> false
+                    | _ -> true)
+                ->
+                let id = Guid.NewGuid()
+
+                let request =
+                    { Text = model.ArmText
+                      RobotHost = robotIdentity model
+                      Telemetry = telemetry
+                      SavedPoses = model.ArmWorkspace.Poses
+                      History =
+                        model.ArmHistory
+                        |> List.filter (fun (role, _) -> role = "user" || role = "assistant")
+                      Images = [] }
+
+                { model with
+                    ArmProposal = InterpretingArmRequest id
+                    ArmHistory =
+                        (model.ArmHistory @ [ "user", model.ArmText ])
+                        |> List.rev
+                        |> List.truncate 12
+                        |> List.rev },
+                [ InterpretArmRequest(id, model.ArmWorkspace.Chat, request) ]
+            | _ ->
+                { model with
+                    Error = Some "Connect arms and enter a request first." },
+                []
+        | CosmosFinished(id, generation, result) ->
+            match model.ArmProposal, model.Arms.Telemetry with
+            | InterpretingArmRequest active, Some telemetry when active = id && telemetry.Generation = generation ->
+                let proposal, text =
+                    match result with
+                    | Ok(SuggestArmAction(action, explanation)) -> ProposedArmAction(action, explanation), explanation
+                    | Ok(ClarifyArmRequest text) -> ArmClarification text, text
+                    | Ok(RejectArmRequest text) -> RejectedArmProposal text, text
+                    | Error text -> RejectedArmProposal text, text
+
+                { model with
+                    ArmProposal = proposal
+                    ArmHistory = model.ArmHistory @ [ "assistant", text ] },
+                []
+            | _ -> model, []
+        | EnableArms when model.Session.Stage = Ready && model.ClearWorkspace ->
+            match model.Arms.Telemetry with
+            | Some telemetry when telemetry.Phase = ReadOnlyArms && telemetry.Fault.IsNone ->
+                model, [ StopWheels; SendArmCommand EnableArmJoints ]
+            | _ ->
+                { model with
+                    Error = Some "Wait for fault-free read-only arm telemetry." },
+                []
+        | EnableArms ->
+            { model with
+                Error = Some "Confirm the supervised workspace is clear before enabling arms." },
+            []
+        | ApplyArmProposal ->
+            match proposalForPlanning model with
+            | Ok action ->
+                let command =
+                    match model.HandPlanner, action with
+                    | MathNetPlanner, TranslateHand(side, delta) ->
+                        if model.HandChecks = FullChecks then
+                            PlanMathNetTranslation(side, delta)
+                        else
+                            PlanMathNetTranslationWithChecks(side, delta, RequiredChecks)
+                    | _ -> PlanArmAction action
+
+                { model with
+                    Error = None
+                    ArmHistory =
+                        model.ArmHistory
+                        @ [ "controller",
+                            "Planning requested: "
+                            + ArmAction.describe action
+                            + ". No movement yet; wait for the plan preview, then press Start reviewed plan." ] },
+                [ SendArmCommand command ]
+            | Error error -> { model with Error = Some error }, []
+        | ArmCommandQueued(_, Error error) ->
+            { model with
+                Error = Some error
+                ArmHistory = model.ArmHistory @ [ "controller", "Arm command was not queued: " + error ] },
+            []
+        | ArmCommandQueued(_, Ok()) -> model, []
+        | StartReviewedPlan when model.ClearWorkspace ->
+            match model.Arms.Telemetry with
+            | Some telemetry when telemetry.Phase = ReadyArmPlan ->
+                match telemetry.Plan with
+                | Some plan -> model, [ SendArmCommand(StartArmPlan plan.Id) ]
+                | None -> model, []
+            | _ -> model, []
         | SessionChanged value ->
+            let model =
+                if value.Stage <> model.Session.Stage then
+                    let details =
+                        value.Error
+                        |> Option.orElse model.Runtime.Error
+                        |> Option.defaultValue value.Progress
+
+                    recordArmEvent $"Session {model.Session.Stage} → {value.Stage}: {details}" model
+                else
+                    model
+
+            let effects =
+                match value with
+                | Connected(Some access) when model.Session.Stage <> Ready ->
+                    [ StartCameras access; StartArmConnection ]
+                | Connected None when model.Session.Stage <> Ready -> [ StartArmConnection ]
+                | Connected _ -> []
+                | _ when model.Session.Stage = Ready || model.Video <> VideoStopped -> [ StopCameras; StopArms ]
+                | _ -> []
+
             { model with
                 Session = value
-                SettingsOpen = model.SettingsOpen || value.HostKey.IsSome },
-            []
+                Navigation =
+                    if value.Stage = Ready then
+                        model.Navigation
+                    else
+                        Navigation.stop "Session ended; prepare navigation again" model.Navigation
+                Video = if value.Stage = Ready then model.Video else VideoStopped
+                Arms =
+                    if value.Stage = Ready then
+                        model.Arms
+                    else
+                        ArmsOffline "Robot session ended; reconnect reads only"
+                ArmProposal =
+                    if value.Stage = Ready then
+                        model.ArmProposal
+                    else
+                        NoArmProposal
+                ClearWorkspace = if value.Stage = Ready then model.ClearWorkspace else false
+                SettingsOpen = (model.SettingsOpen && value.Stage = Offline) || value.HostKey.IsSome },
+            effects
         | InputRejected error
         | ActionFinished(Error error) -> { model with Error = Some error }, []
         | ActionFinished(Ok()) -> { model with Error = None }, []
@@ -135,14 +1020,30 @@ module ControllerState =
                     Error = Some error
                     SettingsOpen = true },
                 []
-            | Ok() -> { model with Error = None }, [ ConnectSession(model.Settings, model.Secrets, model.Simulation) ]
-        | Arm when model.Session.Stage = Ready -> model, [ ArmWheels ]
+            | Ok() ->
+                { model with
+                    Error = None
+                    Session = Connecting "Connecting…" },
+                [ ConnectSession(model.Settings, model.Secrets, model.Mode) ]
+        | Arm when model.Session.Stage = Ready && not model.Arms.ModeActive -> model, [ ArmWheels ]
         | Arm ->
             { model with
-                Error = Some "Wait for the robot connection before arming." },
+                Error = Some "Connect first; wheel driving is blocked while arm control is active." },
             []
-        | Stop -> { model with Error = None }, [ StopWheels ]
-        | Disconnect -> model, [ StopWheels; DisconnectSession ]
+        | Stop ->
+            recordArmEvent
+                "UI Stop: operator pressed Stop / Hold"
+                { model with
+                    Error = None
+                    Navigation = Navigation.stop "Stopped by operator" model.Navigation },
+            [ StopWheels; StopArms ]
+        | Disconnect ->
+            { model with
+                Navigation = Navigation.stop "Disconnected" model.Navigation
+                Session = Disconnecting "Ending arm/base sessions and restoring Axol service…"
+                ArmProposal = NoArmProposal
+                ClearWorkspace = false },
+            [ StopWheels; StopArms; DisconnectSession ]
         | _ -> model, []
 
 module ControllerEffects =
@@ -188,36 +1089,133 @@ module ControllerEffects =
         (runtime: ControllerRuntime)
         (connection: ManagedConnection)
         (repository: SettingsRepository)
+        (video: VideoRuntime)
+        (arms: ArmRuntime)
+        (workspace: ArmWorkspace)
+        (chat: IArmChat)
+        (copyText: string -> Threading.Tasks.Task)
         message
         model
         =
         let model, effects = ControllerState.update message model
 
         let command effect =
-            Cmd.OfTask.perform
-                (fun () ->
-                    task {
-                        try
-                            match effect with
-                            | SavePreferences(settings, secrets) ->
-                                repository.Save(settings, secrets)
-                                return Ok()
-                            | ConnectSession(settings, secrets, simulation) ->
-                                if not simulation then
+            match effect with
+            | ConnectSession(settings, secrets, mode) ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        task {
+                            try
+                                if not mode.IsSimulation then
                                     repository.Save(settings, secrets)
 
-                                return connection.Connect(settings, secrets)
-                            | DisconnectSession ->
-                                do! connection.DisconnectAsync()
+                                return connection.Connect(settings, secrets, mode = mode)
+                            with error ->
+                                return Error error.Message
+                        })
+                    ()
+                    (fun result -> ConnectRequestFinished(mode, result))
+            | CopyTextToClipboard text ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        task {
+                            try
+                                do! copyText text
                                 return Ok()
-                            | ArmWheels -> return runtime.Arm()
-                            | StopWheels ->
-                                runtime.Stop()
-                                return Ok()
-                        with error ->
-                            return Error error.Message
-                    })
-                ()
-                ActionFinished
+                            with error ->
+                                return Error error.Message
+                        })
+                    ()
+                    ClipboardFinished
+            | InterpretNavigation(id, generation, settings, destination, target) ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        task {
+                            use http = new Net.Http.HttpClient()
+                            return! Navigation.observe http settings destination target
+                        })
+                    ()
+                    (fun result -> NavigationObserved(id, generation, target, result))
+            | PrepareNavigationBase(generation, pose) ->
+                Cmd.ofMsg (NavigationCommandFinished(runtime.PrepareNavigation(generation, pose)))
+            | ExecuteNavigationStep step -> Cmd.ofMsg (NavigationCommandFinished(runtime.StartNavigation step))
+            | SendArmCommand armCommand ->
+                Cmd.OfAsync.perform arms.TrySubmitAsync armCommand (fun result -> ArmCommandQueued(armCommand, result))
+            | InterpretArmRequest(id, settings, request) ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        task {
+                            try
+                                let images =
+                                    video.PeekFrames() |> Map.toList |> List.map (fun (_, frame) -> frame.Jpeg)
+
+                                return!
+                                    chat.ProposeAsync(
+                                        settings,
+                                        { request with Images = images },
+                                        Threading.CancellationToken.None
+                                    )
+                            with error ->
+                                return Error("Cosmos request failed: " + error.Message)
+                        })
+                    ()
+                    (fun result -> CosmosFinished(id, request.Telemetry.Generation, result))
+            | _ ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        task {
+                            try
+                                match effect with
+                                | SavePreferences(settings, secrets) ->
+                                    repository.Save(settings, secrets)
+                                    return Ok()
+                                | ConnectSession _ -> return Ok()
+                                | DisconnectSession ->
+                                    runtime.Stop()
+                                    arms.Stop()
+                                    do! arms.DisconnectAsync()
+                                    do! video.StopAsync()
+                                    do! connection.DisconnectAsync()
+                                    return Ok()
+                                | StartCameras access ->
+                                    do! video.StopAsync()
+
+                                    match connection.Snapshot with
+                                    | Connected(Some current) when current = access -> video.Start(access)
+                                    | _ -> ()
+
+                                    return Ok()
+                                | StopCameras ->
+                                    if connection.Snapshot.Stage <> Ready then
+                                        do! video.StopAsync()
+
+                                    return Ok()
+                                | ArmWheels -> return runtime.Arm()
+                                | StopWheels ->
+                                    runtime.Stop()
+                                    return Ok()
+                                | StartArmConnection ->
+                                    if connection.Snapshot.Stage = Ready then
+                                        connection.ArmAccess
+                                        |> Option.iter (fun access -> arms.Connect(access, connection.Simulation))
+
+                                    return Ok()
+                                | StopArms ->
+                                    arms.Stop()
+                                    return Ok()
+                                | SendArmCommand _ -> return Ok()
+                                | SaveArmWorkspace value ->
+                                    workspace.Save value
+                                    return Ok()
+                                | InterpretArmRequest _
+                                | InterpretNavigation _
+                                | PrepareNavigationBase _
+                                | ExecuteNavigationStep _ -> return Ok()
+                                | CopyTextToClipboard _ -> return Ok()
+                            with error ->
+                                return Error error.Message
+                        })
+                    ()
+                    ActionFinished
 
         model, effects |> List.map command |> Cmd.batch

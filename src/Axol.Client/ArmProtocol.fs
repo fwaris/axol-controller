@@ -1,0 +1,264 @@
+namespace Axol.Client
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Text.Json
+
+type ArmReply =
+    { Kind: string
+      Sequence: int64
+      Accepted: bool
+      Error: string option
+      Status: ArmTelemetry }
+
+module ArmProtocol =
+    exception private ArmConnectionRefused of string
+
+    let private text name (value: JsonElement) =
+        value.GetProperty(name: string).GetString()
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> raise (InvalidDataException "Null arm text."))
+
+    let private optionalText name (value: JsonElement) =
+        let item = value.GetProperty(name: string)
+
+        if item.ValueKind = JsonValueKind.Null then
+            None
+        else
+            Some(text name value)
+
+    let private number (value: JsonElement) =
+        let result = value.GetDouble()
+
+        if not (Double.IsFinite result) then
+            raise (InvalidDataException "Non-finite arm value.")
+
+        result
+
+    let private pose (value: JsonElement) =
+        value.EnumerateArray() |> Seq.map number |> ArmPose.ofValues
+
+    let private points (value: JsonElement) =
+        let result =
+            value.EnumerateArray()
+            |> Seq.map (fun point ->
+                let xyz = point.EnumerateArray() |> Seq.map number |> Seq.toList
+
+                match xyz with
+                | [ x; y; z ] when xyz |> List.forall (fun x -> abs x < 3.0) -> { Forward = x; Left = y; Up = z }
+                | _ -> raise (InvalidDataException "Invalid gripper-tip coordinates."))
+            |> Seq.toList
+
+        if result.Length <> 2 then
+            raise (InvalidDataException "Two tip poses required.")
+
+        result
+
+    let private preview (value: JsonElement) =
+        let duration = number (value.GetProperty "duration")
+
+        if duration < 0.0 || duration > 150.0 then
+            raise (InvalidDataException "Invalid arm plan duration.")
+
+        { Id = Guid.Parse(text "id" value)
+          Epoch = value.GetProperty("epoch").GetInt64()
+          ModelId = text "model_id" value
+          Planner =
+            match value.TryGetProperty "planner" with
+            | false, _ -> SdkPlanner
+            | true, item when item.GetString() = "sdk" -> SdkPlanner
+            | true, item when item.GetString() = "mathnet" -> MathNetPlanner
+            | _ -> raise (InvalidDataException "Unknown arm plan solver.")
+          Start = pose (value.GetProperty "start")
+          Target = pose (value.GetProperty "target")
+          Duration = TimeSpan.FromSeconds duration
+          TipStart = points (value.GetProperty "tip_start")
+          TipTarget = points (value.GetProperty "tip_target") }
+
+    let decode (bytes: byte array) =
+        try
+            use document = JsonDocument.Parse(ReadOnlyMemory bytes)
+            let root = document.RootElement
+
+            if root.GetProperty("version").GetInt32() <> 1 then
+                raise (InvalidDataException "Unsupported arm protocol.")
+
+            if text "kind" root = "hello" && not (root.GetProperty("ok").GetBoolean()) then
+                // A failed SDK startup can have no measured pose. Preserve the
+                // robot's refusal instead of replacing it with a joint-count error.
+                raise (ArmConnectionRefused(optionalText "error" root |> Option.defaultValue "Arm connection refused."))
+
+            let value = root.GetProperty "status"
+
+            let phase =
+                match text "phase" value with
+                | "readonly" -> ReadOnlyArms
+                | "enabling" -> EnablingArms
+                | "holding" -> HoldingArms
+                | "navigation" -> NavigationHoldingArms
+                | "planning" -> PlanningArms
+                | "ready" -> ReadyArmPlan
+                | "moving" -> MovingArms
+                | "faulted" -> FaultedArms
+                | _ -> raise (InvalidDataException "Unknown arm phase.")
+
+            let expected =
+                [ for side in [ "left"; "right" ] do
+                      for name in ArmPose.jointNames do
+                          $"{side}_{name}" ]
+
+            let names =
+                value.GetProperty("joint_names").EnumerateArray()
+                |> Seq.map (fun item -> item.GetString())
+                |> Seq.toList
+
+            if names <> expected then
+                raise (InvalidDataException "Arm joint ordering does not match Axol.")
+
+            let age = number (value.GetProperty "age_ms")
+
+            if age < 0.0 then
+                raise (InvalidDataException "Invalid telemetry age.")
+
+            let plan = value.GetProperty "plan"
+            let generation = Guid.Parse(text "generation" value)
+            let epoch = value.GetProperty("epoch").GetInt64()
+
+            let parsed =
+                if plan.ValueKind = JsonValueKind.Null then
+                    None
+                else
+                    Some(preview plan)
+
+            if parsed |> Option.exists (fun plan -> plan.Epoch <> epoch) then
+                raise (InvalidDataException "Stale arm plan epoch.")
+
+            let modelId = text "model_id" value
+
+            if modelId.Length <> 64 then
+                raise (InvalidDataException "Invalid arm model identity.")
+
+            if parsed |> Option.exists (fun plan -> plan.ModelId <> modelId) then
+                raise (InvalidDataException "Arm plan belongs to a different model.")
+
+            Ok
+                { Kind = text "kind" root
+                  Sequence = root.GetProperty("sequence").GetInt64()
+                  Accepted = root.GetProperty("ok").GetBoolean()
+                  Error = optionalText "error" root
+                  Status =
+                    { Generation = generation
+                      Epoch = epoch
+                      Phase = phase
+                      Enabled = value.GetProperty("enabled").GetBoolean()
+                      ModeActive = value.GetProperty("mode_active").GetBoolean()
+                      Measured = pose (value.GetProperty "measured")
+                      Target = pose (value.GetProperty "target")
+                      CapturedAt =
+                        Stopwatch.GetTimestamp()
+                        - int64 (min age 60000.0 / 1000.0 * float Stopwatch.Frequency)
+                      ModelId = modelId
+                      Simulation = value.GetProperty("simulation").GetBoolean()
+                      Plan = parsed
+                      Fault = optionalText "fault" value
+                      Reason = text "reason" value
+                      MaxErrorRadians = number (value.GetProperty "error_rad") } }
+        with
+        | ArmConnectionRefused reason -> Error("Arm connection refused: " + reason)
+        | error -> Error("Invalid arm reply: " + error.Message)
+
+    let encode (status: ArmTelemetry) (sequence: int64) authority command =
+        use stream = new MemoryStream()
+        use writer = new Utf8JsonWriter(stream)
+        writer.WriteStartObject()
+        writer.WriteNumber("version", 1)
+        writer.WriteString("generation", status.Generation.ToString())
+        writer.WriteNumber("sequence", sequence)
+        writer.WriteNumber("epoch", status.Epoch)
+
+        let kind =
+            match command with
+            | EnableArmJoints -> "enable"
+            | EnterNavigationHold _ -> "navigation_hold"
+            | ExitNavigationHold -> "exit_navigation"
+            | PlanArmAction _ -> "plan"
+            | PlanMathNetTranslation _ -> "plan"
+            | PlanMathNetTranslationWithChecks _ -> "plan"
+            | StartArmPlan _ -> "start"
+            | StopArmMovement -> "stop"
+            | ArmStatus -> "status"
+            | ArmPulse -> "pulse"
+
+        writer.WriteString("kind", kind)
+
+        match command with
+        | EnterNavigationHold pose ->
+            writer.WriteString("pose_id", string pose.Id)
+            writer.WriteString("model_id", pose.ModelId)
+            writer.WritePropertyName "target"
+            writer.WriteStartArray()
+
+            for angle in ArmPose.values pose.Pose do
+                writer.WriteNumberValue angle
+
+            writer.WriteEndArray()
+        | StartArmPlan id -> writer.WriteString("plan_id", id.ToString())
+        | _ -> ()
+
+        let actionCommand =
+            match command with
+            | PlanMathNetTranslationWithChecks(side, delta, checks) ->
+                writer.WriteString("planner", "mathnet")
+                writer.WriteBoolean("extra_checks", (checks = FullChecks))
+                PlanArmAction(TranslateHand(side, delta))
+            | PlanMathNetTranslation(side, delta) ->
+                writer.WriteString("planner", "mathnet")
+                PlanArmAction(TranslateHand(side, delta))
+            | _ -> command
+
+        match actionCommand with
+        | StartArmPlan _
+        | ArmPulse ->
+            let now = Stopwatch.GetTimestamp()
+            writer.WriteBoolean("can_move", ArmAuthority.fresh now authority)
+            writer.WriteNumber("age_ms", min 60000.0 (ArmAuthority.age now authority))
+        | PlanArmAction action ->
+            writer.WritePropertyName "action"
+            writer.WriteStartObject()
+
+            match action with
+            | HoldCurrent -> writer.WriteString("kind", "hold")
+            | ReturnToSdkRest -> writer.WriteString("kind", "rest")
+            | AdjustJoint(side, joint, delta) ->
+                writer.WriteString("kind", "joint")
+                writer.WriteString("side", if side = LeftArm then "left" else "right")
+                writer.WriteString("joint", ArmJoint.name joint)
+                writer.WriteNumber("delta_rad", delta)
+            | MoveToSavedPose pose ->
+                writer.WriteString("kind", "saved")
+                writer.WriteString("model_id", pose.ModelId)
+                writer.WritePropertyName "target"
+                writer.WriteStartArray()
+
+                for value in ArmPose.values pose.Pose do
+                    writer.WriteNumberValue value
+
+                writer.WriteEndArray()
+            | TranslateHand(side, delta) ->
+                writer.WriteString("kind", "translate")
+                writer.WriteString("side", if side = LeftArm then "left" else "right")
+                writer.WritePropertyName "delta"
+                writer.WriteStartArray()
+
+                for value in [ delta.Forward; delta.Left; delta.Up ] do
+                    writer.WriteNumberValue value
+
+                writer.WriteEndArray()
+
+            writer.WriteEndObject()
+        | _ -> ()
+
+        writer.WriteEndObject()
+        writer.Flush()
+        stream.ToArray()

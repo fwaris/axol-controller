@@ -48,6 +48,17 @@ class VirtualSftp(paramiko.SFTPServerInterface):
 
     lstat = stat
 
+    def chattr(self, path, attr):
+        try:
+            local = self.local(path)
+            paramiko.SFTPServer.set_file_attr(str(local), attr)
+            if attr.st_mode is not None:
+                with (self.root / "events.log").open("a", encoding="utf-8") as output:
+                    output.write(f"CHMOD {attr.st_mode & 0o777:o} {local.name}\n")
+            return paramiko.SFTP_OK
+        except OSError as error:
+            return paramiko.SFTPServer.convert_errno(error.errno)
+
     def mkdir(self, path, attr):
         try:
             self.local(path).mkdir()
@@ -196,14 +207,20 @@ class Server(paramiko.ServerInterface):
 def connection(sock, key, root, remote_port, delay):
     transport = paramiko.Transport(sock)
     server = Server(root, remote_port, delay)
+    # Paramiko keeps weak channel references. Retain accepted session channels
+    # until closed, including the interval before the exec request arrives.
+    channels = []
     try:
         transport.add_server_key(key)
         transport.set_subsystem_handler("sftp", paramiko.SFTPServer, VirtualSftp, root=root)
         transport.start_server(server=server)
         while transport.is_active():
             channel = transport.accept(1)
-            if channel is not None and channel.chanid in server.destinations:
-                threading.Thread(target=forward, args=(channel, server.destinations[channel.chanid]), daemon=True).start()
+            channels = [item for item in channels if not item.closed]
+            if channel is not None:
+                channels.append(channel)
+                if channel.chanid in server.destinations:
+                    threading.Thread(target=forward, args=(channel, server.destinations[channel.chanid]), daemon=True).start()
     except (EOFError, paramiko.SSHException):
         pass
     finally:
