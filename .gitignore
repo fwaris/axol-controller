@@ -1,0 +1,13 @@
+**/bin/
+**/obj/
+**/__pycache__/
+.venv/
+.idea/
+.vs/
+temp/
+artifacts/
+TestResults/
+*.user
+*.log
+
+examples/box-lift/*motion.json

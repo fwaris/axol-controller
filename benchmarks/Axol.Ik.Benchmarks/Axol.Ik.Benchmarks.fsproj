@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Fixtures.fs" />
+    <Compile Include="Evaluation.fs" />
+    <Compile Include="Benchmarks.fs" />
+    <Compile Include="Program.fs" />
+    <PackageReference Include="FsIK" />
+    <PackageReference Include="BenchmarkDotNet" />
+    <Content Include="../../robot/axol_arms.urdf" Link="model.urdf" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="recorded-pose.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

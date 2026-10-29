@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="Domain.fs" />
+    <Compile Include="Protocol.fs" />
+    <Compile Include="Runtime.fs" />
+    <Compile Include="ConnectionSettings.fs" />
+    <Compile Include="ArmDomain.fs" />
+    <Compile Include="ArmProtocol.fs" />
+    <Compile Include="ArmWorkspace.fs" />
+    <Compile Include="ArmChat.fs" />
+    <Compile Include="ArmRuntime.fs" />
+    <Compile Include="AdapterDeployment.fs" />
+    <Compile Include="RobotSession.fs" />
+    <Compile Include="LocalSimulationSession.fs" />
+    <Compile Include="ManagedConnection.fs" />
+    <Compile Include="Video.fs" />
+    <Compile Include="Navigation.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="SSH.NET" />
+    <ProjectReference Include="../Axol.MathNetPlanner/Axol.MathNetPlanner.fsproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../../robot/adapter.py" LogicalName="Axol.Robot.adapter.py" />
+    <EmbeddedResource Include="../../robot/session.py" LogicalName="Axol.Robot.session.py" />
+    <EmbeddedResource Include="../../robot/video_server.py" LogicalName="Axol.Robot.video_server.py" />
+    <EmbeddedResource Include="../../robot/arm_interlock.py" LogicalName="Axol.Robot.arm_interlock.py" />
+    <EmbeddedResource Include="../../robot/arm_server.py" LogicalName="Axol.Robot.arm_server.py" />
+    <EmbeddedResource Include="../../robot/arm_planner.py" LogicalName="Axol.Robot.arm_planner.py" />
+    <EmbeddedResource Include="../../robot/axol_arms.urdf" LogicalName="Axol.Robot.axol_arms.urdf" />
+    <EmbeddedResource Include="../../robot/AXOL_SDK_LICENSE" LogicalName="Axol.Robot.AXOL_SDK_LICENSE" />
+    <EmbeddedResource Include="../../artifacts/mathnet/linux-arm64/axol-mathnet-planner" LogicalName="Axol.Robot.axol-mathnet-planner" />
+  </ItemGroup>
+  <Target Name="BundleMathNetPlanner" BeforeTargets="PrepareForBuild" Inputs="@(MathNetSource);../../Directory.Build.props;../../Directory.Packages.props;../../NuGet.Config" Outputs="../../artifacts/mathnet/linux-arm64/axol-mathnet-planner">
+    <Exec Command="dotnet publish &quot;$(MSBuildProjectDirectory)/../Axol.MathNetPlanner/Axol.MathNetPlanner.fsproj&quot; -c Release -r linux-arm64 --self-contained true --artifacts-path &quot;$(MSBuildProjectDirectory)/../../artifacts/mathnet/build&quot; -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o &quot;$(MSBuildProjectDirectory)/../../artifacts/mathnet/linux-arm64&quot;" />
+  </Target>
+  <ItemGroup>
+    <MathNetSource Include="../Axol.MathNetPlanner/*.fs;../Axol.MathNetPlanner/*.fsproj;$(NuGetPackageRoot)fsik/$(FsIKPackageVersion)/lib/net10.0/FsIK.dll" />
+  </ItemGroup>
+</Project>

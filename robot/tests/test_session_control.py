@@ -1,0 +1,42 @@
+import io
+import sys
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import session
+
+
+class SessionControlTests(unittest.TestCase):
+    def test_authenticated_start_requires_explicit_start(self):
+        for value, expected in [("", False), ("AXOL_STOP\n", False), ("bad\n", False), ("AXOL_START\n", True)]:
+            output = io.StringIO()
+            self.assertEqual(expected, session.authorize_stdin(io.StringIO(value), output))
+            self.assertEqual("SESSION_AUTHENTICATED\n", output.getvalue())
+
+    def test_eof_or_stop_request_ends_session(self):
+        for value in ["", "AXOL_STOP\n", "unexpected\n"]:
+            stop = Mock()
+            session.monitor_stdin(io.StringIO(value), stop)
+            stop.assert_called_once_with()
+
+    def test_cancel_before_start_never_claims_hardware(self):
+        with patch.object(sys, "argv", ["session.py", "run", "--stdin-control"]), \
+             patch.object(sys, "platform", "linux"), patch.object(session.os, "geteuid", return_value=0, create=True), \
+             patch.object(sys, "stdin", io.StringIO("AXOL_STOP\n")), patch.object(sys, "stdout", io.StringIO()), \
+             patch.object(session, "run_session") as run:
+            session.main()
+            run.assert_not_called()
+
+    def test_explicit_start_enters_supervisor(self):
+        with patch.object(sys, "argv", ["session.py", "run", "--stdin-control"]), \
+             patch.object(sys, "platform", "linux"), patch.object(session.os, "geteuid", return_value=0, create=True), \
+             patch.object(sys, "stdin", io.StringIO("AXOL_START\n")), patch.object(sys, "stdout", io.StringIO()), \
+             patch.object(session, "run_session") as run:
+            session.main()
+            self.assertTrue(run.call_args.args[0].stdin_control)
+
+
+if __name__ == "__main__":
+    unittest.main()

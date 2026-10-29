@@ -1,0 +1,1002 @@
+namespace Axol.Controller.Tests
+
+open System.IO
+open Avalonia
+open Avalonia.Controls
+open Avalonia.Headless
+open Avalonia.Input
+open Avalonia.Input.Platform
+open Avalonia.VisualTree
+open Avalonia.Threading
+open Axol.Controller
+open Axol.Client
+open Xunit
+
+module ViewTests =
+    let private assertRobotModeSwitch () =
+        let pending = System.Collections.Generic.Queue<Msg>()
+        let host = ContentControl()
+        let cameras = StackPanel()
+        let mutable previous = None
+
+        let mutable model =
+            ControllerState.init ConnectionSettings.defaults (LoginSecrets("", "")) false None
+
+        let render () =
+            let next = ControllerView.view model pending.Enqueue cameras
+            Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
+            previous <- Some next
+
+        let drain () =
+            let mutable count = 0
+
+            while pending.Count > 0 && count < 20 do
+                model <- ControllerState.update (pending.Dequeue()) model |> fst
+                render ()
+                count <- count + 1
+
+            Assert.Empty pending
+
+        render ()
+        let window = Window(Content = host, Width = 1200., Height = 900.)
+
+        try
+            window.Show()
+            Dispatcher.UIThread.RunJobs()
+
+            let switch () =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? ToggleSwitch as item when item.Name = "RobotModeSwitch" -> Some item
+                    | _ -> None)
+
+            Assert.True((switch ()).IsEnabled)
+            Assert.False((switch ()).IsChecked.GetValueOrDefault())
+            (switch ()).IsChecked <- System.Nullable true
+            drain ()
+            Assert.Equal(SimulatedRobot, model.Mode)
+            pending.Enqueue Connect
+            drain ()
+            Assert.False((switch ()).IsEnabled)
+            pending.Enqueue(SessionChanged SessionSnapshot.offline)
+            drain ()
+            Assert.True((switch ()).IsEnabled)
+            (switch ()).IsChecked <- System.Nullable false
+            drain ()
+            Assert.Equal(RealRobot, model.Mode)
+            let directory = Path.Combine(Path.GetTempPath(), "Axol.Tests", "mode-switch")
+            Directory.CreateDirectory directory |> ignore
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+            use frame = window.CaptureRenderedFrame() |> Option.ofObj |> Option.get
+            frame.Save(Path.Combine(directory, "connection-mode.png"))
+        finally
+            window.Close()
+
+    let private assertArmPanelSettles () =
+        let pending = System.Collections.Generic.Queue<Msg>()
+        let host = ContentControl()
+        let cameras = StackPanel()
+        let mutable previous = None
+
+        let mutable model =
+            ControllerState.init ConnectionSettings.defaults (LoginSecrets("", "")) false None
+
+        model <-
+            { model with
+                SettingsOpen = false
+                Session = Connected None }
+
+        let render () =
+            let next = ControllerView.view model pending.Enqueue cameras
+            Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
+            previous <- Some next
+
+        let drain () =
+            let mutable processed = 0
+            let messages = System.Collections.Generic.List<string>()
+
+            while pending.Count > 0 && processed < 40 do
+                let message = pending.Dequeue()
+                messages.Add(sprintf "%A" message)
+                model <- ControllerState.update message model |> fst
+                render ()
+                processed <- processed + 1
+
+            Assert.True(pending.Count = 0, "View feedback did not settle: " + String.concat " / " messages)
+
+        render ()
+        let window = Window(Content = host)
+
+        try
+            window.Show()
+            Dispatcher.UIThread.RunJobs()
+
+            let textbox watermark =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? TextBox as item when string item.Watermark = watermark -> Some item
+                    | _ -> None)
+
+            (textbox "OpenAI-compatible /v1 base URL").Text <- "http://model-server:8000/v1"
+            drain ()
+            (textbox "Served model name").Text <- "cosmos-edge-test"
+            drain ()
+            Assert.Equal("http://model-server:8000/v1", model.ArmWorkspace.Chat.BaseUrl)
+            Assert.Equal("cosmos-edge-test", model.ArmWorkspace.Chat.Model)
+            (textbox "Joint step (degrees)").Text <- "0.5"
+            drain ()
+            Assert.Equal("0.5", model.JointStepDegrees)
+
+            let pose = ArmPose.ofValues (List.replicate 14 0.0)
+
+            let telemetry =
+                { Generation = System.Guid.NewGuid()
+                  Epoch = 1L
+                  Phase = HoldingArms
+                  Enabled = true
+                  ModeActive = true
+                  Measured = pose
+                  Target = pose
+                  CapturedAt = System.Diagnostics.Stopwatch.GetTimestamp()
+                  ModelId = String.replicate 64 "a"
+                  Simulation = true
+                  Plan = None
+                  Fault = None
+                  Reason = "Holding the measured pose"
+                  MaxErrorRadians = 0.0 }
+
+            for epoch in 1L .. 20L do
+                let latest =
+                    if epoch % 2L = 0L then
+                        { telemetry with
+                            Phase = FaultedArms
+                            Fault = Some "Simulated telemetry fault" }
+                    else
+                        telemetry
+
+                pending.Enqueue(
+                    ControlsSampled(
+                        RuntimeSnapshot.offline,
+                        ArmsConnected
+                            { latest with
+                                Epoch = epoch
+                                CapturedAt = System.Diagnostics.Stopwatch.GetTimestamp() }
+                    )
+                )
+
+                pending.Enqueue Stop
+                pending.Enqueue Stop
+                drain ()
+
+            pending.Enqueue Stop
+            pending.Enqueue Stop
+            drain ()
+            Assert.Equal("http://model-server:8000/v1", (textbox "OpenAI-compatible /v1 base URL").Text)
+            Assert.Equal("cosmos-edge-test", (textbox "Served model name").Text)
+            Assert.Equal("0.5", (textbox "Joint step (degrees)").Text)
+
+            pending.Enqueue(
+                ControlsSampled(
+                    RuntimeSnapshot.offline,
+                    ArmsConnected
+                        { telemetry with
+                            CapturedAt = System.Diagnostics.Stopwatch.GetTimestamp() }
+                )
+            )
+
+            pending.Enqueue(WorkspaceClearChanged true)
+            drain ()
+
+            let row =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? WrapPanel as panel when
+                        panel.Children
+                        |> Seq.exists (function
+                            | :? SelectableTextBlock as text ->
+                                text.Text
+                                |> Option.ofObj
+                                |> Option.exists (fun value -> value.StartsWith("wrist_2  "))
+                            | _ -> false)
+                        ->
+                        Some panel
+                    | _ -> None)
+
+            let increase =
+                row.Children
+                |> Seq.pick (function
+                    | :? Button as button when string button.Content = "+" -> Some button
+                    | _ -> None)
+
+            Assert.True increase.IsEnabled
+            increase.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+            Assert.Contains(PlanJointStep(LeftArm, Wrist2, IncreaseAngle), pending.ToArray())
+            drain ()
+
+            match model.ArmProposal with
+            | ProposedArmAction(AdjustJoint(LeftArm, Wrist2, delta), _) ->
+                Assert.Equal(0.5 * System.Math.PI / 180.0, delta)
+            | _ -> failwith "The joint row button must plan its own joint without stale callbacks"
+
+            pending.Enqueue(ArmTextChanged "raise the left hand 2 inches")
+
+            model <-
+                { model with
+                    ArmHistory =
+                        [ "user", "raise the left hand 2 inches"
+                          "assistant", "Propose raising it 5.08 cm" ] }
+
+            drain ()
+
+            let chatButton title =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? Button as button when string button.Content = title -> Some button
+                    | _ -> None)
+
+            let copyChat = chatButton "Copy Cosmos chat"
+            Assert.True copyChat.IsEnabled
+            copyChat.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+            Assert.Contains(CopyCosmosChat, pending.ToArray())
+            drain ()
+            let copyDiagnostics = chatButton "Copy arm diagnostics"
+            Assert.True copyDiagnostics.IsEnabled
+            copyDiagnostics.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+            Assert.Contains(CopyArmDiagnostics, pending.ToArray())
+            drain ()
+            let clearChat = chatButton "Clear Cosmos chat"
+            clearChat.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+            drain ()
+            Assert.Empty model.ArmHistory
+            Assert.Equal("", (textbox "e.g. raise the left hand 5 cm and hold").Text)
+            Assert.False((chatButton "Copy Cosmos chat").IsEnabled)
+        finally
+            window.Close()
+
+    let private assertReconnect (repository: SettingsRepository) root videoPort =
+        let controlPort = videoPort - 1
+
+        let start =
+            System.Diagnostics.ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
+
+        start.UseShellExecute <- false
+        start.CreateNoWindow <- true
+        start.RedirectStandardOutput <- true
+
+        let interlock =
+            Path.Combine(Path.GetTempPath(), "axol-ui-" + System.Guid.NewGuid().ToString("N"))
+
+        start.Environment["AXOL_CONTROLLER_INTERLOCK"] <- interlock
+        start.ArgumentList.Add(Path.Combine(root, "robot/adapter.py"))
+        start.ArgumentList.Add "--simulate"
+        start.ArgumentList.Add "--port"
+        start.ArgumentList.Add(string controlPort)
+        use server = System.Diagnostics.Process.Start start |> Option.ofObj |> Option.get
+
+        let armsStart =
+            System.Diagnostics.ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
+
+        armsStart.UseShellExecute <- false
+        armsStart.CreateNoWindow <- true
+        armsStart.RedirectStandardOutput <- true
+        armsStart.Environment["AXOL_CONTROLLER_INTERLOCK"] <- interlock
+
+        for argument in
+            [ Path.Combine(root, "robot/arm_server.py")
+              "--simulate"
+              "--port"
+              string (videoPort + 1) ] do
+            armsStart.ArgumentList.Add argument
+
+        use armsServer =
+            System.Diagnostics.Process.Start armsStart |> Option.ofObj |> Option.get
+
+        try
+            server.StandardOutput.ReadLineAsync().WaitAsync(System.TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+            |> ignore
+
+            armsServer.StandardOutput
+                .ReadLineAsync()
+                .WaitAsync(System.TimeSpan.FromSeconds 5.0)
+                .GetAwaiter()
+                .GetResult()
+            |> ignore
+
+            let oldMode = System.Environment.GetEnvironmentVariable "AXOL_MODE"
+            let oldEndpoint = System.Environment.GetEnvironmentVariable "AXOL_ENDPOINT"
+
+            let window =
+                try
+                    System.Environment.SetEnvironmentVariable("AXOL_MODE", "simulation")
+                    System.Environment.SetEnvironmentVariable("AXOL_ENDPOINT", $"ws://127.0.0.1:{controlPort}/control")
+
+                    let workspace =
+                        ArmWorkspace(
+                            Path.Combine(
+                                Path.GetTempPath(),
+                                "Axol.Tests",
+                                System.Guid.NewGuid().ToString(),
+                                "poses.json"
+                            )
+                        )
+
+                    let chat =
+                        { new IArmChat with
+                            member _.ProposeAsync(_, request, _) =
+                                System.Threading.Tasks.Task.FromResult(
+                                    Ok(
+                                        ArmChat.explicitProposal request.Text
+                                        |> Option.defaultValue (
+                                            SuggestArmAction(HoldCurrent, "Hold here without moving")
+                                        )
+                                    )
+                                ) }
+
+                    MainWindow(
+                        settingsRepository = repository,
+                        armWorkspace = workspace,
+                        armChat = chat,
+                        driveKeysReleased = (fun () -> true)
+                    )
+                finally
+                    System.Environment.SetEnvironmentVariable("AXOL_MODE", oldMode)
+                    System.Environment.SetEnvironmentVariable("AXOL_ENDPOINT", oldEndpoint)
+
+            let button name =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? Button as item when item.Content :? string && string item.Content = name -> Some item
+                    | _ -> None)
+
+            let label text =
+                window.GetVisualDescendants()
+                |> Seq.exists (function
+                    | :? TextBlock as item -> item.Text = text
+                    | _ -> false)
+
+            let images () =
+                window.GetVisualDescendants()
+                |> Seq.choose (function
+                    | :? Image as item -> Some item
+                    | _ -> None)
+                |> Seq.toList
+
+            let waitFor description predicate =
+                let deadline = System.DateTime.UtcNow.AddSeconds 8.0
+
+                while not (predicate ()) && System.DateTime.UtcNow < deadline do
+                    for item in window.GetVisualDescendants() do
+                        match item with
+                        | :? CameraPanel as panel -> panel.RefreshFrames()
+                        | _ -> ()
+
+                    Dispatcher.UIThread.RunJobs()
+                    System.Threading.Thread.Sleep 20
+
+                let labels =
+                    window.GetVisualDescendants()
+                    |> Seq.choose (function
+                        | :? TextBlock as item -> item.Text |> Option.ofObj
+                        | :? TextBox as item when item.Name = "ErrorDetails" -> item.Text |> Option.ofObj
+                        | _ -> None)
+                    |> String.concat " / "
+
+                Assert.True(predicate (), description + ": " + labels)
+
+            try
+                window.Show()
+                Dispatcher.UIThread.RunJobs()
+
+                for cycle in 1..3 do
+                    Assert.True((button "Connect").IsEnabled)
+                    (button "Connect").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                    waitFor "Simulated session did not connect disarmed" (fun () -> label "CONNECTED · DISARMED")
+                    Assert.False((button "Connect").IsEnabled)
+
+                    if cycle = 1 then
+                        let clearance =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? CheckBox as item when
+                                    string item.Content = "I have checked the workspace is clear and will supervise movement"
+                                    ->
+                                    Some item
+                                | _ -> None)
+
+                        clearance.IsChecked <- true
+                        Dispatcher.UIThread.RunJobs()
+                        waitFor "Arms did not connect read only" (fun () -> (button "Enable Arms / Hold").IsEnabled)
+
+                        (button "Enable Arms / Hold")
+                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        waitFor "Arms did not enable holding" (fun () -> (button "Stop / Hold Arms").IsEnabled)
+                        Assert.False((button "Arm").IsEnabled)
+
+                        let request =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? TextBox as box when string box.Watermark = "e.g. raise the left hand 5 cm and hold" ->
+                                    Some box
+                                | _ -> None)
+
+                        request.Text <- "hold both arms here"
+                        Dispatcher.UIThread.RunJobs()
+                        (button "Ask Cosmos").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        waitFor "Cosmos proposal did not become reviewable" (fun () ->
+                            (button "Apply proposal / Plan only").IsEnabled)
+
+                        (button "Apply proposal / Plan only")
+                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        waitFor "Reviewed plan did not appear" (fun () ->
+                            window.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? Button as item -> string item.Content = "Start reviewed plan" && item.IsEnabled
+                                | _ -> false))
+
+                        let previewText =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? SelectableTextBlock as item when
+                                    (item.Text
+                                     |> Option.ofObj
+                                     |> Option.exists (fun text -> text.StartsWith("PLAN PREVIEW")))
+                                    ->
+                                    Some item
+                                | _ -> None)
+
+                        Assert.True(previewText.Focus())
+                        Dispatcher.UIThread.RunJobs()
+                        System.Threading.Thread.Sleep 300
+                        Dispatcher.UIThread.RunJobs()
+                        Assert.True((button "Start reviewed plan").IsEnabled)
+
+                        Assert.True(request.Focus())
+
+                        System.Threading.Thread.Sleep 300
+                        Dispatcher.UIThread.RunJobs()
+                        Assert.True((button "Start reviewed plan").IsEnabled)
+
+                        waitFor "Apply did not become available after text-focus Stop" (fun () ->
+                            (button "Apply proposal / Plan only").IsEnabled)
+
+                        (button "Apply proposal / Plan only")
+                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        waitFor "Explicit replanning after text focus did not restore preview" (fun () ->
+                            window.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? Button as item -> string item.Content = "Start reviewed plan" && item.IsEnabled
+                                | _ -> false))
+
+                        (button "Copy arm diagnostics")
+                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        Dispatcher.UIThread.RunJobs()
+                        Assert.True((button "Start reviewed plan").IsEnabled)
+
+                        (button "Stop / Hold Arms")
+                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        waitFor "Stop did not invalidate the plan" (fun () ->
+                            window.GetVisualDescendants()
+                            |> Seq.forall (function
+                                | :? Button as item ->
+                                    string item.Content <> "Start reviewed plan" || not item.IsEnabled
+                                | _ -> true))
+
+                        for _ in 1..10 do
+                            (button "Stop / Hold Arms")
+                                .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                            (button "Stop / Hold Arms")
+                                .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                            Dispatcher.UIThread.RunJobs()
+                            System.Threading.Thread.Sleep 20
+
+                        Assert.True((button "Disconnect").IsEnabled)
+                        Assert.True((button "Stop / Hold Arms").IsEnabled)
+
+                        let click name =
+                            let item = button name
+                            Assert.True(item.IsEnabled, name + " should be enabled")
+                            Assert.True(item.Focus(), name + " should receive focus before click")
+                            Dispatcher.UIThread.RunJobs()
+
+                            if name = "Start reviewed plan" then
+                                let focused =
+                                    window.FocusManager
+                                    |> Option.ofObj
+                                    |> Option.bind (fun manager -> manager.GetFocusedElement() |> Option.ofObj)
+
+                                Assert.True(
+                                    focused |> Option.exists (fun focused -> obj.ReferenceEquals(focused, item)),
+                                    sprintf "Start focus: %A" focused
+                                )
+
+                            item.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        let armPhase expected =
+                            window.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? SelectableTextBlock as item ->
+                                    item.Text
+                                    |> Option.ofObj
+                                    |> Option.exists (fun text -> text.StartsWith(expected + " ·"))
+                                | _ -> false)
+
+                        waitFor "Previous Stop had not returned to holding" (fun () -> armPhase "HoldingArms")
+                        click "Clear Cosmos chat"
+                        click "Use MathNet IK"
+
+                        let translationRequest =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? TextBox as item when
+                                    string item.Watermark = "e.g. raise the left hand 5 cm and hold"
+                                    ->
+                                    Some item
+                                | _ -> None)
+
+                        translationRequest.Text <- "raise left hand 2 inches"
+                        Dispatcher.UIThread.RunJobs()
+                        click "Ask Cosmos"
+
+                        waitFor "Explicit two-inch proposal did not become reviewable" (fun () ->
+                            (button "Apply proposal / Plan only").IsEnabled
+                            && (window.GetVisualDescendants()
+                                |> Seq.exists (function
+                                    | :? SelectableTextBlock as item ->
+                                        item.Text
+                                        |> Option.ofObj
+                                        |> Option.exists (fun text -> text.Contains "Parsed explicit request locally")
+                                    | _ -> false)))
+
+                        click "Apply proposal / Plan only"
+                        waitFor "FsIK two-inch plan did not become ready" (fun () -> armPhase "ReadyArmPlan")
+                        Assert.True((button "Start reviewed plan").IsEnabled)
+
+                        let preview =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? SelectableTextBlock as item when
+                                    item.Text
+                                    |> Option.ofObj
+                                    |> Option.exists (fun text -> text.StartsWith "PLAN PREVIEW")
+                                    ->
+                                    Some item.Text
+                                | _ -> None)
+
+                        Assert.Contains("MathNet", preview)
+                        window.Activate()
+                        Dispatcher.UIThread.RunJobs()
+                        Assert.True(window.IsActive, "The headless controller must be active before Start")
+                        click "Start reviewed plan"
+
+                        // The 10 Hz visual sample can miss a short moving phase;
+                        // the journal retains every acknowledged robot transition.
+                        waitFor "Explicit Start did not execute the simulated FsIK plan" (fun () ->
+                            window.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? SelectableTextBlock as item ->
+                                    item.Text
+                                    |> Option.ofObj
+                                    |> Option.exists (fun text -> text.Contains "Robot MovingArms")
+                                | _ -> false))
+
+                        click "Stop / Hold Arms"
+                        waitFor "Stop did not hold the simulated FsIK plan" (fun () -> armPhase "HoldingArms")
+
+                        Assert.True(
+                            window.GetVisualDescendants()
+                            |> Seq.forall (function
+                                | :? Button as item ->
+                                    string item.Content <> "Start reviewed plan" || not item.IsEnabled
+                                | _ -> true)
+                        )
+
+
+                    if cycle < 3 then
+                        waitFor "Reconnected cameras did not display all three feeds" (fun () ->
+                            (images () |> List.filter (fun image -> not (isNull image.Source))).Length = 3)
+
+                    (button "Disconnect").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                    waitFor "Connect remained disabled after disconnect" (fun () -> (button "Connect").IsEnabled)
+                    Assert.True(label "OFFLINE")
+                    Assert.False((button "Arm").IsEnabled)
+                    Assert.True(images () |> List.forall (fun image -> isNull image.Source))
+            finally
+                window.Close()
+                waitFor "Reconnected controller did not close" (fun () -> not window.IsVisible)
+        finally
+            if not armsServer.HasExited then
+                armsServer.Kill true
+
+            armsServer.WaitForExit()
+
+            if not server.HasExited then
+                server.Kill true
+
+            server.WaitForExit()
+
+            for suffix in [ ".arms"; ".base"; ".base.new" ] do
+                if File.Exists(interlock + suffix) then
+                    File.Delete(interlock + suffix)
+
+    let private assertNavigationApprovalSurvivesRender () =
+        let pose = ArmPose.ofValues (List.replicate 14 0.0)
+
+        let saved =
+            { Id = System.Guid.NewGuid()
+              Name = "Navigation camera pose"
+              RobotHost = "axol"
+              ModelId = String.replicate 64 "a"
+              Pose = pose }
+
+        let arm: ArmTelemetry =
+            { Generation = System.Guid.NewGuid()
+              Epoch = 1L
+              Phase = NavigationHoldingArms
+              Enabled = true
+              ModeActive = true
+              Measured = pose
+              Target = pose
+              CapturedAt = System.Diagnostics.Stopwatch.GetTimestamp()
+              ModelId = saved.ModelId
+              Simulation = true
+              Plan = None
+              Fault = None
+              Reason = "Navigation hold"
+              MaxErrorRadians = 0.0 }
+
+        let robot: RobotStatus =
+            { Generation = System.Guid.NewGuid()
+              Epoch = 1L
+              Armed = false
+              Enabled = true
+              Requested = JellyMotion.zero
+              Parked = true
+              Fault = None
+              Simulation = true
+              Reason = "Stopped" }
+
+        let frame =
+            { Session = System.Guid.NewGuid()
+              SourceId = System.Guid.NewGuid()
+              Slot = LeftWrist
+              Sequence = 1L
+              Width = 320
+              Height = 240
+              ReceivedAt = System.Diagnostics.Stopwatch.GetTimestamp()
+              Jpeg = [||] }
+
+        let target = { Frame = frame; X = 0.5; Y = 0.5 }
+
+        let step =
+            { ProposalId = System.Guid.NewGuid()
+              BaseGeneration = robot.Generation
+              BaseEpoch = robot.Epoch
+              ArmGeneration = arm.Generation
+              PoseId = saved.Id
+              CameraSource = frame.SourceId
+              CameraSequence = 1L
+              ObservedAt = frame.ReceivedAt
+              Direction = ForwardStep }
+
+        let pending = System.Collections.Generic.Queue<Msg>()
+        let effects = ResizeArray<ControllerEffect>()
+
+        let mutable model =
+            { ControllerState.init ConnectionSettings.defaults (LoginSecrets("", "")) false None with
+                Session = Connected None
+                Arms = ArmsConnected arm
+                Runtime =
+                    { Connection = ConnectionState.Connected
+                      Robot = Some robot
+                      Error = None }
+                ClearWorkspace = true
+                Navigation =
+                    { Navigation.empty with
+                        Stage =
+                            ReviewingNavigation
+                                { Step = step
+                                  Evidence = "Doorway visible"
+                                  Target = target }
+                        HeldPose = Some saved } }
+
+        let host = ContentControl()
+        let mutable previous = None
+
+        let render () =
+            let next = NavigationView.view model pending.Enqueue
+            Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
+            previous <- Some next
+
+        let drain () =
+            let mutable count = 0
+
+            while pending.Count > 0 && count < 20 do
+                let updated, emitted = ControllerState.update (pending.Dequeue()) model
+                model <- updated
+                effects.AddRange emitted
+                render ()
+                count <- count + 1
+
+            Assert.Empty pending
+
+        let window = Window(Content = host, Width = 700., Height = 900.)
+
+        try
+            render ()
+            window.Show()
+            Dispatcher.UIThread.RunJobs()
+            drain ()
+
+            let check =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? CheckBox as item -> Some item
+                    | _ -> None)
+
+            check.IsChecked <- System.Nullable true
+            drain ()
+
+            let start =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? Button as b when string b.Content = "Start reviewed navigation step" -> Some b
+                    | _ -> None)
+
+            Assert.True start.IsEnabled
+            effects.Clear()
+            start.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+            drain ()
+
+            Assert.True(
+                match model.Navigation.Stage with
+                | StartingNavigation _ -> true
+                | _ -> false
+            )
+
+            Assert.False check.IsEnabled
+
+            Assert.Contains(
+                effects,
+                fun e ->
+                    match e with
+                    | ExecuteNavigationStep _ -> true
+                    | _ -> false
+            )
+
+            Assert.DoesNotContain(StopWheels, effects)
+            let directory = Path.Combine(Path.GetTempPath(), "Axol.Tests", "navigation")
+            Directory.CreateDirectory directory |> ignore
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+            use image = window.CaptureRenderedFrame() |> Option.ofObj |> Option.get
+            image.Save(Path.Combine(directory, "navigation.png"))
+        finally
+            window.Close()
+
+    [<Fact>]
+    let ``desktop renders and reconnects with cameras without enabling hardware`` () =
+        AppBuilder
+            .Configure<App>()
+            .UseSkia()
+            .UseHeadless(AvaloniaHeadlessPlatformOptions(UseHeadlessDrawing = false))
+            .SetupWithoutStarting()
+        |> ignore
+
+        assertArmPanelSettles ()
+        assertRobotModeSwitch ()
+        assertNavigationApprovalSurvivesRender ()
+
+        let vault =
+            { new ICredentialStore with
+                member _.Read _ = None
+                member _.Write(_, _, _) = ()
+                member _.Delete _ = () }
+
+        let settingsPath =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", System.Guid.NewGuid().ToString(), "settings.json")
+
+        let repository = SettingsRepository(settingsPath, vault)
+
+        repository.Save(
+            { ConnectionSettings.defaults with
+                Username = "user" },
+            LoginSecrets("", "")
+        )
+
+        let window = MainWindow(repository)
+        window.Show()
+        Dispatcher.UIThread.RunJobs()
+
+        let connect =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as button when button.Content :? string && string button.Content = "Connect" -> Some button
+                | _ -> None)
+
+        connect.Focus() |> ignore
+        window.KeyPressQwerty(PhysicalKey.Space, RawInputModifiers.None)
+        window.KeyReleaseQwerty(PhysicalKey.Space, RawInputModifiers.None)
+        Dispatcher.UIThread.RunJobs()
+
+        Assert.True(
+            window.GetVisualDescendants()
+            |> Seq.exists (function
+                | :? TextBlock as label -> label.Text = "OFFLINE"
+                | _ -> false)
+        )
+
+        for name in [ "Head / downward stereo"; "Left wrist"; "Right wrist" ] do
+            Assert.True(
+                window.GetVisualDescendants()
+                |> Seq.exists (function
+                    | :? TextBlock as label -> label.Text = name
+                    | _ -> false)
+            )
+
+        Assert.True(
+            window.GetVisualDescendants()
+            |> Seq.exists (function
+                | :? TextBox as box -> box.PasswordChar <> System.Char.MinValue
+                | _ -> false)
+        )
+
+        connect.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+        Dispatcher.UIThread.RunJobs()
+
+        let errorDetails =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? TextBox as box when box.Name = "ErrorDetails" -> Some box
+                | _ -> None)
+
+        Assert.True errorDetails.IsReadOnly
+        Assert.Contains("SSH password", errorDetails.Text)
+        errorDetails.Focus() |> ignore
+        errorDetails.SelectAll()
+        Assert.Equal(errorDetails.Text, errorDetails.SelectedText)
+
+        let copyErrors =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as button when string button.Content = "Copy errors" -> Some button
+                | _ -> None)
+
+        copyErrors.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+        let copyDeadline = System.DateTime.UtcNow.AddSeconds 3.0
+
+        let clipboard =
+            window.Clipboard
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> failwith "Headless clipboard is unavailable")
+
+        let mutable copied = false
+
+        while not copied && System.DateTime.UtcNow < copyDeadline do
+            Dispatcher.UIThread.RunJobs()
+            copied <- clipboard.TryGetTextAsync().GetAwaiter().GetResult() = errorDetails.Text
+
+            if not copied then
+                System.Threading.Thread.Sleep 10
+
+        Assert.True(copied, "Copy errors must put the complete error text on the clipboard")
+        Assert.Equal(errorDetails.Text, errorDetails.SelectedText)
+
+        AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+
+        use bitmap =
+            window.CaptureRenderedFrame()
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> failwith "No rendered desktop frame")
+
+        Assert.True(bitmap.PixelSize.Width >= 760)
+        Assert.True(bitmap.PixelSize.Height >= 790)
+        let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../temp"))
+        Directory.CreateDirectory directory |> ignore
+        bitmap.Save(Path.Combine(directory, "controller-preview.png"))
+        window.Close()
+        let deadline = System.DateTime.UtcNow.AddSeconds 2.0
+
+        while window.IsVisible && System.DateTime.UtcNow < deadline do
+            Dispatcher.UIThread.RunJobs()
+            System.Threading.Thread.Sleep 10
+
+        Assert.False(window.IsVisible)
+
+        // Decode and present all three simulated feeds through the actual high-rate UI boundary.
+        let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+
+        let port =
+            use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+            listener.Start()
+            (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+
+        let start =
+            System.Diagnostics.ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
+
+        start.UseShellExecute <- false
+        start.CreateNoWindow <- true
+        start.RedirectStandardOutput <- true
+        start.ArgumentList.Add(Path.Combine(root, "robot/video_server.py"))
+        start.ArgumentList.Add "--simulate"
+        start.ArgumentList.Add "--port"
+        start.ArgumentList.Add(string port)
+        start.Environment.Remove "AXOL_CONTROLLER_VIDEO_TOKEN" |> ignore
+        use server = System.Diagnostics.Process.Start start |> Option.ofObj |> Option.get
+
+        server.StandardOutput.ReadLineAsync().WaitAsync(System.TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+        |> ignore
+
+        let video = VideoRuntime()
+        let panel = CameraPanel(video)
+        let cameraWindow = Window(Content = panel, Width = 620.0, Height = 850.0)
+        video.Changed.Add(fun state -> Dispatcher.UIThread.Post(fun () -> panel.Update state))
+
+        try
+            assertReconnect repository root port
+            cameraWindow.Show()
+
+            video.Start(
+                { Endpoint = System.Uri $"ws://127.0.0.1:{port}/video"
+                  Token = "simulation" }
+            )
+
+            let images () =
+                cameraWindow.GetVisualDescendants()
+                |> Seq.choose (function
+                    | :? Image as image -> Some image
+                    | _ -> None)
+                |> Seq.toList
+
+            let deadline = System.DateTime.UtcNow.AddSeconds 8.0
+
+            while (images () |> List.filter (fun image -> not (isNull image.Source))).Length < 3
+                  && System.DateTime.UtcNow < deadline do
+                panel.RefreshFrames()
+                AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+                Dispatcher.UIThread.RunJobs()
+                System.Threading.Thread.Sleep 50
+
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+            use preview = cameraWindow.CaptureRenderedFrame() |> Option.ofObj |> Option.get
+            preview.Save(Path.Combine(directory, "camera-preview.png"))
+
+            let labels =
+                cameraWindow.GetVisualDescendants()
+                |> Seq.choose (function
+                    | :? TextBlock as label -> label.Text |> Option.ofObj
+                    | _ -> None)
+                |> String.concat " / "
+
+            Assert.True(
+                (images () |> List.filter (fun image -> not (isNull image.Source))).Length = 3,
+                sprintf "Video %A; %d images; labels: %s" video.Snapshot (images().Length) labels
+            )
+
+            server.Kill true
+            server.WaitForExit()
+            let deadline = System.DateTime.UtcNow.AddSeconds 3.0
+
+            while (images () |> List.exists (fun image -> not (isNull image.Source)))
+                  && System.DateTime.UtcNow < deadline do
+                panel.RefreshFrames()
+                AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+                Dispatcher.UIThread.RunJobs()
+                System.Threading.Thread.Sleep 50
+
+            Assert.True(images () |> List.forall (fun image -> isNull image.Source))
+        finally
+            video.StopAsync().GetAwaiter().GetResult()
+            panel.Stop()
+            cameraWindow.Close()
+
+            if not server.HasExited then
+                server.Kill true
+
+            server.WaitForExit()

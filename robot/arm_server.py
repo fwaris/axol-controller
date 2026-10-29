@@ -1,0 +1,704 @@
+"""Loopback-only, supervised arm service. Connect reads; explicit enable holds.
+
+Heavy IK runs in a process which imports no motor drivers. Only this process
+streams measured/validated targets to the installed Axol controller.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import dataclass, replace
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+import uuid
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+import numpy as np
+from arm_interlock import Interlock
+from arm_planner import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE, reset_profile, validate_reset_config
+
+
+class SimulatedArms:
+    simulation = True
+    def __init__(self):
+        self.model = Model()
+        self.q = np.array([-.2, -.4, 0, .7, 0, -.3, 0, .2, .4, 0, -.7, 0, .3, 0], dtype=float)
+        self.enabled = False
+        self.viewer = None
+
+    async def open(self):
+        from simulation_telemetry import TelemetryPublisher
+        self.viewer = TelemetryPublisher()
+
+    async def enable(self):
+        self.enabled = True
+
+    async def read(self):
+        if self.viewer is not None:
+            self.viewer.publish(self.q)
+        return self.q.copy(), 0.0
+
+    def begin_rest_guard(self, threshold):
+        pass
+
+    def rest_contact(self):
+        return None
+
+    async def command(self, q):
+        self.model.validate_measured(q)
+        self.q = q.copy()
+
+    @property
+    def fault(self):
+        return None
+
+    async def close(self):
+        self.enabled = False  # simulated pose retained; no physical torque exists
+        if self.viewer is not None:
+            self.viewer.close()
+            self.viewer = None
+
+
+class HardwareArms:
+    simulation = False
+    def __init__(self):
+        from almond_axol.robot import Axol
+        from almond_axol.constants import ARM_JOINTS, URDF_PATH
+        self.model = Model(URDF_PATH)
+        # Excluding grippers prevents enable/calibration from opening the jaws.
+        from almond_axol.settings import load_store, shared_config
+        from almond_axol.teleop.config import VRTeleopConfig
+        self.reset_config = shared_config(VRTeleopConfig, "teleop", "teleop", store=load_store())
+        validate_reset_config(self.reset_config)
+        # SDK hardware ceilings permit the commissioned native reset. Ordinary
+        # trajectories retain their existing 0.1 rad/s and 0.2 rad/s² limits.
+        self.robot = Axol(left_joints=ARM_JOINTS, right_joints=ARM_JOINTS,
+                          max_vel=self.reset_config.teleop_max_vel,
+                          max_accel=self.reset_config.teleop_max_accel, watchdog_ms=150.0)
+        if not hasattr(self.robot, "_link"):
+            raise RuntimeError("The installed Rust arm controller is required; no SDK upgrade was attempted")
+        self.enabled = False
+        self.gate = asyncio.Lock()
+        self.feedback_seen = {}
+        self.rest_watchdog = None
+        self.reset_core = None
+        self.gravity_hold = False
+
+    async def open(self):
+        await self.robot.connect()
+        if self.robot.left is None or self.robot.right is None:
+            raise RuntimeError("Both arm channels must be configured for this release")
+
+    async def enable(self):
+        async with self.gate:
+            await self.robot.enable(hold=True)
+            self.enabled = True
+            original = self.robot._link.on_feedback
+            def feedback(side, slots):
+                if original is not None:
+                    original(side, slots)
+                now = time.monotonic()
+                for slot, value in slots.items():
+                    self.feedback_seen[(side, slot)] = min(now, value[3])
+            self.robot._link.on_feedback = feedback
+            # Allow the installed core's next feedback packet to populate ages.
+            await asyncio.sleep(.025)
+
+    async def read(self):
+        async with self.gate:
+            left, right = await self.robot.get_positions()
+            if left is None or right is None:
+                raise RuntimeError("Both arms must report positions")
+            q = np.concatenate((left[:7], right[:7])).astype(float)
+            age = (max(time.monotonic() - self.feedback_seen.get((side, slot), 0)
+                       for side in (0, 1) for slot in range(7)) if self.enabled else 0.0)
+            return q, age
+
+    async def command(self, q):
+        # The inactive gripper slots are ignored by the restricted SDK instance.
+        await self.robot.motion_control(left=np.r_[q[:7], 0].astype(np.float32),
+                                        right=np.r_[q[7:], 0].astype(np.float32))
+
+    def begin_rest_guard(self, threshold):
+        from almond_axol.robot.control import ContactWatchdog
+        if not hasattr(self.robot, "torque_residuals"):
+            raise RuntimeError("SDK torque contact guard unavailable; reset refused")
+        if type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold <= 0:
+            raise ValueError("A positive reset contact threshold is required")
+        self.rest_watchdog = ContactWatchdog(threshold)
+
+    def rest_contact(self):
+        values = self.robot.torque_residuals()
+        if any(q is None or np.asarray(q).shape != (7,) or not np.all(np.isfinite(q)) for q in values):
+            raise RuntimeError("Reset torque feedback unavailable")
+        return self.rest_watchdog.update(values)
+
+    def begin_native_reset(self, plan, measured):
+        from almond_axol.teleop.core import VRTeleopCore
+        import logging
+        if plan.get("reset_profile") != reset_profile(self.reset_config):
+            raise ValueError("SDK reset configuration changed; reconnect and plan again")
+        path = np.asarray(plan["path"], dtype=float)
+        if path.ndim != 2 or path.shape[1] != 14 or not np.all(np.isfinite(path)):
+            raise ValueError("Invalid SDK reset playback path")
+        if plan.get("rate") != RATE or len(path) > 30 * RATE + 1:
+            raise ValueError("Unsupported SDK reset playback rate or duration")
+        for q in path:
+            self.model.validate(q)
+        core = VRTeleopCore(self.reset_config, logging.getLogger("axol-controller.reset"), lambda _: None)
+        core.set_solution(path[-1], list(range(7)), list(range(7,14)))
+        core.seed_filters(np.r_[measured[:7],0.], np.r_[measured[7:],0.])
+        core.set_startup_trajectory(list(path[1:]))
+        core._last_cmd = np.r_[measured[:7],0.,measured[7:],0.].astype(np.float32)
+        self.reset_core = core
+
+    def next_native_reset(self):
+        out = self.reset_core.compute_output()
+        if out is None:
+            raise RuntimeError("Native SDK reset emitted no command")
+        return np.r_[out[:7],out[8:15]], not self.reset_core.reset_interp.is_active()
+
+    def cancel_native_reset(self):
+        if self.reset_core is not None:
+            self.reset_core.cancel_reset()
+        self.reset_core = None
+
+    async def contact_hold(self):
+        self.cancel_native_reset()
+        self.gravity_hold = True
+        await self.robot.gravity_compensate(kd=self.reset_config.reset_gravity_comp_kd)
+
+    @property
+    def fault(self):
+        return self.robot.fault or self.robot.limp
+
+    async def close(self):
+        async with self.gate:
+            # Deliberately preserve torque, including SDK fault/limp semantics.
+            await self.robot.disconnect()
+            self.enabled = False
+
+
+@dataclass(frozen=True)
+class State:
+    phase: str = "readonly"
+    generation: str | None = None
+    epoch: int = 0
+    sequence: int = 0
+    measured: tuple = ()
+    seen: float = 0
+    last_authority: float = 0
+    started: float = 0
+    reset_tick_slot: int = -1
+    reset_finished: bool = False
+    plan: dict | None = None
+    fault: str | None = None
+    baseline: tuple | None = None
+    reason: str = "Read only; enable arms explicitly"
+
+
+class PlanningSession:
+    """Serial numerical worker; cancellation discards the entire process tree."""
+    def __init__(self, simulation):
+        self.simulation = simulation
+        self.process = None
+        self.lock = asyncio.Lock()
+
+    async def terminate(self):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        if os.name != "nt":
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        elif process.returncode is None:
+            killer = await asyncio.create_subprocess_exec("taskkill", "/PID", str(process.pid), "/T", "/F",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await killer.wait()
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+        await process.wait()
+
+    async def request(self, request):
+        async with self.lock:
+            try:
+                if self.process is None or self.process.returncode is not None:
+                    await self.terminate()
+                    args = [sys.executable, "-u", str(Path(__file__).with_name("arm_planner.py")), "--server"]
+                    if self.simulation:
+                        args.append("--simulate")
+                    launching = asyncio.create_task(asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                        limit=8*1024*1024, start_new_session=(os.name != "nt")))
+                    try:
+                        self.process = await asyncio.shield(launching)
+                    except asyncio.CancelledError:
+                        self.process = await launching
+                        raise
+                identity = str(uuid.uuid4())
+                self.process.stdin.write(json.dumps(dict(request, request_id=identity), allow_nan=False).encode()+b"\n")
+                await asyncio.wait_for(self.process.stdin.drain(), 3)
+                raw = await asyncio.wait_for(self.process.stdout.readline(), 300)
+                if not raw.endswith(b"\n") or len(raw) > 8*1024*1024:
+                    raise ValueError("Planner result exceeded bounds or worker exited")
+                result = json.loads(raw)
+                if result.get("request_id") != identity:
+                    raise ValueError("Stale/reordered planner response")
+                return result
+            except BaseException:
+                await self.terminate()
+                raise
+
+    async def close(self):
+        async with self.lock:
+            await self.terminate()
+
+
+class ArmController:
+    def __init__(self, backend, interlock, clock=time.monotonic):
+        self.backend = backend
+        self.interlock = interlock
+        self.clock = clock
+        self.state = State()
+        self.operation = None  # at most one enabling/planning resource
+        self.navigation_pose = None
+        self.target = None     # latest target only, never a network trajectory queue
+        self.last_tick = clock()
+        self.closed = False
+        self.planning_session = PlanningSession(backend.simulation)
+
+    def readonly_reason(self, q, reason):
+        # Reading a measured angle grants no motor authority. Keep readings visible
+        # at an encoder boundary. Planning projects small reading offsets to
+        # legal targets; moving commands still enforce the strict model limits.
+        prefix = "Read only; measured pose outside planning limits: "
+        margin = f"{math.degrees(MEASURED_LIMIT_TOLERANCE):.1f}-degree sensor tolerance"
+        try:
+            self.backend.model.validate(q)
+        except ValueError as error:
+            try:
+                self.backend.model.validate_measured(q)
+            except ValueError:
+                return prefix + str(error) + f"; exceeds {margin}; Enable blocked"
+            return prefix + str(error) + f"; within {margin}; Enable/Hold and boundary-adjusted planning available"
+        return State().reason if reason.startswith(prefix) else reason
+
+    async def claim(self):
+        if self.state.generation is not None:
+            raise ValueError("Another controller owns the arms")
+        self.closed = False
+        self.state = State(phase="connecting", generation=str(uuid.uuid4()), epoch=self.state.epoch + 1)
+        try:
+            await self.backend.open()
+            q, age = await self.backend.read()
+            self.backend.model.validate_vector(q)
+            fault = self.backend.fault
+            self.state = replace(self.state, phase="faulted" if fault else "readonly", fault=fault,
+                                 measured=tuple(q), seen=self.clock()-age,
+                                 baseline=tuple(q) if self.backend.simulation else None,
+                                 reason=str(fault) if fault else self.readonly_reason(q, self.state.reason))
+        except Exception as error:
+            self.state = replace(self.state, phase="faulted", fault=str(error), reason=str(error))
+
+    def stop(self, reason):
+        state = self.state
+        self.navigation_pose = None
+        self.interlock.publish_snapshot('.navigation', {'phase': 'stopped', 'seen': self.clock()})
+        cancel = getattr(self.backend, "cancel_native_reset", None)
+        if cancel is not None:
+            cancel()
+        if state.phase in ("planning", "ready") and self.operation is not None:
+            self.operation.cancel()
+        if state.measured:
+            self.target = np.asarray(state.measured)
+        phase = ("faulted" if state.fault else "enabling" if state.phase == "enabling"
+                 else "holding" if self.backend.enabled else "readonly")
+        self.state = replace(state, epoch=state.epoch+1, phase=phase, plan=None,
+                             last_authority=0, reason=reason)
+
+    async def enable(self):
+        try:
+            deadline = self.clock() + 3
+            while not self.interlock.stationary():
+                if self.clock() >= deadline:
+                    raise RuntimeError("Base has not confirmed stationary/parked status")
+                await asyncio.sleep(.02)
+            # Re-read after waiting for the base; do not enable from the older
+            # snapshot that accepted the request.
+            q, age = await self.backend.read()
+            self.backend.model.validate_measured(q)
+            if age > .100:
+                raise ValueError("Arm telemetry is stale")
+            if self.backend.fault:
+                raise RuntimeError(self.backend.fault)
+            await self.backend.enable()
+            q, age = await self.backend.read()
+            self.backend.model.validate_measured(q)
+            self.target = q.copy()
+            self.state = replace(self.state, phase="holding", measured=tuple(q), seen=self.clock()-age,
+                                 plan=None, reason=("Holding measured pose; no movement authorized" if self.state.baseline is not None else "Holding measured pose; choose a joint/hand plan or optional VR baseline reset"))
+        except Exception as error:
+            self.state = replace(self.state, phase="faulted", fault=str(error), reason=str(error), plan=None)
+
+    async def make_plan(self, action, epoch, planner="sdk", extra_checks=True):
+        try:
+            request = {"start": list(self.state.measured), "action": action, "planner": planner,
+                       "extra_checks": extra_checks,
+                       "baseline": list(self.state.baseline) if self.state.baseline is not None else None}
+            result = await self.planning_session.request(request)
+            if not result["ok"]:
+                raise ValueError(result["error"])
+            plan = dict(result["plan"], id=str(uuid.uuid4()), epoch=epoch)
+            if self.state.epoch == epoch and self.state.phase == "planning":
+                if self.backend.model.id != plan["model_id"]:
+                    raise ValueError("Planner/model mismatch")
+                adjustments = plan.get("boundary_adjustments", [])
+                details = "; ".join(
+                    f"{item['joint']} {item['measured_deg']:.3f}° → {item['planned_deg']:.3f}° ({item['source']})"
+                    for item in adjustments)
+                reason = ("MathNet IK: review plan, then click Start" if planner == "mathnet"
+                          else "SDK planner: review plan, then click Start")
+                if plan.get("baseline") == "vr_settled_rest":
+                    reason = "Native SDK VR reset: review both arms, then click Start"
+                if planner == "mathnet":
+                    reason += "; continuous timing; " + ("full geometry audit" if extra_checks else "required checks only")
+                if details:
+                    reason += "; sensor boundary adjustments: " + details
+                self.state = replace(self.state, phase="ready", plan=plan, reason=reason)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self.state.epoch == epoch:
+                self.state = replace(self.state, phase="holding", plan=None, reason=f"Plan rejected: {error}")
+
+    async def tick(self):
+        now = self.clock()
+        if self.state.generation is None or self.closed or self.state.phase in ("connecting", "enabling"):
+            return
+        gap = now - self.last_tick
+        self.last_tick = now
+        if self.backend.enabled and self.backend.fault and self.state.fault is None:
+            self.state = replace(self.state, fault=self.backend.fault)
+            self.stop("SDK fault/limp; operator intervention required")
+        if self.state.phase == "moving":
+            paused = ("Native SDK reset exceeded its 30-second playback limit" if self.state.plan.get("native_reset") and now-self.state.started >= 30 else
+                      f"Control-loop gap {gap*1000:.1f} ms exceeds 50 ms" if gap > .05 else
+                      f"Movement authority age {(now-self.state.last_authority)*1000:.1f} ms reached 150 ms" if now-self.state.last_authority >= .150 else
+                      f"Arm telemetry age {(now-self.state.seen)*1000:.1f} ms exceeds 100 ms" if now-self.state.seen > .100 else
+                      self.interlock.stationary_error())
+            if paused is not None:
+                self.stop("Motion paused: " + paused)
+            else:
+                plan = self.state.plan
+                if plan.get("rest_contact_threshold") is not None:
+                    try:
+                        contact = self.backend.rest_contact()
+                        if contact is not None:
+                            hold = getattr(self.backend, "contact_hold", None)
+                            if hold is not None:
+                                await hold()
+                            raise RuntimeError(f"SDK reset contact guard: {contact[0]} residual {contact[1]:.1f}; inspect before reconnecting")
+                    except Exception as error:
+                        self.state = replace(self.state, fault=str(error))
+                        self.stop(str(error))
+                        return
+                if plan.get("native_reset"):
+                    # Status/pulse commands also call tick: advance at most once
+                    # per 120 Hz time slot, without skipping SDK waypoints.
+                    slot = int((now-self.state.started)*RATE)
+                    if slot > self.state.reset_tick_slot:
+                        self.target, finished = self.backend.next_native_reset()
+                        self.state = replace(self.state, reset_tick_slot=slot, reset_finished=finished)
+                    else:
+                        finished = self.state.reset_finished
+                else:
+                    index = min(int((now-self.state.started)*RATE), len(plan["path"])-1)
+                    self.target = np.asarray(plan["path"][index])
+                    finished = now-self.state.started > plan["duration"]
+                if finished:
+                    error = float(np.max(np.abs(np.asarray(self.state.measured)-plan["target"])))
+                    if error <= math.radians(2):
+                        self.state = replace(self.state, phase="holding", plan=None,
+                                             baseline=tuple(plan["target"]) if plan.get("baseline") == "vr_settled_rest" else self.state.baseline,
+                                             reason=f"Target reached; holding (max error {math.degrees(error):.2f}°)")
+                    elif now-self.state.started > plan["duration"]+5:
+                        self.stop("Target not reached within 2° tolerance; inspect measured error")
+        if self.state.phase == 'navigation':
+            error = float(np.max(np.abs(np.asarray(self.state.measured)-self.target)))
+            if self.state.fault or now-self.state.seen > .100 or error > math.radians(2):
+                self.stop('Navigation hold revoked: stale arms, fault or tracking error above 2 degrees')
+        if self.backend.enabled and getattr(self.backend, "gravity_hold", False):
+            await self.backend.contact_hold()
+            return
+        if self.backend.enabled and self.target is not None:
+            if self.state.phase == "moving":
+                self.backend.model.validate(self.target)
+            else:
+                self.backend.model.validate_measured(self.target)
+            await self.backend.command(self.target)
+        self.interlock.publish_snapshot('.navigation', {
+            'phase': self.state.phase, 'arm_generation': self.state.generation,
+            'pose_id': self.navigation_pose, 'enabled': self.backend.enabled,
+            'seen': self.state.seen, 'fault': self.state.fault,
+            'error_rad': float(np.max(np.abs(np.asarray(self.state.measured)-self.target))) if self.target is not None and self.state.measured else 0})
+
+    async def read_state(self):
+        if self.state.generation is None or self.closed or self.state.phase in ("connecting", "enabling"):
+            return
+        q, age = await self.backend.read()
+        self.backend.model.validate_vector(q)
+        if self.backend.enabled:
+            self.backend.model.validate_measured(q)
+        reason = (self.readonly_reason(q, self.state.reason)
+                  if self.state.phase == "readonly" else self.state.reason)
+        self.state = replace(self.state, measured=tuple(q), seen=self.clock()-age, reason=reason)
+
+    def status(self):
+        state = self.state
+        preview = ({key: value for key, value in state.plan.items() if key != "path"}
+                   if state.plan is not None else None)
+        error = (float(np.max(np.abs(np.asarray(state.measured)-self.target)))
+                 if state.measured and self.target is not None else 0)
+        return {"generation": state.generation, "epoch": state.epoch, "phase": state.phase,
+                "enabled": self.backend.enabled, "mode_active": self.interlock.locked,
+                "baseline_initialized": state.baseline is not None,
+                "measured": list(state.measured), "target": self.target.tolist() if self.target is not None else list(state.measured),
+                "age_ms": max(0, (self.clock()-state.seen)*1000), "error_rad": error,
+                "model_id": self.backend.model.id, "joint_names": self.backend.model.names,
+                "simulation": self.backend.simulation, "plan": preview, "fault": state.fault, "reason": state.reason}
+
+    async def handle(self, message):
+        sequence = message.get("sequence", 0)
+        error = None
+        try:
+            if message.get("version") != 1 or type(message.get("version")) is not int:
+                raise ValueError("Unsupported protocol")
+            if message.get("generation") != self.state.generation or self.state.generation is None:
+                raise ValueError("Wrong connection generation")
+            if type(sequence) is not int or sequence <= self.state.sequence:
+                raise ValueError("Stale or invalid sequence")
+            self.state = replace(self.state, sequence=sequence)
+            # Expire before a delayed pulse can renew authority.
+            await self.tick()
+            kind = message.get("kind")
+            if kind == "stop":
+                self.stop("Stopped; arm torque retained")
+            elif kind == "status":
+                pass
+            elif message.get("epoch") != self.state.epoch or type(message.get("epoch")) is not int:
+                raise ValueError(f"Expired motion epoch (received {message.get('epoch')!r}, current {self.state.epoch}); {self.state.reason}. Review and start a new plan")
+            elif kind == 'navigation_hold':
+                if self.state.phase != 'holding' or not self.backend.enabled or self.state.fault:
+                    raise ValueError('Navigation requires enabled, stationary holding arms')
+                if self.clock()-self.state.seen > .100 or self.interlock.stationary_error() is not None:
+                    raise ValueError('Fresh arms and stationary base required for navigation hold')
+                pose_id = str(uuid.UUID(message.get('pose_id', '')))
+                if message.get('model_id') != self.backend.model.id:
+                    raise ValueError('Navigation pose model mismatch')
+                q = np.asarray(message.get('target'), dtype=float)
+                self.backend.model.validate(q)
+                if np.max(np.abs(q-np.asarray(self.state.measured))) > math.radians(2):
+                    raise ValueError('Prepare and reach the taught navigation pose first')
+                self.navigation_pose = pose_id
+                self.target = np.asarray(self.state.measured).copy()
+                self.state = replace(self.state, phase='navigation', plan=None,
+                                     reason='Navigation hold: fixed arms; reviewed base steps only')
+            elif kind == 'exit_navigation':
+                if self.interlock.stationary_error() is not None:
+                    raise ValueError('Stop and park the base before arm manipulation')
+                self.stop('Arm manipulation restored; base stationary')
+            elif kind == "enable":
+                if self.state.phase != "readonly" or self.state.fault:
+                    raise ValueError("Connect to fault-free read-only arms first")
+                if self.clock()-self.state.seen > .100:
+                    raise ValueError("Arm telemetry is stale")
+                self.backend.model.validate_measured(np.asarray(self.state.measured))
+                self.interlock.enter()
+                self.state = replace(self.state, phase="enabling", reason="Waiting for parked base; enabling seven joints per arm")
+                self.operation = asyncio.create_task(self.enable())
+            elif kind == "plan":
+                if self.state.phase not in ("holding", "ready") or not self.backend.enabled or self.state.fault:
+                    raise ValueError("Enable arms and hold before planning")
+                if self.clock()-self.state.seen > .100:
+                    raise ValueError("Arm telemetry is stale")
+                action = message.get("action")
+                if not isinstance(action, dict):
+                    raise ValueError("A typed action is required")
+                planner = message.get("planner", "sdk")
+                extra_checks = message.get("extra_checks", True)
+                if type(extra_checks) is not bool or (planner != "mathnet" and not extra_checks):
+                    raise ValueError("Extra checks option applies only to FsIK and must be boolean")
+                if planner not in ("sdk", "mathnet") or (planner == "mathnet" and action.get("kind") != "translate"):
+                    raise ValueError("Choose a known planner; MathNet supports hand translations only")
+                reason = ("MathNet IK planning and independent SDK collision checks; no movement"
+                          if planner == "mathnet" else "Planning without moving; initial IK warmup may take several minutes")
+                self.state = replace(self.state, phase="planning", plan=None, reason=reason)
+                self.operation = asyncio.create_task(self.make_plan(action, self.state.epoch, planner, extra_checks))
+            elif kind in ("start", "pulse"):
+                age = message.get("age_ms")
+                fresh = (type(age) in (float, int) and math.isfinite(age) and 0 <= age <= 100
+                         and message.get("can_move") is True)
+                if kind == "start":
+                    plan = self.state.plan
+                    if self.state.phase != "ready" or plan is None or message.get("plan_id") != plan["id"]:
+                        raise ValueError("Start requires this session's reviewed plan")
+                    if type(age) not in (float, int) or not math.isfinite(age) or not 0 <= age <= 100:
+                        raise ValueError(f"Start rejected: UI snapshot age {age!r} ms; required 0 <= age <= 100 ms")
+                    if message.get("can_move") is not True:
+                        raise ValueError(f"Start rejected: UI movement authority not granted (snapshot age {age:.1f} ms); keep the app active and leave text entry")
+                    arm_age = self.clock()-self.state.seen
+                    if arm_age > .100:
+                        raise ValueError(f"Start rejected: arm telemetry age {arm_age*1000:.1f} ms; required <= 100 ms")
+                    base_error = self.interlock.stationary_error()
+                    if base_error is not None:
+                        raise ValueError("Start rejected: " + base_error)
+                    if np.max(np.abs(np.asarray(self.state.measured)-plan["start"])) > math.radians(2):
+                        raise ValueError("Arm moved since planning; plan again")
+                    if plan.get("rest_contact_threshold") is not None:
+                        self.backend.begin_rest_guard(plan["rest_contact_threshold"])
+                    if plan.get("native_reset"):
+                        self.backend.begin_native_reset(plan, np.asarray(self.state.measured))
+                    self.state = replace(self.state, phase="moving", started=self.clock(), last_authority=self.clock(), reset_tick_slot=-1, reset_finished=False, reason="Executing reviewed native SDK reset" if plan.get("native_reset") else "Executing reviewed plan")
+                elif self.state.phase == "moving":
+                    if not fresh:
+                        self.stop("UI snapshot expired or window inactive; hold retained")
+                    else:
+                        self.state = replace(self.state, last_authority=self.clock())
+            else:
+                raise ValueError("Unsupported command")
+        except Exception as failure:
+            error = str(failure)
+            self.stop(f"Command rejected: {error}")
+        return {"version": 1, "kind": "ack", "sequence": sequence, "ok": error is None,
+                "error": error, "status": self.status()}
+
+    async def release(self):
+        self.stop("Controller disconnected; movement cannot resume")
+        self.closed = True
+        if self.operation is not None:
+            # Let transactional enable finish holding; planning was cancelled.
+            await asyncio.gather(self.operation, return_exceptions=True)
+        await self.planning_session.close()
+        await self.backend.close()
+        self.interlock.leave()  # only after SDK confirms bus/core teardown
+        self.target = None
+        self.state = State(epoch=self.state.epoch+1, reason="Disconnected; torque preserved")
+
+
+async def serve(backend, interlock, port, token, stopped):
+    from websockets.asyncio.server import serve as websocket_server
+    from websockets.exceptions import ConnectionClosed
+    from websockets.protocol import State as SocketState
+    controller = ArmController(backend, interlock)
+    owner = None
+    owner_released = asyncio.Event()
+    owner_released.set()
+
+    async def peer(socket):
+        nonlocal owner
+        claimed = False
+        try:
+            if socket.request.path != "/arms":
+                raise ValueError("Use /arms")
+            hello = json.loads(await asyncio.wait_for(socket.recv(), 3))
+            import hmac
+            if hello.get("version") != 1 or hello.get("kind") != "hello" or not isinstance(hello.get("token"), str) or not hmac.compare_digest(hello["token"], token):
+                raise ValueError("Invalid arm session token")
+            if owner is not None and owner.state != SocketState.OPEN:
+                await asyncio.wait_for(owner_released.wait(), 3)
+            if owner is not None:
+                raise ValueError("Another controller owns the arms")
+            owner = socket
+            owner_released.clear()
+            claimed = True
+            await controller.claim()
+            await socket.send(json.dumps({"version": 1, "kind": "hello", "sequence": 0, "ok": controller.state.fault is None,
+                                          "error": controller.state.fault, "status": controller.status()}, allow_nan=False))
+            async for raw in socket:
+                if not isinstance(raw, str):
+                    raise ValueError("Text JSON required")
+                message = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+                if not isinstance(message, dict):
+                    raise ValueError("Object required")
+                await socket.send(json.dumps(await controller.handle(message), allow_nan=False))
+        except ConnectionClosed:
+            pass
+        except (ValueError, asyncio.TimeoutError):
+            await socket.close(1008, "Arm command/authentication rejected")
+        finally:
+            if claimed:
+                try:
+                    await controller.release()
+                finally:
+                    owner = None
+                    owner_released.set()
+
+    async def ticker():
+        while not stopped.is_set():
+            try:
+                await controller.tick()
+            except Exception as error:
+                controller.state = replace(controller.state, fault=str(error))
+                controller.stop("Arm control fault; inspect SDK status")
+            await asyncio.sleep(1/RATE)
+
+    async def reader():
+        while not stopped.is_set():
+            try:
+                await controller.read_state()
+            except Exception as error:
+                controller.state = replace(controller.state, fault=str(error))
+                controller.stop("Arm telemetry unavailable")
+            await asyncio.sleep(.04)
+
+    async with websocket_server(peer, "127.0.0.1", port, max_size=32768, max_queue=1,
+                                ping_interval=5, ping_timeout=5, close_timeout=1) as server:
+        print(f"ARM_READY {server.sockets[0].getsockname()[1]}", flush=True)
+        tasks = [asyncio.create_task(ticker()), asyncio.create_task(reader())]
+        try:
+            await stopped.wait()
+            if owner is not None:
+                await owner.close(1001, "Session ending")
+                await asyncio.sleep(.1)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def main(args):
+    if not args.simulate and not os.environ.get("AXOL_CONTROLLER_MANAGED_SESSION"):
+        raise RuntimeError("Hardware mode requires the session supervisor")
+    if not args.simulate:
+        from almond_axol.utils.affinity import pin_realtime
+        pin_realtime()
+    token = "simulation" if args.simulate else os.environ["AXOL_CONTROLLER_ARM_TOKEN"]
+    stopped = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stopped.set)
+        except NotImplementedError:
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stopped.set))
+    await serve(SimulatedArms() if args.simulate else HardwareArms(), Interlock(), args.port, token, stopped)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8768)
+    parser.add_argument("--simulate", action="store_true")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("Port must be between 1 and 65535")
+    asyncio.run(main(args))

@@ -1,0 +1,2 @@
+-r requirements-simulator.txt
+paramiko==5.0.0

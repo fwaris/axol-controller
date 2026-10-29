@@ -1,0 +1,371 @@
+"""Linux-only session supervisor: inspect, claim service/CAN ownership, recover."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import threading
+import urllib.request
+import secrets
+import time
+
+SERVICE = "axol.service"
+LOCK = Path("/run/axol-controller.lock")
+STATE = Path("/run/axol-controller-state.json")
+
+
+def authorize_stdin(stream, output):
+    """No ownership or service changes until the authenticated app says START."""
+    print("SESSION_AUTHENTICATED", file=output, flush=True)
+    return stream.readline().strip() == "AXOL_START"
+
+
+def monitor_stdin(stream, stop):
+    # EOF covers app/SSH crashes; any message after START requests shutdown.
+    stream.readline()
+    stop()
+
+
+def command(*args):
+    return subprocess.run(args, check=True, text=True, capture_output=True).stdout.strip()
+
+
+def service_property(name):
+    return command("systemctl", "show", SERVICE, "-p", name, "--value")
+
+
+def idle_payloads(operation, sessions):
+    if not isinstance(operation, dict) or not isinstance(sessions, list):
+        raise RuntimeError("Unexpected operation/session response")
+    if operation.get("running") is not False or operation.get("lockout"):
+        raise RuntimeError("Axol has an active operation or lockout")
+    terminal = {"exited", "error", "completed", "stopped", "failed", "cancelled", "done"}
+    if any(not isinstance(session, dict) or session.get("status") not in terminal for session in sessions):
+        raise RuntimeError("An Axol session is active")
+
+
+def check_idle():
+    # The existing certificate is self-signed. These probes only reach loopback.
+    context = ssl._create_unverified_context()
+    def get(path):
+        with urllib.request.urlopen(f"https://127.0.0.1:8001{path}", context=context, timeout=4) as response:
+            return json.load(response)
+    idle_payloads(get("/api/op/status"), get("/api/sessions"))
+
+
+def wheel_processes():
+    owners = []
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            executable = path.read_bytes().split(b"\0", 1)[0].decode(errors="replace")
+            if "axol-rt" in Path(executable).name:
+                owners.append(int(path.parent.name))
+        except (OSError, ValueError):
+            pass
+    return owners
+
+
+def idle_service_proxy(pid, service_pid, proc=Path("/proc")):
+    """Only idle maintenance proxies descended from this web service may hand over."""
+    if service_pid <= 0 or pid == service_pid:
+        return False
+    try:
+        args = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
+        if Path(args[0].decode()).name != "axol-rt" or args[1] != b"proxy":
+            return False
+        visited = set()
+        current = pid
+        while current > 0 and current not in visited:
+            if current == service_pid:
+                return True
+            visited.add(current)
+            lines = (proc / str(current) / "status").read_text().splitlines()
+            current = int(next(line.split()[1] for line in lines if line.startswith("PPid:")))
+    except (OSError, ValueError, UnicodeError, IndexError, StopIteration):
+        pass
+    return False
+
+
+def check_handoff(report):
+    was_active = report["service"] == "active"
+    if was_active:
+        check_idle()
+    for pid in report["wheel_controllers"]:
+        if not was_active or not idle_service_proxy(pid, report.get("service_pid", 0)):
+            raise RuntimeError("Another Axol Rust controller is running; only the idle web service's diagnostic proxies may be released")
+
+
+def session_workers():
+    workers = []
+    directory = str(Path(__file__).resolve().parent)
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            args = path.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            if directory in args and any(name in args for name in ("adapter.py", "arm_server.py", "arm_planner.py", "video_server.py")):
+                workers.append(int(path.parent.name))
+        except (OSError, ValueError):
+            pass
+    return workers
+
+
+def runtime(args):
+    candidates = [args.sdk_python] if args.sdk_python else []
+    entrypoints = [shutil.which("axol"), "/root/.local/bin/axol"]
+    match = re.search(r"path=([^ ;}]+)", service_property("ExecStart"))
+    if match:
+        entrypoints.append(match.group(1))
+    for entrypoint in entrypoints:
+        if entrypoint and Path(entrypoint).is_file():
+            line = Path(entrypoint).read_text(errors="replace").splitlines()[0]
+            if line.startswith("#!/") and "python" in line:
+                candidates.append(line[2:].strip())
+    candidates.extend([sys.executable])
+    probe = "import sys,json,inspect,importlib.metadata; from almond_axol.robot import JellyConfig,Axol; from almond_axol.rt.link import find_binary; import websockets; print(json.dumps({'python':sys.version.split()[0],'sdk':importlib.metadata.version('almond-axol'),'watchdogs':all(hasattr(JellyConfig,k) for k in ('can_timeout_ms','command_timeout')),'arm_hold':all(k in inspect.signature(Axol).parameters for k in ('left_joints','right_joints','watchdog_ms')) and 'hold' in inspect.signature(Axol.enable).parameters,'rt':str(find_binary())}))"
+    for candidate in dict.fromkeys(candidates):
+        if candidate:
+            try:
+                report = json.loads(command(candidate, "-c", probe))
+                if not report["watchdogs"] or not report["arm_hold"] or tuple(map(int, report["python"].split(".")[:2])) < (3, 12):
+                    continue
+                return candidate, report
+            except (OSError, subprocess.CalledProcessError, ValueError):
+                pass
+    raise RuntimeError("Cannot find a compatible installed SDK. Supply -SdkPython with its Python 3.12+ interpreter; no packages will be upgraded.")
+
+
+def almond_home(args):
+    if args.almond_home:
+        return Path(args.almond_home)
+    environment = shlex.split(service_property("Environment"))
+    for value in environment:
+        if value.startswith("ALMOND_HOME="):
+            return Path(value.split("=", 1)[1])
+    import pwd
+    service_user = service_property("User") or "root"
+    return Path(pwd.getpwnam(service_user).pw_dir) / ".almond"
+
+
+def inspect_runtime(args):
+    python, report = runtime(args)
+    home = almond_home(args)
+    settings = home / "settings.json"
+    if not settings.is_file():
+        raise RuntimeError(f"Existing settings not found at {settings}; supply -AlmondHome explicitly")
+    json.loads(settings.read_text())
+    report.update(interpreter=python, almond_home=str(home), settings=str(settings),
+                  service=service_property("ActiveState"), service_pid=int(service_property("MainPID")),
+                  wheel_controllers=wheel_processes())
+    return report
+
+
+@contextlib.contextmanager
+def ownership():
+    import fcntl
+    descriptor = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def restore_saved_service():
+    if wheel_processes() or session_workers():
+        raise RuntimeError("A robot controller/worker still exists; service restoration refused")
+    if not STATE.exists():
+        raise RuntimeError("No interrupted session state exists")
+    saved = json.loads(STATE.read_text())
+    prefix = saved.get("interlock")
+    if prefix:
+        path = Path(prefix)
+        if path.parent != STATE.parent or not path.name.startswith("axol-controller-session-"):
+            raise RuntimeError("Invalid saved interlock path")
+        for extension in (".arms", ".base", ".base.new", ".navigation", ".navigation.new", ".camera-left_arm", ".camera-left_arm.new", ".camera-right_arm", ".camera-right_arm.new", ".camera-overhead", ".camera-overhead.new"):
+            path.with_suffix(extension).unlink(missing_ok=True)
+    if saved["service_was_active"]:
+        command("systemctl", "start", SERVICE)
+    STATE.unlink()
+
+
+def camera_group_alive(group):
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = path.read_text().rpartition(")")[2].split()
+            if int(fields[2]) == group and fields[0] != "Z":
+                return True
+        except (OSError, ValueError, IndexError):
+            pass
+    return False
+
+
+def stop_camera_group(video):
+    try:
+        os.killpg(video.pid, signal.SIGTERM)
+        video.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    except ProcessLookupError:
+        pass
+    try:
+        os.killpg(video.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    video.wait()
+    deadline = time.monotonic() + 2
+    while camera_group_alive(video.pid):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Camera workers still exist; service restoration refused")
+        time.sleep(.05)
+
+
+def stop_arm_group(arms, already_signalled=False):
+    try:
+        if arms.poll() is None and not already_signalled:
+            try:
+                os.killpg(arms.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        result = arms.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        os.killpg(arms.pid, signal.SIGKILL)
+        arms.wait()
+        raise RuntimeError("Arm teardown timed out; inspect core ownership before restoring service")
+    if result:
+        raise RuntimeError(f"Arm teardown failed (exit {result}); inspect retained torque/core ownership before restoring service")
+    if camera_group_alive(arms.pid):
+        raise RuntimeError("Arm planning workers remain; service restoration refused")
+
+
+def run_session(args):
+    with ownership() as descriptor:
+        if STATE.exists():
+            raise RuntimeError("Interrupted session state exists. Inspect the robot and use -RestoreAfterCrash first.")
+        report = inspect_runtime(args)
+        state = report["service"]
+        if state not in ("active", "inactive"):
+            raise RuntimeError(f"Service is {state}; resolve it before claiming hardware")
+        was_active = state == "active"
+        check_handoff(report)
+        if was_active:
+            check_handoff(dict(report, wheel_controllers=wheel_processes()))
+        interlock = STATE.parent / ("axol-controller-session-" + secrets.token_hex(12))
+        STATE.write_text(json.dumps({"service_was_active": was_active, "pid": os.getpid(), "interlock": str(interlock)}))
+        child = None
+        video = None
+        arms = None
+        interrupted = False
+        signalled = set()
+        def request_stop(process):
+            if process is not None and process.pid not in signalled and process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    signalled.add(process.pid)
+                except ProcessLookupError:
+                    pass
+        def interrupt(_signal, _frame):
+            nonlocal interrupted
+            interrupted = True
+            for process in (child, video, arms):
+                request_stop(process)
+        previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        try:
+            if getattr(args, "stdin_control", False) is True:
+                # Raw stdin avoids a daemon reader holding TextIO's lock during interpreter exit.
+                threading.Thread(target=monitor_stdin, args=(sys.stdin.buffer.raw, lambda: interrupt(None, None)), daemon=True).start()
+            if was_active:
+                command("systemctl", "stop", SERVICE)
+            if interrupted:
+                raise RuntimeError("Session interrupted before adapter startup")
+            if wheel_processes():
+                raise RuntimeError("A Rust controller remained after service stop")
+            environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1", AXOL_CONTROLLER_INTERLOCK=str(interlock))
+            if args.port <= 65533:
+                arm_token = secrets.token_hex(32)
+                arms = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("arm_server.py")), "--port", str(args.port + 2)],
+                    env=dict(environment, AXOL_CONTROLLER_ARM_TOKEN=arm_token), stdout=subprocess.PIPE, stderr=sys.stderr,
+                    start_new_session=True, pass_fds=(descriptor,))
+                import select
+                if not select.select([arms.stdout], [], [], 8)[0] or not arms.stdout.readline(256).startswith(b"ARM_READY "):
+                    raise RuntimeError("Arm service failed to start; existing SDK was not modified")
+                print(f"ARM_SESSION {arm_token}", flush=True)
+            if args.port < 65535:
+                video_token = secrets.token_hex(32)
+                print(f"VIDEO_SESSION {video_token}", flush=True)
+                try:
+                    video = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("video_server.py")),
+                                              "--port", str(args.port + 1), "--lock-fd", str(descriptor)],
+                                             env=dict(environment, AXOL_CONTROLLER_VIDEO_TOKEN=video_token),
+                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                             start_new_session=True, pass_fds=(descriptor,))
+                    # Video announces readiness after camera warmup; wheels are still disabled.
+                    ready = video.stdout.readline(256)
+                    if not ready.startswith(b"VIDEO_READY "):
+                        print("Video startup unavailable; base control remains independent", file=sys.stderr, flush=True)
+                    if interrupted:
+                        raise RuntimeError("Session interrupted during camera startup")
+                except OSError as error:
+                    print(f"Video unavailable: {error}", file=sys.stderr, flush=True)
+            child = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("adapter.py")), "--port", str(args.port)],
+                                     env=environment, start_new_session=True, pass_fds=(descriptor,))
+            if interrupted:
+                request_stop(child)
+            result = child.wait()
+            if result and not interrupted:
+                raise RuntimeError(f"Adapter exited with status {result}")
+        finally:
+            if child is not None and child.poll() is None:
+                request_stop(child)
+                try:
+                    child.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+            # Release native camera workers before restoring the regular service.
+            if video is not None:
+                stop_camera_group(video)
+            if arms is not None:
+                stop_arm_group(arms, already_signalled=arms.pid in signalled)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+            restore_saved_service()
+            if getattr(args, "stdin_control", False) is True:
+                print(f"SESSION_ENDED service_restored={was_active}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("inspect", "run", "recover"))
+    parser.add_argument("--sdk-python")
+    parser.add_argument("--almond-home")
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--stdin-control", action="store_true")
+    args = parser.parse_args()
+    if sys.platform != "linux" or os.geteuid() != 0:
+        parser.error("Run this supervisor with sudo on Axol")
+    if not 1 <= args.port <= 65535:
+        parser.error("Port must be 1..65535")
+    if args.mode == "inspect":
+        print(json.dumps(inspect_runtime(args), indent=2))
+    elif args.mode == "recover":
+        with ownership():
+            restore_saved_service()
+    else:
+        if not args.stdin_control or authorize_stdin(sys.stdin, sys.stdout):
+            run_session(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print(f"Session refused/failed: {error}", file=sys.stderr)
+        sys.exit(1)
