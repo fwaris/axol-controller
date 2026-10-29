@@ -274,6 +274,7 @@ module private VideoTransport =
 
 /// Immutable, generation-fenced lifecycle; only transport resources and frame buffers mutate.
 type VideoRuntime() =
+    let mutable policyAccess: CameraAccess option = None
     let changed = Event<VideoState>()
 
     let snapshot =
@@ -381,8 +382,12 @@ type VideoRuntime() =
     member _.TakeFrames() = agent.PostAndReply TakeFrames
     member _.PeekFrames() = agent.PostAndReply PeekFrames
 
+    member _.PolicyAccess = policyAccess
+
     member _.Start(access) =
+        policyAccess <- Some access
         agent.PostAndReply(fun reply -> StartVideo(access, reply))
 
     member _.StopAsync() =
+        policyAccess <- None
         agent.PostAndAsyncReply EndVideo |> Async.StartAsTask :> Task

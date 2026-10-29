@@ -29,7 +29,8 @@ module ArmView =
         let proposalForPlanning = ControllerState.proposalForPlanning model
 
         let canPlanPose =
-            model.Session.Stage = Ready
+            model.Policy.Stage = PolicyDisconnected
+            && model.Session.Stage = Ready
             && model.ClearWorkspace
             && (telemetry |> Option.exists JointControl.canPlan)
 
@@ -55,7 +56,8 @@ module ArmView =
             StackPanel.create
             [ StackPanel.spacing 10.0
               StackPanel.children
-                  [ label "ARMS / COSMOS · POSE AND HOLD"
+                  [ PolicyView.view model dispatch
+                    label "ARMS / COSMOS · POSE AND HOLD"
                     label phase
                     label (
                         if model.Session.Stage <> Ready then
@@ -113,7 +115,7 @@ module ArmView =
                     label
                         "MathNet is an experimental hand-translation planner. It holds orientation and the other arm. Joint steps and saved poses use the SDK planner. Choosing a planner does not enable or move the arms."
                     label
-                        "Base driving is locked in arm manipulation. Navigation hold permits only individually reviewed base steps while arms stay fixed. Grippers stay untouched. Measured angles up to 0.2° outside a joint limit allow Enable/Hold and planning; planning uses the nearest legal boundary and shows any adjustment for review. Motion targets use model limits. Supervise with a clear workspace; external obstacles are not modeled."
+                        "Base driving is locked in arm manipulation. Navigation hold permits only individually reviewed base steps while arms stay fixed. Manual arm mode leaves grippers untouched. Measured angles up to 0.2° outside a joint limit allow Enable/Hold and planning; planning uses the nearest legal boundary and shows any adjustment for review. Motion targets use model limits. Supervise with a clear workspace; external obstacles are not modeled."
                     View.createWithKey
                         "arm-clear-workspace"
                         CheckBox.create
@@ -199,7 +201,8 @@ module ArmView =
 
                                     button
                                         "Start reviewed plan"
-                                        (model.ClearWorkspace
+                                        (model.Policy.Stage = PolicyDisconnected
+                                         && model.ClearWorkspace
                                          && (telemetry |> Option.exists (fun value -> value.Phase = ReadyArmPlan)))
                                         StartReviewedPlan
                                         dispatch

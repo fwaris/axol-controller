@@ -21,6 +21,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 from arm_interlock import Interlock
+from policy_trial import native, ARM_SLOTS, GRIP_SLOTS
 from arm_planner import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE, reset_profile, validate_reset_config
 
 
@@ -30,6 +31,9 @@ class SimulatedArms:
         self.model = Model()
         self.q = np.array([-.2, -.4, 0, .7, 0, -.3, 0, .2, .4, 0, -.7, 0, .3, 0], dtype=float)
         self.enabled = False
+        self.policy_enabled = False
+        self.grippers = np.ones(2)
+        self.gripper_target = np.ones(2)
         self.viewer = None
 
     async def open(self):
@@ -38,6 +42,10 @@ class SimulatedArms:
 
     async def enable(self):
         self.enabled = True
+
+    async def enable_policy(self):
+        self.enabled = True
+        self.policy_enabled = True
 
     async def read(self):
         if self.viewer is not None:
@@ -53,6 +61,8 @@ class SimulatedArms:
     async def command(self, q):
         self.model.validate_measured(q)
         self.q = q.copy()
+        if self.policy_enabled:
+            self.grippers = self.gripper_target.copy()
 
     @property
     def fault(self):
@@ -89,6 +99,9 @@ class HardwareArms:
         self.rest_watchdog = None
         self.reset_core = None
         self.gravity_hold = False
+        self.policy_enabled = False
+        self.grippers = np.ones(2)
+        self.gripper_target = np.ones(2)
 
     async def open(self):
         await self.robot.connect()
@@ -110,20 +123,39 @@ class HardwareArms:
             # Allow the installed core's next feedback packet to populate ages.
             await asyncio.sleep(.025)
 
+    async def enable_policy(self):
+        from almond_axol.robot import Axol
+        # Single-owner acknowledged handoff; the old core preserves holding torque.
+        async with self.gate:
+            await self.robot.disconnect()
+            self.enabled = False
+            self.feedback_seen.clear()
+            self.robot = Axol(max_vel=self.reset_config.teleop_max_vel,
+                              max_accel=self.reset_config.teleop_max_accel, watchdog_ms=150.)
+            await self.robot.connect()
+        await self.enable()  # explicit operator action; cold grippers may calibrate/open
+        self.policy_enabled = True
+        await self.read()
+        self.gripper_target = self.grippers.copy()
+
     async def read(self):
         async with self.gate:
             left, right = await self.robot.get_positions()
             if left is None or right is None:
                 raise RuntimeError("Both arms must report positions")
             q = np.concatenate((left[:7], right[:7])).astype(float)
+            if self.policy_enabled:
+                self.grippers = np.array([left[7], right[7]], dtype=float)
+                if not np.isfinite(self.grippers).all() or np.any(self.grippers<0) or np.any(self.grippers>1):
+                    raise RuntimeError("Normalized gripper telemetry unavailable")
             age = (max(time.monotonic() - self.feedback_seen.get((side, slot), 0)
-                       for side in (0, 1) for slot in range(7)) if self.enabled else 0.0)
+                       for side in (0, 1) for slot in range(8 if self.policy_enabled else 7)) if self.enabled else 0.0)
             return q, age
 
     async def command(self, q):
         # The inactive gripper slots are ignored by the restricted SDK instance.
-        await self.robot.motion_control(left=np.r_[q[:7], 0].astype(np.float32),
-                                        right=np.r_[q[7:], 0].astype(np.float32))
+        await self.robot.motion_control(left=np.r_[q[:7], self.gripper_target[0] if self.policy_enabled else 0].astype(np.float32),
+                                        right=np.r_[q[7:], self.gripper_target[1] if self.policy_enabled else 0].astype(np.float32))
 
     def begin_rest_guard(self, threshold):
         from almond_axol.robot.control import ContactWatchdog
@@ -277,6 +309,10 @@ class ArmController:
         self.last_tick = clock()
         self.closed = False
         self.planning_session = PlanningSession(backend.simulation)
+        self.policy_observation = None
+        self.policy_delivery = None
+        self.policy_sent_plan = None
+        self.policy_initialized = False
 
     def readonly_reason(self, q, reason):
         # Reading a measured angle grants no motor authority. Keep readings visible
@@ -298,6 +334,7 @@ class ArmController:
         if self.state.generation is not None:
             raise ValueError("Another controller owns the arms")
         self.closed = False
+        self.policy_initialized = False
         self.state = State(phase="connecting", generation=str(uuid.uuid4()), epoch=self.state.epoch + 1)
         try:
             await self.backend.open()
@@ -313,6 +350,10 @@ class ArmController:
 
     def stop(self, reason):
         state = self.state
+        self.policy_observation = None
+        self.policy_delivery = None
+        if getattr(self.backend,"policy_enabled",False):
+            self.backend.gripper_target = self.backend.grippers.copy()
         self.navigation_pose = None
         self.interlock.publish_snapshot('.navigation', {'phase': 'stopped', 'seen': self.clock()})
         cancel = getattr(self.backend, "cancel_native_reset", None)
@@ -327,7 +368,7 @@ class ArmController:
         self.state = replace(state, epoch=state.epoch+1, phase=phase, plan=None,
                              last_authority=0, reason=reason)
 
-    async def enable(self):
+    async def enable(self, policy=False):
         try:
             deadline = self.clock() + 3
             while not self.interlock.stationary():
@@ -342,7 +383,12 @@ class ArmController:
                 raise ValueError("Arm telemetry is stale")
             if self.backend.fault:
                 raise RuntimeError(self.backend.fault)
-            await self.backend.enable()
+            if policy:
+                await self.backend.enable_policy()
+                self.policy_initialized = True
+                self.policy_delivery = {"kind":"initialized"}
+            else:
+                await self.backend.enable()
             q, age = await self.backend.read()
             self.backend.model.validate_measured(q)
             self.target = q.copy()
@@ -406,9 +452,9 @@ class ArmController:
                         contact = self.backend.rest_contact()
                         if contact is not None:
                             hold = getattr(self.backend, "contact_hold", None)
-                            if hold is not None:
+                            if hold is not None and not plan.get("policy"):
                                 await hold()
-                            raise RuntimeError(f"SDK reset contact guard: {contact[0]} residual {contact[1]:.1f}; inspect before reconnecting")
+                            raise RuntimeError(f"SDK contact guard: {contact[0]} residual {contact[1]:.1f}; inspect before reconnecting")
                     except Exception as error:
                         self.state = replace(self.state, fault=str(error))
                         self.stop(str(error))
@@ -425,7 +471,23 @@ class ArmController:
                 else:
                     index = min(int((now-self.state.started)*RATE), len(plan["path"])-1)
                     self.target = np.asarray(plan["path"][index])
+                    if plan.get("policy") and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(2):
+                        self.stop("Policy joint tracking error exceeds two degrees")
+                        return
+                    if plan.get("policy"):
+                        self.backend.gripper_target = np.asarray(plan["path16"][index])[GRIP_SLOTS]
                     finished = now-self.state.started > plan["duration"]
+                if finished and plan.get("policy"):
+                    if (np.max(np.abs(np.asarray(self.state.measured)-plan["target"])) > math.radians(2)
+                        or np.max(np.abs(self.backend.grippers-np.asarray(plan["native_target"])[GRIP_SLOTS]))>.03):
+                        self.stop("Policy segment tracking failed; inspect before another cycle")
+                    else:
+                        self.target = np.asarray(self.state.measured)
+                        self.backend.gripper_target = self.backend.grippers.copy()
+                        self.policy_observation = None
+                        self.state = replace(self.state,phase="holding",plan=None,reason="Policy segment complete; hold and acquire a NEW observation")
+                        self.policy_delivery = {"kind":"segment_complete","id":plan["id"]}
+                    finished = False
                 if finished:
                     error = float(np.max(np.abs(np.asarray(self.state.measured)-plan["target"])))
                     if error <= math.radians(2):
@@ -466,7 +528,7 @@ class ArmController:
 
     def status(self):
         state = self.state
-        preview = ({key: value for key, value in state.plan.items() if key != "path"}
+        preview = ({key: value for key, value in state.plan.items() if key not in ("path","path16","links")}
                    if state.plan is not None else None)
         error = (float(np.max(np.abs(np.asarray(state.measured)-self.target)))
                  if state.measured and self.target is not None else 0)
@@ -498,6 +560,8 @@ class ArmController:
                 pass
             elif message.get("epoch") != self.state.epoch or type(message.get("epoch")) is not int:
                 raise ValueError(f"Expired motion epoch (received {message.get('epoch')!r}, current {self.state.epoch}); {self.state.reason}. Review and start a new plan")
+            elif self.policy_initialized and kind in ("navigation_hold","exit_navigation","enable"):
+                raise ValueError("Policy mode keeps the base parked; disconnect to change control modes")
             elif kind == 'navigation_hold':
                 if self.state.phase != 'holding' or not self.backend.enabled or self.state.fault:
                     raise ValueError('Navigation requires enabled, stationary holding arms')
@@ -527,11 +591,52 @@ class ArmController:
                 self.interlock.enter()
                 self.state = replace(self.state, phase="enabling", reason="Waiting for parked base; enabling seven joints per arm")
                 self.operation = asyncio.create_task(self.enable())
+            elif kind == "policy_initialize":
+                if self.state.phase not in ("readonly","holding","ready") or self.state.fault:
+                    raise ValueError("Policy initialization requires stationary, fault-free arms")
+                self.interlock.enter()
+                self.stop("Initializing policy hold and grippers; jaws may calibrate/open")
+                self.state=replace(self.state,phase="enabling")
+                self.operation=asyncio.create_task(self.enable(policy=True))
+            elif kind == "policy_observe":
+                if self.state.phase not in ("holding","ready") or not self.policy_initialized:
+                    raise ValueError("Explicitly initialize policy hold/grippers first")
+                if self.interlock.stationary_error() is not None:
+                    raise ValueError("Parked stationary base required")
+                cameras = message.get("cameras")
+                self.check_policy_cameras(cameras)
+                await self.read_state()
+                if self.clock()-self.state.seen>.1: raise ValueError("Stale arm state")
+                self.state=replace(self.state,epoch=self.state.epoch+1,phase="holding",plan=None,reason="Policy observation captured; no movement")
+                self.policy_observation={"id":str(uuid.uuid4()),"state":native(np.asarray(self.state.measured),self.backend.grippers).tolist(),
+                    "seen":self.clock(),"generation":self.state.generation,"model_id":self.backend.model.id,"cameras":cameras}
+                self.policy_delivery={"kind":"observation","observation":self.policy_observation}
+            elif kind == "policy_review":
+                obs=self.policy_observation
+                if not obs or obs["id"]!=message.get("observation_id") or self.clock()-obs["seen"]>30:
+                    raise ValueError("Policy observation expired; observe again")
+                if self.state.phase!="holding" or self.state.fault: raise ValueError("Hold before policy review")
+                self.check_policy_cameras(obs["cameras"], compare_sequence=False)
+                actual=native(np.asarray(self.state.measured),self.backend.grippers)
+                self.check_policy_pose(actual,obs["state"])
+                action={"kind":"policy","observation_id":obs["id"],"state":obs["state"],"task":message.get("task"),
+                        "workspace":message.get("workspace"),"actions":message.get("actions")}
+                self.state=replace(self.state,epoch=self.state.epoch+1,phase="planning",plan=None,reason="Validating policy segment; no movement")
+                self.operation=asyncio.create_task(self.make_plan(action,self.state.epoch))
+            elif kind == "policy_previewed":
+                plan=self.state.plan
+                if not plan or not plan.get("policy") or self.state.phase!="ready" or plan["id"]!=message.get("plan_id") or plan["digest"]!=message.get("digest"):
+                    raise ValueError("Simulator receipt does not match current policy plan")
+                plan=dict(plan,previewed=True)
+                self.state=replace(self.state,plan=plan,reason="Simulator reviewed; separate operator Start still required")
+                self.policy_delivery={"kind":"previewed","id":plan["id"],"digest":plan["digest"]}
             elif kind == "plan":
                 if self.state.phase not in ("holding", "ready") or not self.backend.enabled or self.state.fault:
                     raise ValueError("Enable arms and hold before planning")
                 if self.clock()-self.state.seen > .100:
                     raise ValueError("Arm telemetry is stale")
+                if self.policy_initialized:
+                    raise ValueError("Leave the policy session by disconnecting before using ordinary arm plans")
                 action = message.get("action")
                 if not isinstance(action, dict):
                     raise ValueError("A typed action is required")
@@ -565,8 +670,20 @@ class ArmController:
                         raise ValueError("Start rejected: " + base_error)
                     if np.max(np.abs(np.asarray(self.state.measured)-plan["start"])) > math.radians(2):
                         raise ValueError("Arm moved since planning; plan again")
+                    if plan.get("policy"):
+                        if not plan.get("previewed") or message.get("digest")!=plan["digest"] or message.get("scene_clear") is not True:
+                            raise ValueError("Complete this simulator preview and confirm the live scene before Start")
+                        obs=self.policy_observation
+                        if not obs or obs["id"]!=plan["observation_id"] or self.clock()-obs["seen"]>30:
+                            raise ValueError("Policy observation expired")
+                        self.check_policy_cameras(obs["cameras"],compare_sequence=False)
+                        self.check_policy_pose(native(np.asarray(self.state.measured),self.backend.grippers),plan["native_start"])
+                        self.state=replace(self.state,plan=dict(plan,previewed=False))
                     if plan.get("rest_contact_threshold") is not None:
-                        self.backend.begin_rest_guard(plan["rest_contact_threshold"])
+                        threshold=plan["rest_contact_threshold"]
+                        if plan.get("policy") and hasattr(self.backend,"reset_config"):
+                            threshold=min(threshold,self.backend.reset_config.reset_torque_threshold)
+                        self.backend.begin_rest_guard(threshold)
                     if plan.get("native_reset"):
                         self.backend.begin_native_reset(plan, np.asarray(self.state.measured))
                     self.state = replace(self.state, phase="moving", started=self.clock(), last_authority=self.clock(), reset_tick_slot=-1, reset_finished=False, reason="Executing reviewed native SDK reset" if plan.get("native_reset") else "Executing reviewed plan")
@@ -580,8 +697,35 @@ class ArmController:
         except Exception as failure:
             error = str(failure)
             self.stop(f"Command rejected: {error}")
+        payload = self.policy_delivery
+        self.policy_delivery = None
+        plan=self.state.plan
+        if plan and plan.get("policy") and self.state.phase=="ready" and plan["id"]!=self.policy_sent_plan:
+            self.policy_sent_plan=plan["id"]
+            payload={"kind":"plan","plan":{k:v for k,v in plan.items() if k!="path"}}
         return {"version": 1, "kind": "ack", "sequence": sequence, "ok": error is None,
-                "error": error, "status": self.status()}
+                "error": error, "status": self.status(), "policy":payload}
+
+    def check_policy_cameras(self,cameras,compare_sequence=True):
+        if not isinstance(cameras,list) or {c.get("slot") for c in cameras}!={"overhead","left_arm","right_arm"} or len(cameras)!=3:
+            raise ValueError("Three physical cameras / four views required")
+        times=[]
+        for camera in cameras:
+            health=self.interlock.read_snapshot(".camera-"+camera["slot"])
+            if not health.get("live") or health.get("source_id")!=camera.get("source_id") or not 0<=self.clock()-health["seen"]<=.5:
+                raise ValueError("Policy camera stale or restarted")
+            if compare_sequence:
+                seen=next((x["seen"] for x in health["history"] if x["sequence"]==camera.get("sequence")),None)
+                if seen is None or not 0<=self.clock()-seen<=.5:
+                    raise ValueError("Frozen policy camera frame expired")
+                times.append(seen)
+        if times and max(times)-min(times)>.25: raise ValueError("Camera skew exceeds 250 ms")
+
+    @staticmethod
+    def check_policy_pose(actual,expected):
+        expected=np.asarray(expected)
+        if np.max(np.abs(actual[ARM_SLOTS]-expected[ARM_SLOTS]))>math.radians(.5) or np.max(np.abs(actual[GRIP_SLOTS]-expected[GRIP_SLOTS]))>.02:
+            raise ValueError("Arms or grippers moved; observe and predict again")
 
     async def release(self):
         self.stop("Controller disconnected; movement cannot resume")
@@ -662,7 +806,7 @@ async def serve(backend, interlock, port, token, stopped):
                 controller.stop("Arm telemetry unavailable")
             await asyncio.sleep(.04)
 
-    async with websocket_server(peer, "127.0.0.1", port, max_size=32768, max_queue=1,
+    async with websocket_server(peer, "127.0.0.1", port, max_size=65536, max_queue=1,
                                 ping_interval=5, ping_timeout=5, close_timeout=1) as server:
         print(f"ARM_READY {server.sockets[0].getsockname()[1]}", flush=True)
         tasks = [asyncio.create_task(ticker()), asyncio.create_task(reader())]

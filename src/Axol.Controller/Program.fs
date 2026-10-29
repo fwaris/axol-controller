@@ -222,6 +222,7 @@ type MainWindow
                     |> Async.StartImmediate)
 
         this.Closed.Add(fun _ ->
+            PolicyPreview.close ()
             cameras.Stop()
             timer.Stop()
             (runtime :> IDisposable).Dispose())
@@ -239,6 +240,15 @@ type MainWindow
         video.Changed.Add(fun value ->
             Dispatcher.UIThread.Post(Action(fun () -> dispatch |> Option.iter (fun send -> send (VideoChanged value)))))
 
+        arms.PolicyReceived.Add(fun (status, raw) ->
+            Dispatcher.UIThread.Post(
+                Action(fun () ->
+                    dispatch
+                    |> Option.iter (fun send ->
+                        send (ArmsChanged(ArmsConnected status))
+                        send (PolicyDataReceived raw)))
+            ))
+
         arms.StatusChanged.Add(fun value ->
             Dispatcher.UIThread.Post(
                 Action(fun () -> dispatch |> Option.iter (fun send -> send (ArmStatusReported value)))
@@ -252,10 +262,16 @@ type MainWindow
                 | Arm ->
                     capture ()
                     send Arm
+                | PolicyInitialize when not (driveKeysReleased ()) ->
+                    send (InputRejected "Release drive keys before policy initialization.")
+                | PolicyRunSegment when not (driveKeysReleased ()) ->
+                    send (InputRejected "Release drive keys before policy execution.")
                 | EnableArms when not (driveKeysReleased ()) ->
                     send (InputRejected "Release drive keys before enabling arms.")
                 | StartNavigationStep when not (driveKeysReleased ()) ->
                     send (InputRejected "Release all drive keys before navigation Start.")
+                | PolicyInitialize
+                | PolicyRunSegment
                 | StartNavigationStep
                 | StartReviewedPlan ->
                     capture ()

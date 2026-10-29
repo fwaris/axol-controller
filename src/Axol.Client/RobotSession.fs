@@ -347,6 +347,7 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                       "arm_interlock.py"
                       "arm_server.py"
                       "arm_planner.py"
+                      "policy_trial.py"
                       "axol_arms.urdf"
                       "AXOL_SDK_LICENSE"
                       "axol-mathnet-planner" ]

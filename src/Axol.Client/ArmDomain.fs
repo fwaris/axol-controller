@@ -204,6 +204,7 @@ type FsIKChecks =
     | FullChecks
 
 type ArmCommand =
+    | PolicyCommand of PolicyArmCommand
     | EnableArmJoints
     | EnterNavigationHold of SavedArmPose
     | ExitNavigationHold

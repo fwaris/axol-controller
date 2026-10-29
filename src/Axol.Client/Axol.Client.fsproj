@@ -4,6 +4,7 @@
     <Compile Include="Protocol.fs" />
     <Compile Include="Runtime.fs" />
     <Compile Include="ConnectionSettings.fs" />
+    <Compile Include="PolicyDomain.fs" />
     <Compile Include="ArmDomain.fs" />
     <Compile Include="ArmProtocol.fs" />
     <Compile Include="ArmWorkspace.fs" />
@@ -14,6 +15,7 @@
     <Compile Include="LocalSimulationSession.fs" />
     <Compile Include="ManagedConnection.fs" />
     <Compile Include="Video.fs" />
+    <Compile Include="PolicyClient.fs" />
     <Compile Include="Navigation.fs" />
   </ItemGroup>
   <ItemGroup>
@@ -26,6 +28,7 @@
     <EmbeddedResource Include="../../robot/video_server.py" LogicalName="Axol.Robot.video_server.py" />
     <EmbeddedResource Include="../../robot/arm_interlock.py" LogicalName="Axol.Robot.arm_interlock.py" />
     <EmbeddedResource Include="../../robot/arm_server.py" LogicalName="Axol.Robot.arm_server.py" />
+    <EmbeddedResource Include="../../robot/policy_trial.py" LogicalName="Axol.Robot.policy_trial.py" />
     <EmbeddedResource Include="../../robot/arm_planner.py" LogicalName="Axol.Robot.arm_planner.py" />
     <EmbeddedResource Include="../../robot/axol_arms.urdf" LogicalName="Axol.Robot.axol_arms.urdf" />
     <EmbeddedResource Include="../../robot/AXOL_SDK_LICENSE" LogicalName="Axol.Robot.AXOL_SDK_LICENSE" />

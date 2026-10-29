@@ -72,7 +72,7 @@ try {
     }
     if ($LocalPort -lt 65535) {
         $videoPath = Join-Path $repoRoot 'robot\video_server.py'
-        $video = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $videoPath + '"'), '--simulate', '--port', ($LocalPort + 1)) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDirectory 'video.stdout.log') -RedirectStandardError (Join-Path $logDirectory 'video.stderr.log')
+        $video = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $videoPath + '"'), '--simulate', '--port', ($LocalPort + 1)) -Environment $simEnvironment -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDirectory 'video.stdout.log') -RedirectStandardError (Join-Path $logDirectory 'video.stderr.log')
     }
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     while ([DateTime]::UtcNow -lt $deadline) {

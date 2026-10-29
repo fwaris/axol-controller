@@ -414,6 +414,39 @@ def validate_reset_config(config):
 
 def plan(request, simulate=False):
     global _planning_context, _collision_check
+    if request.get("action", {}).get("kind") == "policy":
+        from policy_trial import make_plan
+        if _planning_context is not None:
+            mode, model, solver = _planning_context
+            if mode != simulate:
+                raise ValueError("Planner session mode cannot change")
+        elif simulate:
+            model, solver = Model(), None
+            _planning_context = (True, model, solver)
+        else:
+            from almond_axol.utils.affinity import core_groups
+            groups = core_groups() or {}
+            ik = groups.get("ik",set())
+            background = ik if ik.isdisjoint(groups.get("realtime",set())) else groups.get("background",set())
+            if background and hasattr(os,"sched_setaffinity"): os.sched_setaffinity(0,background)
+            from almond_axol.constants import URDF_PATH
+            from almond_axol.kinematics import KinematicsSolver
+            model, solver = Model(URDF_PATH), KinematicsSolver()
+            _planning_context = (False, model, solver)
+        result = make_plan(model, request, simulate)
+        if solver is not None:
+            import jax
+            import jax.numpy as jnp
+            if _collision_check is None:
+                from almond_axol.kinematics.model import collision_cost_params
+                floors, _ = collision_cost_params(solver.robot,solver.robot_coll,.025)
+                floors = np.minimum(floors,np.asarray(solver.robot_coll.compute_self_collision_distance(solver.robot,jnp.zeros(14))))
+                check = jax.jit(jax.vmap(lambda q: solver.robot_coll.compute_self_collision_distance(solver.robot,q)))
+                _collision_check = (floors,check)
+            floors,check = _collision_check
+            distances = np.asarray(check(jnp.asarray(result["path"])))
+            if np.any(distances < floors-.001): raise ValueError("SDK torso/arm clearance violated")
+        return result
     planner = request.get("planner", "sdk")
     extra_checks = request.get("extra_checks", True)
     if type(extra_checks) is not bool:

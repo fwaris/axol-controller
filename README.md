@@ -175,3 +175,5 @@ Axol has native SDK motion control and LeRobot recording/replay, but our inspect
 SDK does not provide a ROS JointTrajectory/FollowJointTrajectory receiver. Future
 trajectory contracts can follow those conventions with an Axol SDK adapter;
 LeRobot is useful for recording demonstrations and learning camera-guided actions.
+
+Fine-tuned policy with mandatory simulator review: [workflow and setup](docs/POLICY_PREVIEW.md).

@@ -698,3 +698,170 @@ module ControllerTests =
         Assert.Equal(RequiredChecks, checks.HandChecks)
         Assert.Equal(selected.Arms, checks.Arms)
         Assert.Empty effects
+
+    let private policyModel stage armPhase =
+        { offlineModel () with
+            Session = Connected None
+            Arms = ArmsConnected(armTelemetry armPhase true)
+            ClearWorkspace = true
+            Policy =
+                { PolicyTrial.empty with
+                    Stage = stage
+                    TableHeight = "0.7"
+                    TableFootprint = "1.2 1.8 -0.5 0.5" } }
+
+    let private policyPlan () : PolicyPlan =
+        { Id = System.Guid.NewGuid()
+          Digest = String.replicate 64 "d"
+          ModelId = String.replicate 64 "a"
+          Epoch = 1L
+          Json = "{}" }
+
+    [<Fact>]
+    let policyInitializationDoesNotStartTrajectory () =
+        let _, denied = ControllerState.update PolicyInitialize (offlineModel ())
+        Assert.Empty denied
+
+        let updated, effects =
+            ControllerState.update PolicyInitialize (policyModel PolicyDisconnected ReadOnlyArms)
+
+        Assert.Equal(PolicyInitializing, updated.Policy.Stage)
+        Assert.Equal<ControllerEffect list>([ StopWheels; SendArmCommand(PolicyCommand InitializePolicy) ], effects)
+
+    [<Fact>]
+    let simulatorCompletionRequestsMatchingReceiptWithoutExecution () =
+        let plan = policyPlan ()
+        let initial = policyModel (PolicyPreviewing plan) ReadyArmPlan
+
+        let unchanged, stale =
+            ControllerState.update (PolicyPreviewChecked(System.Guid.NewGuid(), Ok())) initial
+
+        Assert.Empty stale
+        Assert.Equal(initial.Policy, unchanged.Policy)
+
+        let updated, effects =
+            ControllerState.update (PolicyPreviewChecked(plan.Id, Ok())) initial
+
+        Assert.Equal(PolicyPreviewing plan, updated.Policy.Stage)
+
+        Assert.Equal<ControllerEffect list>(
+            [ SendArmCommand(PolicyCommand(ConfirmPolicyPreview(plan.Id, plan.Digest))) ],
+            effects
+        )
+
+    [<Fact>]
+    let reviewedPolicyRequiresSceneConfirmationAndExplicitStart () =
+        let plan = policyPlan ()
+        let initial = policyModel (PolicyPreviewing plan) ReadyArmPlan
+
+        let payload =
+            System.Text.Json.JsonSerializer.Serialize
+                {| kind = "previewed"
+                   id = string plan.Id
+                   digest = plan.Digest |}
+
+        let reviewed, reviewEffects =
+            ControllerState.update (PolicyDataReceived payload) initial
+
+        Assert.Empty reviewEffects
+        Assert.Equal(PolicyReviewed plan, reviewed.Policy.Stage)
+        Assert.False reviewed.Policy.SceneClear
+        let _, refused = ControllerState.update PolicyRunSegment reviewed
+        Assert.Empty refused
+        let confirmed, _ = ControllerState.update (PolicySceneClearChanged true) reviewed
+        let running, effects = ControllerState.update PolicyRunSegment confirmed
+        Assert.Equal(PolicyExecuting plan.Id, running.Policy.Stage)
+        Assert.False running.Policy.SceneClear
+
+        Assert.Equal<ControllerEffect list>(
+            [ SendArmCommand(PolicyCommand(ExecutePolicySegment(plan.Id, plan.Digest))) ],
+            effects
+        )
+
+        let _, genericStart = ControllerState.update StartReviewedPlan confirmed
+        Assert.Empty genericStart
+
+    [<Fact>]
+    let policyCompletionRepeatsObservationWithoutMovement () =
+        let id = System.Guid.NewGuid()
+        let initial = policyModel (PolicyExecuting id) HoldingArms
+
+        let payload =
+            System.Text.Json.JsonSerializer.Serialize
+                {| kind = "segment_complete"
+                   id = string id |}
+
+        let updated, effects = ControllerState.update (PolicyDataReceived payload) initial
+
+        match updated.Policy.Stage, effects with
+        | PolicyCapturing request, [ CapturePolicyCameras captured ] -> Assert.Equal(request, captured)
+        | _ -> failwithf "Expected only a new observation, got %A" effects
+
+        Assert.False updated.Policy.SceneClear
+
+    [<Fact>]
+    let stopAndChangedTaskDiscardLatePolicyInference () =
+        let id = System.Guid.NewGuid()
+        let initial = policyModel (PolicyPredicting(id, "{}", "Old task")) HoldingArms
+        let stopped, _ = ControllerState.update Stop initial
+
+        let late, effects =
+            ControllerState.update (PolicyPredictionReady(id, Ok([], []))) stopped
+
+        Assert.Empty effects
+        Assert.Equal(PolicyIdle, late.Policy.Stage)
+
+        let changed, stopEffects =
+            ControllerState.update (PolicyTaskChanged "New task") initial
+
+        Assert.Contains(StopArms, stopEffects)
+
+        let _, lateEffects =
+            ControllerState.update (PolicyPredictionReady(id, Ok([], []))) changed
+
+        Assert.Empty lateEffects
+
+    [<Fact>]
+    let simulatorFocusRetainsPreviewAndExecutionFocusLossInvalidatesCycle () =
+        let plan = policyPlan ()
+        let initial = policyModel (PolicyPreviewing plan) ReadyArmPlan
+
+        let retained, _ =
+            ControllerState.update (ControlStopObserved WindowDeactivated) initial
+
+        Assert.Equal(PolicyPreviewing plan, retained.Policy.Stage)
+
+        let executing =
+            { initial with
+                Policy =
+                    { initial.Policy with
+                        Stage = PolicyExecuting plan.Id } }
+
+        let stopped, _ =
+            ControllerState.update (ControlStopObserved WindowDeactivated) executing
+
+        Assert.Equal(PolicyIdle, stopped.Policy.Stage)
+
+    [<Fact>]
+    let cameraLossInvalidatesPolicyReviewAndStops () =
+        let initial = policyModel (PolicyReviewed(policyPlan ())) ReadyArmPlan
+
+        let updated, effects =
+            ControllerState.update (VideoChanged(VideoFailed "camera lost")) initial
+
+        match updated.Policy.Stage with
+        | PolicyFailed _ -> ()
+        | other -> failwithf "Review retained after camera loss: %A" other
+
+        Assert.Contains(StopArms, effects)
+        Assert.False updated.Policy.SceneClear
+
+    [<Fact>]
+    let newConnectionGenerationDiscardsPolicyReview () =
+        let initial = policyModel (PolicyReviewed(policyPlan ())) ReadyArmPlan
+
+        let updated, _ =
+            ControllerState.update (ArmsChanged(ArmsConnected(armTelemetry HoldingArms true))) initial
+
+        Assert.Equal(PolicyDisconnected, updated.Policy.Stage)
+        Assert.False updated.Policy.SceneClear
