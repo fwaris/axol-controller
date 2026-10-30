@@ -5,6 +5,12 @@ These guidelines apply to all F# code in this repository.
 ## Axol Documentation
 https://docs.almond.bot/
 
+## Active workspace
+
+- Use `D:\s\ChatGPT\axol setup` for this app's source, builds, tests and UI work.
+- Do not develop in the former OneDrive workspace.
+- The standalone solver remains in `D:\s\repos\FsIK`; use its pinned NuGet package through `NuGet.Config`.
+
 ## Core Principles
 
 - Prefer immutable data and pure functions by default.
@@ -174,6 +180,8 @@ To the extent feasible, use .fsx script file for scripting over powershell as th
 
 - Keep camera capture in separate robot processes and video traffic on a separate SSH connection from motor commands.
 - Use immutable DU camera/session states and typed Elmish messages for camera status. Coalesce JPEG frames at the transport boundary and update image controls outside Elmish; never queue every frame on the UI thread.
+- Keep camera and motion-preview controls attached to stable visual parents across resize and view changes. Change layout and visibility without removing/recreating their parent chain. Clear images only on stale, failed or stopped streams.
+- Reuse a pixel buffer per camera. Per-frame presentation should copy decoded pixels and invalidate painting, without replacing `Image.Source` or invalidating layout. Keep request/decoder backlogs bounded and preserve freshness limits.
 - Read the existing camera assignments. Camera startup/failure must neither arm wheels nor restart the ZED daemon. Clear stale images and release cameras before restoring axol.service.
 
 ## Arm pose and hold

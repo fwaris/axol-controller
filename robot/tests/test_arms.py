@@ -179,10 +179,22 @@ class InterlockSnapshotTests(unittest.TestCase):
 
             def read():
                 started.wait()
+                successful = 0
                 for _ in range(4000):
-                    with open_base_snapshot(interlock.prefix.with_suffix(".base")) as snapshot:
-                        state = json.load(snapshot)
+                    try:
+                        with open_base_snapshot(interlock.prefix.with_suffix(".base")) as snapshot:
+                            state = json.load(snapshot)
+                    except OSError as error:
+                        # Windows rename can outlast the bounded 5 ms reopen
+                        # window under contention. Production fails closed on
+                        # that result; only successfully opened generations
+                        # can be checked for publication coherence here.
+                        if getattr(error, "winerror", None) not in (2, 32, 303):
+                            raise
+                        continue
                     self.assertEqual([state["generation"]]*32, state["payload"])
+                    successful += 1
+                self.assertGreater(successful, 0)
 
             with ThreadPoolExecutor(max_workers=4) as executor:
                 jobs = [executor.submit(publish)] + [executor.submit(read) for _ in range(3)]
@@ -190,6 +202,16 @@ class InterlockSnapshotTests(unittest.TestCase):
                     job.result(timeout=30)
             with open_base_snapshot(interlock.prefix.with_suffix(".base")) as snapshot:
                 self.assertEqual(2000, json.load(snapshot)["generation"])
+
+    def test_unreadable_snapshot_never_reuses_previous_stationary_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            interlock = Interlock(Path(directory)/"session")
+            interlock.publish_base(dict(armed=False, fault=None,
+                requested=dict(forward=0, left=0, yaw=0), enabled=False, parked=False))
+            self.assertTrue(interlock.stationary())
+            with patch("arm_interlock.open_base_snapshot", side_effect=OSError("Snapshot unavailable")):
+                self.assertFalse(interlock.stationary())
+                self.assertIn("Base status unavailable", interlock.stationary_error())
 
     def test_opened_snapshot_does_not_block_atomic_replacement(self):
         with tempfile.TemporaryDirectory() as directory:

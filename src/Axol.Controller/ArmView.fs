@@ -56,8 +56,7 @@ module ArmView =
             StackPanel.create
             [ StackPanel.spacing 10.0
               StackPanel.children
-                  [ PolicyView.view model dispatch
-                    label "ARMS / COSMOS · POSE AND HOLD"
+                  [ label "ARMS / COSMOS · POSE AND HOLD"
                     label phase
                     label (
                         if model.Session.Stage <> Ready then

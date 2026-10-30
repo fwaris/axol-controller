@@ -282,7 +282,7 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(10, first)
+            Assert.Equal(12, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 

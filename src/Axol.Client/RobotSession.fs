@@ -348,6 +348,8 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                       "arm_server.py"
                       "arm_planner.py"
                       "policy_trial.py"
+                      "task_planner.py"
+                      "task_executor.py"
                       "axol_arms.urdf"
                       "AXOL_SDK_LICENSE"
                       "axol-mathnet-planner" ]

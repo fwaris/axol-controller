@@ -53,6 +53,7 @@ type Model =
       Runtime: RuntimeSnapshot
       Video: VideoState
       Policy: PolicyTrial
+      Workspace: TaskWorkspace
       Arms: ArmSnapshot
       ArmWorkspace: ArmWorkspaceState
       ArmText: string
@@ -70,6 +71,7 @@ type Model =
     member this.Simulation = this.Mode.IsSimulation
 
 type Msg =
+    | Work of WorkspaceMessage
     | PolicyInitialize
     | PolicyObserve
     | PolicyTaskChanged of string
@@ -454,6 +456,7 @@ module ControllerState =
           Runtime = RuntimeSnapshot.offline
           Video = VideoStopped
           Policy = PolicyTrial.empty
+          Workspace = TaskWorkspace.empty
           Arms = ArmsOffline "Connect to read measured arm positions"
           ArmWorkspace =
             { Chat = ArmChatSettings.defaults
@@ -473,6 +476,18 @@ module ControllerState =
     let canSelectRobotMode (model: Model) =
         model.Session.Stage = Offline
         && model.Runtime.Connection = ConnectionState.Offline
+
+    let private acceptsArmTelemetry (current: ArmSnapshot) (incoming: ArmTelemetry) =
+        current.Telemetry
+        |> Option.forall (fun previous ->
+            incoming.Generation = previous.Generation
+            && (incoming.Epoch > previous.Epoch
+                || (incoming.Epoch = previous.Epoch && incoming.CapturedAt >= previous.CapturedAt)))
+
+    let private freshArms (current: ArmSnapshot) (incoming: ArmSnapshot) : ArmSnapshot =
+        match incoming.Telemetry with
+        | Some telemetry when not (acceptsArmTelemetry current telemetry) -> current
+        | _ -> incoming
 
     let proposalForPlanning (model: Model) =
         if model.Session.Stage <> Ready then
@@ -611,6 +626,7 @@ module ControllerState =
 
     let rec updateCore message (model: Model) : Model * ControllerEffect list =
         match message with
+        | Work _ -> model, []
         | CaptureNavigationPose ->
             match model.Arms.Telemetry with
             | Some arm when
@@ -991,14 +1007,16 @@ module ControllerState =
                 []
         | RuntimeChanged value -> { model with Runtime = value }, []
         | VideoChanged value when model.Session.Stage = Ready -> { model with Video = value }, []
-        | ArmsChanged value when model.Session.Stage = Ready -> { model with Arms = value }, []
-        | ArmStatusReported value when
-            model.Session.Stage = Ready
-            && (model.Arms.Telemetry
-                |> Option.forall (fun current -> current.Generation = value.Generation))
-            ->
+        | ArmsChanged value when model.Session.Stage = Ready ->
+            { model with
+                Arms = freshArms model.Arms value },
+            []
+        | ArmStatusReported value when model.Session.Stage = Ready && acceptsArmTelemetry model.Arms value ->
             let recorded =
-                recordArmEvent (sprintf "Robot %A (epoch %d): %s" value.Phase value.Epoch value.Reason) model
+                recordArmEvent
+                    (sprintf "Robot %A (epoch %d): %s" value.Phase value.Epoch value.Reason)
+                    { model with
+                        Arms = ArmsConnected value }
 
             if
                 model.Policy.Stage <> PolicyDisconnected
@@ -1034,12 +1052,18 @@ module ControllerState =
 
             recordArmEvent (sprintf "UI Stop: %A" cause) { model with Navigation = canceled }, []
         | ControlsSampled(runtime, arms) ->
+            let arms =
+                if model.Session.Stage = Ready then
+                    freshArms model.Arms arms
+                else
+                    model.Arms
+
             synchronizeNavigation
                 runtime
                 arms
                 { model with
                     Runtime = runtime
-                    Arms = if model.Session.Stage = Ready then arms else model.Arms }
+                    Arms = arms }
         | WorkspaceLoaded value -> { model with ArmWorkspace = value }, []
         | ArmTextChanged value -> { model with ArmText = value }, []
         | CopyCosmosChat when not model.ArmHistory.IsEmpty ->
@@ -1318,7 +1342,7 @@ module ControllerState =
             effects
         | InputRejected error
         | ActionFinished(Error error) -> { model with Error = Some error }, []
-        | ActionFinished(Ok()) -> { model with Error = None }, []
+        | ActionFinished(Ok()) -> model, []
         | Connect when model.Session.Stage = Offline ->
             let valid =
                 if model.Simulation then

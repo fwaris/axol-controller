@@ -42,7 +42,8 @@ type MainWindow
         ?settingsRepository: SettingsRepository,
         ?armWorkspace: ArmWorkspace,
         ?armChat: IArmChat,
-        ?driveKeysReleased: unit -> bool
+        ?driveKeysReleased: unit -> bool,
+        ?taskWorkspacePath: string
     ) as this =
     inherit HostWindow()
     let runtime = new ControllerRuntime()
@@ -53,22 +54,23 @@ type MainWindow
     let http = new Net.Http.HttpClient()
     let chat = defaultArg armChat (CosmosArmChat(http) :> IArmChat)
     let cameras = CameraPanel(video)
+    let motionCanvas = MotionCanvas()
+    let taskServices = new TaskServices()
+    let taskStorage = defaultArg taskWorkspacePath (TaskWorkspaceStore.path ())
+    let mutable taskWorkspace = TaskWorkspace.empty
     let driveKeysReleased = defaultArg driveKeysReleased PhysicalKeyboard.allReleased
 
     let cameraView =
-        ScrollViewer(Content = cameras, VerticalScrollBarVisibility = Primitives.ScrollBarVisibility.Auto)
+        Border(Child = cameras, Background = Avalonia.Media.SolidColorBrush(Avalonia.Media.Color.Parse "#0B111B"))
 
-    do cameraView.Background <- Avalonia.Media.SolidColorBrush(Avalonia.Media.Color.Parse "#0B111B")
+    let simulationMode = Environment.GetEnvironmentVariable "AXOL_MODE" = "simulation"
 
     let simulation =
-        if Environment.GetEnvironmentVariable "AXOL_MODE" = "simulation" then
-            Some(
-                Uri(
-                    Environment.GetEnvironmentVariable "AXOL_ENDPOINT"
-                    |> Option.ofObj
-                    |> Option.defaultValue "ws://127.0.0.1:8766/control"
-                )
-            )
+        if simulationMode then
+            Environment.GetEnvironmentVariable "AXOL_ENDPOINT"
+            |> Option.ofObj
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+            |> Option.map Uri
         else
             None
 
@@ -102,13 +104,19 @@ type MainWindow
     let stop cause =
         pressed <- Set.empty
         runtime.Stop()
+        let background = TaskWorkspace.background taskWorkspace
 
         match cause with
         | WindowDeactivated
-        | TextEntryFocused -> arms.SuspendMovement()
-        | _ -> arms.Stop()
+        | TextEntryFocused when background -> ()
+        | TextEntryFocused when taskWorkspace.Status = WorkspaceActive -> ()
+        | _ ->
+            match cause with
+            | WindowDeactivated
+            | TextEntryFocused -> arms.SuspendMovement()
+            | _ -> arms.Stop()
 
-        dispatch |> Option.iter (fun send -> send (ControlStopObserved cause))
+            dispatch |> Option.iter (fun send -> send (ControlStopObserved cause))
 
     let capture () =
         let active = ControllerPolicy.canDrive (context ())
@@ -118,7 +126,7 @@ type MainWindow
             armState.Telemetry
             |> Option.exists (fun arm -> arm.Phase = NavigationHoldingArms)
 
-        let allowed = active && not armState.ModeActive
+        let allowed = active && not armState.ModeActive && taskWorkspace.Page = ManualPage
 
         if not allowed then
             pressed <- Set.empty
@@ -129,7 +137,9 @@ type MainWindow
               CapturedAt = Stopwatch.GetTimestamp() }
 
         arms.CaptureAuthority
-            { CanMove = active
+            { CanMove =
+                active
+                || TaskWorkspace.permitsAuthority this.IsActive (this.WindowState = WindowState.Minimized) taskWorkspace
               CapturedAt = Stopwatch.GetTimestamp() }
 
         let now = Stopwatch.GetTimestamp()
@@ -138,6 +148,7 @@ type MainWindow
         // outpace a full panel render and starve input, including repeated Stop clicks.
         if Stopwatch.GetElapsedTime(controlUiAt, now).TotalMilliseconds >= 100.0 then
             controlUiAt <- now
+            dispatch |> Option.iter (fun send -> send (Work(TaskClock now)))
             let controls = runtime.Snapshot, armState
 
             if publishedControls <> Some controls then
@@ -145,9 +156,10 @@ type MainWindow
                 dispatch |> Option.iter (fun send -> send (ControlsSampled controls))
 
     do
-        this.Title <- "Axol · Base and arm controller"
-        this.Width <- 1120.0
-        this.Height <- 860.0
+        this.Title <- "Axol · Task workspace"
+        this.Icon <- AppIcon.load ()
+        this.Width <- 1360.0
+        this.Height <- 940.0
         this.MinWidth <- 1000.0
         this.MinHeight <- 730.0
         timer.Tick.Add(fun _ -> capture ())
@@ -155,7 +167,13 @@ type MainWindow
         this.AddHandler(
             InputElement.KeyDownEvent,
             EventHandler<KeyEventArgs>(fun _ args ->
-                if ControllerPolicy.canDrive (context ()) then
+                if args.Key = Key.Escape then
+                    pressed <- Set.empty
+                    runtime.Stop()
+                    arms.Stop()
+                    dispatch |> Option.iter (fun send -> send (Work FreezeRobot))
+                    args.Handled <- true
+                elif ControllerPolicy.canDrive (context ()) then
                     match args.Key, Keyboard.driveKey args.Key with
                     | Key.Space, _ ->
                         stop KeyboardStop
@@ -190,7 +208,7 @@ type MainWindow
 
             match focused with
             | Some(:? TextBox) -> stop TextEntryFocused
-            | Some(:? SelectableTextBlock) ->
+            | Some(:? SelectableTextBlock) when not (TaskWorkspace.background taskWorkspace) ->
                 pressed <- Set.empty
                 runtime.Stop()
                 arms.CaptureAuthority ArmAuthority.empty
@@ -227,7 +245,9 @@ type MainWindow
             timer.Stop()
             (runtime :> IDisposable).Dispose())
 
-        this.Closed.Add(fun _ -> http.Dispose())
+        this.Closed.Add(fun _ ->
+            http.Dispose()
+            (taskServices :> IDisposable).Dispose())
 
         connection.Changed.Add(fun value ->
             Dispatcher.UIThread.Post(
@@ -254,9 +274,21 @@ type MainWindow
                 Action(fun () -> dispatch |> Option.iter (fun send -> send (ArmStatusReported value)))
             ))
 
-        let view model send =
+        let view (model: Model) send =
             let handle message =
                 match message with
+                | Work FreezeRobot ->
+                    pressed <- Set.empty
+                    runtime.Stop()
+                    arms.Stop()
+                    send message
+                | Work(StartTaskFlow | StartSingleTask _ | PreviewContinuousTask _ | ResumeTask | ExecuteTaskPreview | ReturnToStart) when
+                    not (driveKeysReleased ())
+                    ->
+                    send (InputRejected "Release all drive keys before starting task motion.")
+                | Work(StartTaskFlow | StartSingleTask _ | PreviewContinuousTask _ | ResumeTask | ExecuteTaskPreview | ReturnToStart) ->
+                    capture ()
+                    send message
                 | Arm when not (driveKeysReleased ()) ->
                     send (InputRejected "Release all drive keys, Shift, and Space before arming.")
                 | Arm ->
@@ -283,16 +315,30 @@ type MainWindow
                 | _ -> send message
 
             dispatch <- Some handle
-            cameras.Update model.Video
+            taskWorkspace <- model.Workspace
+            motionCanvas.Update(model.Workspace.Preview, model.Workspace.PreviewPosition, model.Workspace.MeasuredLinks)
             cameras.ShowSelection model.Navigation.Target
-            ControllerView.view model handle cameraView
+            WorkspaceView.view model handle cameraView motionCanvas
 
         let initialize () =
-            let model, cmd = ControllerEffects.initialize repository connection.Simulation ()
+            let model, cmd = ControllerEffects.initialize repository simulationMode ()
 
             try
+                let tasks, policy = TaskWorkspaceStore.loadFrom taskStorage
+                let saved = workspace.Load()
+
+                let tasks =
+                    if IO.File.Exists taskStorage then
+                        tasks
+                    else
+                        { tasks with
+                            VerifierUrl = saved.Chat.BaseUrl
+                            VerifierModel = saved.Chat.Model }
+
                 { model with
-                    ArmWorkspace = workspace.Load() },
+                    ArmWorkspace = saved
+                    Workspace = tasks
+                    Policy = policy },
                 cmd
             with error ->
                 { model with
@@ -315,7 +361,13 @@ type MainWindow
 
         Program.mkProgram
             initialize
-            (ControllerEffects.update runtime connection repository video arms workspace chat copyText)
+            (TaskEffects.update
+                taskStorage
+                taskServices
+                runtime
+                arms
+                video
+                (ControllerEffects.update runtime connection repository video arms workspace chat copyText))
             view
         |> Program.withHost this
         |> Program.runWithDispatch
@@ -326,7 +378,32 @@ type MainWindow
                     Dispatcher.UIThread.Post(Action(fun () -> send message)))
             ()
 
+        this.PropertyChanged.Add(fun change ->
+            if change.Property.Name = "Bounds" then
+                let compact = this.Bounds.Width < 1200.
+
+                if compact <> taskWorkspace.Compact then
+                    dispatch |> Option.iter (fun send -> send (Work(WorkspaceWidthChanged compact))))
+
+        match Application.Current |> Option.ofObj with
+        | Some app when (app.ApplicationLifetime :? IClassicDesktopStyleApplicationLifetime) ->
+            let tray =
+                WorkspaceTray.create
+                    (fun () ->
+                        this.Show()
+                        this.WindowState <- WindowState.Normal
+                        this.Activate())
+                    (fun () ->
+                        runtime.Stop()
+                        arms.Stop()
+                        dispatch |> Option.iter (fun send -> send (Work FreezeRobot)))
+
+            this.Closed.Add(fun _ -> tray.Dispose())
+        | _ -> ()
+
         timer.Start()
+
+    member _.ArmSnapshot: ArmSnapshot = arms.Snapshot
 
 type App() =
     inherit Application()

@@ -127,6 +127,7 @@ class PolicyControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(response["ok"])
     async def test_approved_segment_consumes_review_then_holds_for_new_observation(self):
         plan=await self.ready()
+        self.assertEqual("Move a cup",plan["task"])
         response=await self.send("policy_previewed",plan_id=plan["id"],digest=plan["digest"])
         self.assertTrue(response["ok"])
         self.assertEqual("ready",self.controller.state.phase)

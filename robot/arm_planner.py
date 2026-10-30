@@ -414,8 +414,11 @@ def validate_reset_config(config):
 
 def plan(request, simulate=False):
     global _planning_context, _collision_check
-    if request.get("action", {}).get("kind") == "policy":
-        from policy_trial import make_plan
+    if request.get("action", {}).get("kind") in ("policy", "task_policy", "task_return"):
+        if request["action"]["kind"] == "policy":
+            from policy_trial import make_plan
+        else:
+            from task_planner import make_plan
         if _planning_context is not None:
             mode, model, solver = _planning_context
             if mode != simulate:
@@ -617,12 +620,12 @@ if __name__ == "__main__":
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     try:
         while True:
-            raw = sys.stdin.readline(65537)
+            raw = sys.stdin.readline(1048577)
             if not raw:
                 break
             request_id = None
             try:
-                if len(raw) > 65536 or not raw.endswith("\n"):
+                if len(raw) > 1048576 or not raw.endswith("\n"):
                     raise ValueError("Oversized or incomplete planner request")
                 request = json.loads(raw)
                 request_id = request.get("request_id")

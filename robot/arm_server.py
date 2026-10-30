@@ -22,6 +22,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 from arm_interlock import Interlock
 from policy_trial import native, ARM_SLOTS, GRIP_SLOTS
+from task_executor import TaskExecutor
 from arm_planner import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE, reset_profile, validate_reset_config
 
 
@@ -313,6 +314,7 @@ class ArmController:
         self.policy_delivery = None
         self.policy_sent_plan = None
         self.policy_initialized = False
+        self.tasks = TaskExecutor(self)
 
     def readonly_reason(self, q, reason):
         # Reading a measured angle grants no motor authority. Keep readings visible
@@ -349,6 +351,8 @@ class ArmController:
             self.state = replace(self.state, phase="faulted", fault=str(error), reason=str(error))
 
     def stop(self, reason):
+        task_run = (self.tasks.run or {}).get("id")
+        self.tasks.cancel()
         state = self.state
         self.policy_observation = None
         self.policy_delivery = None
@@ -367,6 +371,8 @@ class ArmController:
                  else "holding" if self.backend.enabled else "readonly")
         self.state = replace(state, epoch=state.epoch+1, phase=phase, plan=None,
                              last_authority=0, reason=reason)
+        if task_run is not None:
+            self.policy_delivery = dict(kind="task_failed",run_id=task_run,reason=reason)
 
     async def enable(self, policy=False):
         try:
@@ -459,7 +465,10 @@ class ArmController:
                         self.state = replace(self.state, fault=str(error))
                         self.stop(str(error))
                         return
-                if plan.get("native_reset"):
+                if plan.get("task") is True:
+                    self.tasks.advance(now)
+                    finished = False
+                elif plan.get("native_reset"):
                     # Status/pulse commands also call tick: advance at most once
                     # per 120 Hz time slot, without skipping SDK waypoints.
                     slot = int((now-self.state.started)*RATE)
@@ -525,6 +534,7 @@ class ArmController:
         reason = (self.readonly_reason(q, self.state.reason)
                   if self.state.phase == "readonly" else self.state.reason)
         self.state = replace(self.state, measured=tuple(q), seen=self.clock()-age, reason=reason)
+        self.tasks.record()
 
     def status(self):
         state = self.state
@@ -560,6 +570,10 @@ class ArmController:
                 pass
             elif message.get("epoch") != self.state.epoch or type(message.get("epoch")) is not int:
                 raise ValueError(f"Expired motion epoch (received {message.get('epoch')!r}, current {self.state.epoch}); {self.state.reason}. Review and start a new plan")
+            elif isinstance(kind,str) and kind.startswith("task_"):
+                await self.tasks.handle(message)
+            elif self.tasks.run is not None and kind not in ("pulse",):
+                raise ValueError("Freeze the active task before manual control")
             elif self.policy_initialized and kind in ("navigation_hold","exit_navigation","enable"):
                 raise ValueError("Policy mode keeps the base parked; disconnect to change control modes")
             elif kind == 'navigation_hold':
@@ -696,9 +710,14 @@ class ArmController:
                 raise ValueError("Unsupported command")
         except Exception as failure:
             error = str(failure)
-            self.stop(f"Command rejected: {error}")
+            if message.get("kind")=="task_predict" and self.tasks.run is not None and self.state.phase=="moving":
+                self.tasks.pause(f"Replacement rejected: {error}",failed=True)
+            else:
+                self.stop(f"Command rejected: {error}")
         payload = self.policy_delivery
         self.policy_delivery = None
+        if payload is None:
+            payload = self.tasks.feedback()
         plan=self.state.plan
         if plan and plan.get("policy") and self.state.phase=="ready" and plan["id"]!=self.policy_sent_plan:
             self.policy_sent_plan=plan["id"]

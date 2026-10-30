@@ -33,6 +33,31 @@ module ControllerTests =
             None
 
     [<Fact>]
+    let ``stop feedback updates immediately and older sampled telemetry cannot restore a plan`` () =
+        let ready = armTelemetry ReadyArmPlan true
+
+        let initial =
+            { offlineModel () with
+                Session = Connected None
+                Arms = ArmsConnected ready }
+
+        let holding =
+            { ready with
+                Epoch = ready.Epoch + 1L
+                Phase = HoldingArms
+                Reason = "Stopped" }
+
+        let stopped, _ = ControllerState.update (ArmStatusReported holding) initial
+        Assert.Equal(HoldingArms, stopped.Arms.Telemetry.Value.Phase)
+
+        for message in
+            [ ControlsSampled(initial.Runtime, ArmsConnected ready)
+              ArmsChanged(ArmsConnected ready)
+              ArmStatusReported ready ] do
+            let late, _ = ControllerState.update message stopped
+            Assert.Equal(holding, late.Arms.Telemetry.Value)
+
+    [<Fact>]
     let ``MathNet selection grants no authority and sends only a translation planning command`` () =
         let initial =
             { offlineModel () with

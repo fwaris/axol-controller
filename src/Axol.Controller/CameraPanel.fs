@@ -1,39 +1,74 @@
 namespace Axol.Controller
 
 open System
+open System.Buffers
 open System.Diagnostics
 open System.IO
+open System.Runtime.InteropServices
+open System.Threading
 open System.Threading.Tasks
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Media
 open Avalonia.Media.Imaging
+open Avalonia.Platform
 open Avalonia.Threading
 open Axol.Client
 
-/// Framework boundary: images update outside Elmish, with one pending decode batch.
+type private CameraClearReason =
+    | SessionReplaced
+    | FrameExpired
+    | FeedUnavailable of CameraCondition
+    | StreamUnavailable of VideoState
+
+type private DecodedCameraFrame =
+    { Frame: CameraFrame
+      Pixels: byte array
+      Length: int }
+
+type private CameraTileLayout =
+    | HeadAboveWrists
+    | HeadBesideWrists
+    | CamerasInRow
+
+/// Framework boundary: images update outside Elmish, with one pending decoded frame per camera.
 type CameraPanel(video: VideoRuntime) as this =
-    inherit StackPanel(Spacing = 12.0, Margin = Thickness(0.0, 28.0, 24.0, 24.0))
+    inherit Grid(RowDefinitions = RowDefinitions("Auto,Auto,*,Auto,Auto"))
     let timer = DispatcherTimer(Interval = TimeSpan.FromMilliseconds 100.0)
 
     let heading =
-        TextBlock(Text = "CAMERA PREVIEWS", FontSize = 16.0, Foreground = SolidColorBrush(Color.Parse "#55D6BE"))
+        TextBlock(
+            Text = "LIVE CAMERAS",
+            FontSize = 16.0,
+            Foreground = SolidColorBrush(Color.Parse "#55D6BE"),
+            Margin = Thickness(0., 0., 0., 6.)
+        )
 
     let summary =
-        SelectableTextBlock(Text = "Connect to view cameras. Wheels stay disarmed.", TextWrapping = TextWrapping.Wrap)
+        SelectableTextBlock(
+            Text = "Connect to view cameras. Wheels stay disarmed.",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = Thickness(0., 0., 0., 6.)
+        )
+
+    let cameraGrid = Grid()
+    let mutable tileLayout: CameraTileLayout option = None
 
     let tiles =
         CameraSlot.all
         |> List.map (fun slot ->
-            let image =
-                Image(Height = (if slot = Head then 200.0 else 120.0), Stretch = Stretch.Uniform)
+            let image = Image(Stretch = Stretch.Uniform, ClipToBounds = true)
 
-            let title = TextBlock(Text = CameraSlot.label slot, FontSize = 17.0)
+            let title = TextBlock(Text = CameraSlot.label slot, FontSize = 12.0)
 
             let status =
                 SelectableTextBlock(Text = "OFFLINE", FontSize = 12.0, TextWrapping = TextWrapping.Wrap)
 
-            let stack = StackPanel(Spacing = 6.0)
+            let stack = Grid(RowDefinitions = RowDefinitions("Auto,*,Auto"))
+            Grid.SetRow(image, 1)
+            Grid.SetRow(status, 2)
+            title.Margin <- Thickness(0., 0., 0., 4.)
+            status.Margin <- Thickness(0., 4., 0., 0.)
             stack.Children.Add title
             stack.Children.Add image
             stack.Children.Add status
@@ -41,7 +76,8 @@ type CameraPanel(video: VideoRuntime) as this =
             let border =
                 Border(
                     Child = stack,
-                    Padding = Thickness 12.0,
+                    Padding = Thickness 6.0,
+                    Margin = Thickness 3.0,
                     CornerRadius = CornerRadius 10.0,
                     Background = SolidColorBrush(Color.Parse "#141E2C")
                 )
@@ -50,7 +86,7 @@ type CameraPanel(video: VideoRuntime) as this =
         |> Map.ofList
 
     let targetPicked = Event<NavigationTarget>()
-    let selectionImage = Image(Height = 200., Stretch = Stretch.Uniform)
+    let selectionImage = Image(MaxHeight = 200., Stretch = Stretch.Uniform)
 
     let selectionText =
         TextBlock(Text = "Selected navigation observation", TextWrapping = TextWrapping.Wrap)
@@ -58,12 +94,68 @@ type CameraPanel(video: VideoRuntime) as this =
     let mutable selected: NavigationTarget option = None
     let mutable selectionBitmap: Bitmap option = None
     let mutable presented: Map<CameraSlot, CameraFrame> = Map.empty
-    let mutable decoding: Task option = None
-    let mutable shown: Map<CameraSlot, Guid * int64 * Bitmap> = Map.empty
+    let decodedGate = obj ()
+    let mutable decodedFrames: Map<CameraSlot, DecodedCameraFrame> = Map.empty
+    let decoderCancellation = new CancellationTokenSource()
+    let decoderToken = decoderCancellation.Token
+    let mutable shown: Map<CameraSlot, Guid * int64 * WriteableBitmap> = Map.empty
     let mutable state = VideoStopped
+    let mutable stopped = false
+    let diagnostics = Environment.GetEnvironmentVariable "AXOL_VIDEO_DIAGNOSTICS" = "1"
+    let mutable presentedFrames = 0L
 
-    let clear slot =
+    let arrangeTiles () =
+        let ratio = cameraGrid.Bounds.Width / max 1. cameraGrid.Bounds.Height
+
+        let layout =
+            if ratio >= 3.2 then CamerasInRow
+            elif ratio >= 1.6 then HeadBesideWrists
+            else HeadAboveWrists
+
+        if tileLayout <> Some layout then
+            tileLayout <- Some layout
+
+            let columns, rows =
+                match layout with
+                | HeadAboveWrists -> "*,*", "2*,*"
+                | HeadBesideWrists -> "2*,*", "*,*"
+                | CamerasInRow -> "*,*,*", "*"
+
+            cameraGrid.ColumnDefinitions <- ColumnDefinitions columns
+            cameraGrid.RowDefinitions <- RowDefinitions rows
+
+            for slot in CameraSlot.all do
+                let _, _, border = tiles[slot]
+
+                let row, column, rowSpan, columnSpan =
+                    match layout, slot with
+                    | HeadAboveWrists, Head -> 0, 0, 1, 2
+                    | HeadAboveWrists, LeftWrist -> 1, 0, 1, 1
+                    | HeadAboveWrists, RightWrist -> 1, 1, 1, 1
+                    | HeadBesideWrists, Head -> 0, 0, 2, 1
+                    | HeadBesideWrists, LeftWrist -> 0, 1, 1, 1
+                    | HeadBesideWrists, RightWrist -> 1, 1, 1, 1
+                    | CamerasInRow, Head -> 0, 0, 1, 1
+                    | CamerasInRow, LeftWrist -> 0, 1, 1, 1
+                    | CamerasInRow, RightWrist -> 0, 2, 1, 1
+
+                Grid.SetRow(border, row)
+                Grid.SetColumn(border, column)
+                Grid.SetRowSpan(border, rowSpan)
+                Grid.SetColumnSpan(border, columnSpan)
+
+    let clear slot reason =
         let image, _, _ = tiles[slot]
+
+        if diagnostics && not (isNull image.Source) then
+            let age =
+                shown
+                |> Map.tryFind slot
+                |> Option.map (fun (_, at, _) -> Stopwatch.GetElapsedTime(at).TotalMilliseconds)
+                |> Option.defaultValue -1.
+
+            eprintfn "Camera %A cleared: %A; age %.0fms" slot reason age
+
         image.Source <- null
         presented <- Map.remove slot presented
 
@@ -106,82 +198,172 @@ type CameraPanel(video: VideoRuntime) as this =
 
                     status.Text <- $"{condition} · {feed.Serial}\n{feed.Detail}"
 
-                    if feed.Condition <> LiveCamera || not fresh then
-                        clear slot
+                    if feed.Condition <> LiveCamera then
+                        clear slot (FeedUnavailable feed.Condition)
+                    elif not fresh then
+                        clear slot FrameExpired
                 | None ->
                     status.Text <- "WAITING"
-                    clear slot
+                    clear slot (StreamUnavailable state)
             | _ ->
                 status.Text <- "OFFLINE"
-                clear slot
+                clear slot (StreamUnavailable state)
+
+    let release (decoded: DecodedCameraFrame) =
+        ArrayPool<byte>.Shared.Return(decoded.Pixels, clearArray = true)
+
+    let decode frame =
+        try
+            use stream = new MemoryStream(frame.Jpeg, false)
+            use bitmap = new Bitmap(stream)
+
+            if bitmap.PixelSize <> PixelSize(frame.Width, frame.Height) then
+                None
+            else
+                let stride = frame.Width * 4
+                let length = stride * frame.Height
+                let pixels = ArrayPool<byte>.Shared.Rent length
+
+                try
+                    let pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned)
+
+                    try
+                        use buffer =
+                            new LockedFramebuffer(
+                                pinned.AddrOfPinnedObject(),
+                                bitmap.PixelSize,
+                                stride,
+                                Vector(96., 96.),
+                                PixelFormat.Bgra8888,
+                                Action ignore
+                            )
+
+                        bitmap.CopyPixels(buffer, AlphaFormat.Opaque)
+
+                        Some
+                            { Frame = frame
+                              Pixels = pixels
+                              Length = length }
+                    finally
+                        pinned.Free()
+                with _ ->
+                    ArrayPool<byte>.Shared.Return(pixels, clearArray = true)
+                    None
+        with _ ->
+            None
+
+    // The decoder never posts frames to the UI dispatcher. It independently
+    // replaces one pending pixel buffer per camera, even while the UI is busy.
+    let decoder =
+        Task.Run(
+            Func<Task>(fun () ->
+                task {
+                    try
+                        while not decoderToken.IsCancellationRequested do
+                            for _, frame in video.TakeFrames() |> Map.toList do
+                                if VideoProtocol.isFresh frame then
+                                    match decode frame with
+                                    | None -> ()
+                                    | Some decoded ->
+                                        lock decodedGate (fun () ->
+                                            if decoderToken.IsCancellationRequested then
+                                                release decoded
+                                            else
+                                                decodedFrames |> Map.tryFind frame.Slot |> Option.iter release
+                                                decodedFrames <- Map.add frame.Slot decoded decodedFrames)
+
+                            do! Task.Delay(30, decoderToken)
+                    with :? OperationCanceledException when decoderToken.IsCancellationRequested ->
+                        ()
+                }
+                :> Task)
+        )
 
     let refreshFrames () =
-        presentState ()
+        let generation, current = video.Snapshot
+        state <- if stopped then VideoStopped else current
 
-        if decoding |> Option.forall _.IsCompleted then
-            let frames =
-                video.TakeFrames()
-                |> Map.toList
-                |> List.map snd
-                |> List.filter VideoProtocol.isFresh
+        let images =
+            lock decodedGate (fun () ->
+                let latest = decodedFrames |> Map.toList |> List.map snd
+                decodedFrames <- Map.empty
+                latest)
 
-            if not frames.IsEmpty then
-                let pending =
-                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        try
+            for slot, (session, _, _) in Map.toList shown do
+                if generation <> Some session then
+                    clear slot SessionReplaced
 
-                decoding <- Some pending.Task
+            for decoded in images do
+                let frame = decoded.Frame
 
-                Task.Run(
-                    Action(fun () ->
-                        let images =
-                            frames
-                            |> List.choose (fun frame ->
-                                try
-                                    use stream = new MemoryStream(frame.Jpeg, false)
-                                    let bitmap = new Bitmap(stream)
+                if not stopped && generation = Some frame.Session && VideoProtocol.isFresh frame then
+                    let image, _, _ = tiles[frame.Slot]
 
-                                    if
-                                        bitmap.PixelSize.Width <> frame.Width
-                                        || bitmap.PixelSize.Height <> frame.Height
-                                    then
-                                        bitmap.Dispose()
-                                        None
-                                    else
-                                        Some(frame, bitmap)
-                                with _ ->
-                                    None)
+                    let bitmap =
+                        match Map.tryFind frame.Slot shown with
+                        | Some(_, _, current) when current.PixelSize = PixelSize(frame.Width, frame.Height) -> current
+                        | previous ->
+                            let next =
+                                new WriteableBitmap(
+                                    PixelSize(frame.Width, frame.Height),
+                                    Vector(96., 96.),
+                                    PixelFormat.Bgra8888,
+                                    AlphaFormat.Opaque
+                                )
 
-                        Dispatcher.UIThread.Post(
-                            Action(fun () ->
-                                try
-                                    let generation, _ = video.Snapshot
+                            image.Source <- next
+                            previous |> Option.iter (fun (_, _, old) -> old.Dispose())
+                            next
 
-                                    for frame, bitmap in images do
-                                        if generation = Some frame.Session && VideoProtocol.isFresh frame then
-                                            clear frame.Slot
-                                            let image, _, _ = tiles[frame.Slot]
-                                            image.Source <- bitmap
-                                            presented <- Map.add frame.Slot frame presented
+                    let stride = frame.Width * 4
 
-                                            shown <-
-                                                Map.add frame.Slot (frame.Session, frame.ReceivedAt, bitmap) shown
-                                        else
-                                            bitmap.Dispose()
+                    do
+                        use buffer = bitmap.Lock()
 
-                                    presentState ()
-                                finally
-                                    pending.TrySetResult() |> ignore)
-                        ))
-                )
-                |> ignore
+                        if buffer.RowBytes = stride then
+                            Marshal.Copy(decoded.Pixels, 0, buffer.Address, decoded.Length)
+                        else
+                            for row in 0 .. frame.Height - 1 do
+                                Marshal.Copy(
+                                    decoded.Pixels,
+                                    row * stride,
+                                    IntPtr.Add(buffer.Address, row * buffer.RowBytes),
+                                    stride
+                                )
+
+                    image.InvalidateVisual()
+                    presentedFrames <- presentedFrames + 1L
+                    presented <- Map.add frame.Slot frame presented
+                    shown <- Map.add frame.Slot (frame.Session, frame.ReceivedAt, bitmap) shown
+
+            // Apply fresh decoded frames before deciding whether a displayed
+            // image expired. A delayed UI tick must not flash an old frame clear.
+            presentState ()
+        finally
+            images |> List.iter release
 
     do
+        Grid.SetRow(summary, 1)
+        Grid.SetRow(cameraGrid, 2)
+        Grid.SetRow(selectionText, 3)
+        Grid.SetRow(selectionImage, 4)
         this.Children.Add heading
         this.Children.Add summary
 
         for slot in CameraSlot.all do
             let _, _, border = tiles[slot]
-            this.Children.Add border
+            cameraGrid.Children.Add border
+
+        arrangeTiles ()
+
+        cameraGrid.PropertyChanged.Add(fun change ->
+            if change.Property.Name = "Bounds" then
+                arrangeTiles ())
+
+        this.Children.Add cameraGrid
+        selectionText.IsVisible <- false
+        selectionImage.IsVisible <- false
 
         this.Children.Add selectionText
         this.Children.Add selectionImage
@@ -216,6 +398,8 @@ type CameraPanel(video: VideoRuntime) as this =
     member _.ShowSelection(target: NavigationTarget option) =
         if selected <> target then
             selected <- target
+            selectionText.IsVisible <- target.IsSome
+            selectionImage.IsVisible <- target.IsSome
             selectionImage.Source <- null
             selectionBitmap |> Option.iter _.Dispose()
             selectionBitmap <- None
@@ -233,13 +417,31 @@ type CameraPanel(video: VideoRuntime) as this =
 
     member _.RefreshFrames() = refreshFrames ()
 
+    member _.PresentedFrameCount: int64 = presentedFrames
+
     member _.Update value =
-        if state <> value then
+        if not stopped && state <> value then
             state <- value
             presentState ()
 
     member _.Stop() =
-        timer.Stop()
-        this.ShowSelection None
-        state <- VideoStopped
-        presentState ()
+        if not stopped then
+            stopped <- true
+            timer.Stop()
+            decoderCancellation.Cancel()
+
+            lock decodedGate (fun () ->
+                decodedFrames |> Map.iter (fun _ frame -> release frame)
+                decodedFrames <- Map.empty)
+
+            decoder.ContinueWith(fun (finished: Task) ->
+                finished.Exception
+                |> Option.ofObj
+                |> Option.iter (fun error -> eprintfn "Camera decoder failed: %s" error.Message)
+
+                decoderCancellation.Dispose())
+            |> ignore
+
+            this.ShowSelection None
+            state <- VideoStopped
+            presentState ()

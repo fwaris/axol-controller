@@ -4,7 +4,7 @@ This suite benchmarks the production `FsIK` library. It never opens a
 robot connection or imports a motor driver. BenchmarkDotNet 0.15.8 supplies process
 isolation, warmups, timing statistics, and managed allocation/GC measurements.
 
-Run from `D:\s\repos\axol-controller` with the .NET 10 SDK:
+Run from `D:\s\ChatGPT\axol setup` with the .NET 10 SDK:
 
 ```powershell
 dotnet run --project benchmarks/Axol.Ik.Benchmarks -c Release -- --evaluate artifacts/ik-benchmarks/latest/correctness

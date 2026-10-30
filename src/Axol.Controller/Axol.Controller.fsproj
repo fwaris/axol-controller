@@ -1,13 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup>
+  <PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><ApplicationIcon>Assets/axol.ico</ApplicationIcon></PropertyGroup>
+  <ItemGroup><AvaloniaResource Include="Assets/axol.ico" /></ItemGroup>
   <ItemGroup>
-    <Compile Include="ControllerState.fs" />
+    <Compile Include="ControllerState.fs" /><Compile Include="TaskState.fs" />
     <Compile Include="PolicyView.fs" />
     <Compile Include="ArmView.fs" />
     <Compile Include="NavigationView.fs" />
     <Compile Include="CameraPanel.fs" />
     <Compile Include="ControllerView.fs" />
-    <Compile Include="Program.fs" />
+    <Compile Include="MotionCanvas.fs" /><Compile Include="WorkspaceView.fs" /><Compile Include="AppIcon.fs" /><Compile Include="WorkspaceTray.fs" /><Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" /><PackageReference Include="Avalonia.Desktop" />

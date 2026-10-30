@@ -59,7 +59,9 @@ module ControllerView =
                         [ TextBox.text value
                           TextBox.isEnabled enabled
                           TextBox.passwordChar (if password then '●' else Char.MinValue)
-                          TextBox.onTextChanged changed ] ] ]
+                          TextBox.onTextChanged (fun text ->
+                              if text <> value then
+                                  changed text) ] ] ]
 
     let view model dispatch (cameras: Control) =
         let robot = model.Runtime.Robot
@@ -272,3 +274,65 @@ module ControllerView =
               Grid.children
                   [ ContentControl.create [ Grid.column 0; ContentControl.content controls ]
                     ContentControl.create [ Grid.column 1; ContentControl.content cameras ] ] ]
+
+    let connectionSettings (model: Model) dispatch =
+        let settings = model.Settings
+        let offline = model.Session.Stage = Offline
+
+        let settingsFields =
+            [ label "CONNECTION SETTINGS" accent 14.0
+              field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
+              field
+                  "User ID · existing Axol Linux username"
+                  settings.Username
+                  offline
+                  false
+                  (UsernameChanged >> dispatch)
+              field "SSH password" model.Secrets.Password offline true (PasswordChanged >> dispatch)
+              CheckBox.create
+                  [ CheckBox.content "Use SSH password for sudo"
+                    CheckBox.isChecked settings.SameSudoPassword
+                    CheckBox.isEnabled offline
+                    CheckBox.onIsCheckedChanged (fun args ->
+                        match args.Source with
+                        | :? CheckBox as box ->
+                            dispatch (UseSshPasswordForSudoChanged(box.IsChecked.GetValueOrDefault()))
+                        | _ -> ()) ]
+              if not settings.SameSudoPassword then
+                  field "sudo password" model.Secrets.SudoPassword offline true (SudoPasswordChanged >> dispatch)
+              CheckBox.create
+                  [ CheckBox.content "Remember password in Windows Credential Manager"
+                    CheckBox.isChecked settings.RememberPassword
+                    CheckBox.isEnabled offline
+                    CheckBox.onIsCheckedChanged (fun args ->
+                        match args.Source with
+                        | :? CheckBox as box -> dispatch (RememberPasswordChanged(box.IsChecked.GetValueOrDefault()))
+                        | _ -> ()) ]
+              label
+                  $"SSH {settings.SshPort} · local port {settings.LocalPort} → Axol loopback {settings.RemotePort}"
+                  muted
+                  12.0
+              if settings.HostKey <> "" then
+                  label ("Trusted SSH key: " + settings.HostKey) muted 11.0
+              match model.Session.HostKey with
+              | Some challenge ->
+                  label
+                      (if challenge.Changed then
+                           "SSH HOST KEY CHANGED. Verify this fingerprint on Axol before trusting it."
+                       else
+                           "First connection: verify this SSH fingerprint on Axol before trusting it.")
+                      (brush "#FFC77B")
+                      13.0
+
+                  label challenge.Fingerprint text 13.0
+
+                  label
+                      "On Axol: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 (use the matching host key if another algorithm is selected)."
+                      muted
+                      12.0
+
+                  button "Trust this SSH host" offline TrustHostKey dispatch
+              | None -> ()
+              button "Save settings" offline SaveSettings dispatch ]
+
+        StackPanel.create [ StackPanel.spacing 10.; StackPanel.children settingsFields ] :> IView
