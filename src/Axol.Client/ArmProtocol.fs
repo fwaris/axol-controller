@@ -184,6 +184,11 @@ module ArmProtocol =
 
         let kind =
             match command with
+            | TaskCommand(operation, _) ->
+                if not (operation.StartsWith("task_", StringComparison.Ordinal)) then
+                    invalidArg "operation" "Unknown task command"
+
+                operation
             | PolicyCommand operation ->
                 match operation with
                 | InitializePolicy -> "policy_initialize"
@@ -205,6 +210,17 @@ module ArmProtocol =
         writer.WriteString("kind", kind)
 
         match command with
+        | TaskCommand(_, payload) ->
+            use document = JsonDocument.Parse payload
+
+            for property in document.RootElement.EnumerateObject() do
+                if
+                    set [ "version"; "generation"; "epoch"; "sequence"; "kind"; "can_move"; "age_ms" ]
+                    |> Set.contains property.Name
+                then
+                    invalidArg "payload" "Reserved transport field"
+
+                property.WriteTo writer
         | PolicyCommand operation ->
             match operation with
             | InitializePolicy -> ()
@@ -261,6 +277,7 @@ module ArmProtocol =
             | _ -> command
 
         match actionCommand with
+        | TaskCommand _
         | PolicyCommand(ExecutePolicySegment _)
         | StartArmPlan _
         | ArmPulse ->

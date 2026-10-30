@@ -237,6 +237,10 @@ type ArmRuntime() =
                             )
 
                             state
+                        | ArmOnline(job, value, Some(TaskCommand("task_pulse", _)), authority),
+                          TryQueueArmCommand(command, reply) ->
+                            reply.Reply(Ok())
+                            ArmOnline(job, value, Some command, authority)
                         | ArmOnline(_, _, Some _, _), TryQueueArmCommand(_, reply) ->
                             reply.Reply(Error "Another arm command is pending. Wait for its status, then try again.")
                             state

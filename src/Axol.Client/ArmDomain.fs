@@ -204,6 +204,7 @@ type FsIKChecks =
     | FullChecks
 
 type ArmCommand =
+    | TaskCommand of operation: string * payload: string
     | PolicyCommand of PolicyArmCommand
     | EnableArmJoints
     | EnterNavigationHold of SavedArmPose

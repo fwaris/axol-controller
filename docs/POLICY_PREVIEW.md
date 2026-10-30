@@ -1,4 +1,6 @@
-# Simulator-first fine-tuned policy
+# Legacy simulator-first policy protocol
+
+The desktop now uses the [Task workspace](TASK_WORKSPACE.md), with embedded preview, complete trajectory review and optional continuous execution. This document describes the retained legacy half-second protocol and its original commissioning procedure.
 
 The Windows app has a **FINE-TUNED COSMOS** panel. Each cycle is:
 

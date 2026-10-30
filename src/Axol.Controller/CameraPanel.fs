@@ -13,11 +13,11 @@ open Axol.Client
 
 /// Framework boundary: images update outside Elmish, with one pending decode batch.
 type CameraPanel(video: VideoRuntime) as this =
-    inherit StackPanel(Spacing = 12.0, Margin = Thickness(0.0, 28.0, 24.0, 24.0))
+    inherit StackPanel(Spacing = 6.0, Margin = Thickness(0.0))
     let timer = DispatcherTimer(Interval = TimeSpan.FromMilliseconds 100.0)
 
     let heading =
-        TextBlock(Text = "CAMERA PREVIEWS", FontSize = 16.0, Foreground = SolidColorBrush(Color.Parse "#55D6BE"))
+        TextBlock(Text = "LIVE CAMERAS", FontSize = 16.0, Foreground = SolidColorBrush(Color.Parse "#55D6BE"))
 
     let summary =
         SelectableTextBlock(Text = "Connect to view cameras. Wheels stay disarmed.", TextWrapping = TextWrapping.Wrap)
@@ -26,9 +26,9 @@ type CameraPanel(video: VideoRuntime) as this =
         CameraSlot.all
         |> List.map (fun slot ->
             let image =
-                Image(Height = (if slot = Head then 200.0 else 120.0), Stretch = Stretch.Uniform)
+                Image(Height = (if slot = Head then 130.0 else 85.0), Stretch = Stretch.Uniform)
 
-            let title = TextBlock(Text = CameraSlot.label slot, FontSize = 17.0)
+            let title = TextBlock(Text = CameraSlot.label slot, FontSize = 12.0)
 
             let status =
                 SelectableTextBlock(Text = "OFFLINE", FontSize = 12.0, TextWrapping = TextWrapping.Wrap)
@@ -41,7 +41,7 @@ type CameraPanel(video: VideoRuntime) as this =
             let border =
                 Border(
                     Child = stack,
-                    Padding = Thickness 12.0,
+                    Padding = Thickness 6.0,
                     CornerRadius = CornerRadius 10.0,
                     Background = SolidColorBrush(Color.Parse "#141E2C")
                 )
@@ -179,9 +179,22 @@ type CameraPanel(video: VideoRuntime) as this =
         this.Children.Add heading
         this.Children.Add summary
 
+        let grid =
+            Grid(ColumnDefinitions = ColumnDefinitions("*,*"), RowDefinitions = RowDefinitions("Auto,Auto"))
+
         for slot in CameraSlot.all do
             let _, _, border = tiles[slot]
-            this.Children.Add border
+            Grid.SetRow(border, if slot = Head then 0 else 1)
+            Grid.SetColumn(border, if slot = RightWrist then 1 else 0)
+
+            if slot = Head then
+                Grid.SetColumnSpan(border, 2)
+
+            grid.Children.Add border
+
+        this.Children.Add grid
+        selectionText.IsVisible <- false
+        selectionImage.IsVisible <- false
 
         this.Children.Add selectionText
         this.Children.Add selectionImage
@@ -216,6 +229,8 @@ type CameraPanel(video: VideoRuntime) as this =
     member _.ShowSelection(target: NavigationTarget option) =
         if selected <> target then
             selected <- target
+            selectionText.IsVisible <- target.IsSome
+            selectionImage.IsVisible <- target.IsSome
             selectionImage.Source <- null
             selectionBitmap |> Option.iter _.Dispose()
             selectionBitmap <- None

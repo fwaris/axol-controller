@@ -34,14 +34,17 @@ module PolicyClient =
             return Encoding.UTF8.GetString(stream.ToArray())
         }
 
-    let capture (access: CameraAccess option) simulation =
+    let captureWithCancellation (access: CameraAccess option) simulation cancellationToken =
         task {
             try
                 let access =
                     access
                     |> Option.defaultWith (fun () -> failwith "Connect camera previews first.")
 
-                use budget = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                use budget =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellationToken: CancellationToken)
+
+                budget.CancelAfter(TimeSpan.FromSeconds 8.)
                 use socket = new ClientWebSocket()
                 let endpoint = UriBuilder(access.Endpoint)
                 endpoint.Path <- "/policy"
@@ -84,6 +87,9 @@ module PolicyClient =
                 return Error error.Message
         }
 
+    let capture access simulation =
+        captureWithCancellation access simulation CancellationToken.None
+
     let cameraMetadata raw =
         use document = JsonDocument.Parse(raw: string)
 
@@ -94,7 +100,7 @@ module PolicyClient =
                sequence = c.GetProperty("sequence").GetInt64() |})
         |> JsonSerializer.Serialize
 
-    let predict endpoint taskText observation cameras =
+    let predictWithCancellation endpoint taskText observation cameras (cancellationToken: CancellationToken) =
         task {
             try
                 let uri = Uri(endpoint)
@@ -134,8 +140,8 @@ module PolicyClient =
                         "application/json"
                     )
 
-                let! response = http.PostAsync(endpoint.TrimEnd('/') + "/predict", content)
-                let! raw = response.Content.ReadAsStringAsync()
+                let! response = http.PostAsync(endpoint.TrimEnd('/') + "/predict", content, cancellationToken)
+                let! raw = response.Content.ReadAsStringAsync(cancellationToken)
 
                 if not response.IsSuccessStatusCode then
                     failwith ("Policy inference refused: " + raw.Substring(0, min 800 raw.Length))
@@ -167,6 +173,9 @@ module PolicyClient =
             with error ->
                 return Error error.Message
         }
+
+    let predict endpoint taskText observation cameras =
+        predictWithCancellation endpoint taskText observation cameras CancellationToken.None
 
 /// Local visualization resources only. There is no robot SDK or motor endpoint here.
 module PolicyPreview =

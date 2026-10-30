@@ -334,6 +334,13 @@ module ViewTests =
 
                     MainWindow(
                         settingsRepository = repository,
+                        taskWorkspacePath =
+                            Path.Combine(
+                                Path.GetTempPath(),
+                                "Axol.Tests",
+                                System.Guid.NewGuid().ToString(),
+                                "tasks.json"
+                            ),
                         armWorkspace = workspace,
                         armChat = chat,
                         driveKeysReleased = (fun () -> true)
@@ -387,11 +394,20 @@ module ViewTests =
                 window.Show()
                 Dispatcher.UIThread.RunJobs()
 
+                let manualTab =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? Button as button when button.Name = "ManualTab" -> Some button
+                        | _ -> None)
+
+                manualTab.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                Dispatcher.UIThread.RunJobs()
+
                 for cycle in 1..3 do
                     Assert.True((button "Connect").IsEnabled)
                     (button "Connect").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                    waitFor "Simulated session did not connect disarmed" (fun () -> label "CONNECTED · DISARMED")
-                    Assert.False((button "Connect").IsEnabled)
+                    waitFor "Simulated session did not connect disarmed" (fun () -> label "● Connected   ")
+                    Assert.True((button "Disconnect").IsEnabled)
 
                     if cycle = 1 then
                         let clearance =
@@ -411,7 +427,7 @@ module ViewTests =
                             .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         waitFor "Arms did not enable holding" (fun () -> (button "Stop / Hold Arms").IsEnabled)
-                        Assert.False((button "Arm").IsEnabled)
+                        Assert.False((button "Arm wheels").IsEnabled)
 
                         let request =
                             window.GetVisualDescendants()
@@ -604,9 +620,15 @@ module ViewTests =
                             (images () |> List.filter (fun image -> not (isNull image.Source))).Length = 3)
 
                     (button "Disconnect").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                    waitFor "Connect remained disabled after disconnect" (fun () -> (button "Connect").IsEnabled)
+
+                    waitFor "Connect remained disabled after disconnect" (fun () ->
+                        window.GetVisualDescendants()
+                        |> Seq.exists (function
+                            | :? Button as b -> string b.Content = "Connect" && b.IsEnabled
+                            | _ -> false))
+
                     Assert.True(label "OFFLINE")
-                    Assert.False((button "Arm").IsEnabled)
+                    Assert.False((button "Arm wheels").IsEnabled)
                     Assert.True(images () |> List.forall (fun image -> isNull image.Source))
             finally
                 window.Close()
@@ -789,6 +811,7 @@ module ViewTests =
             .SetupWithoutStarting()
         |> ignore
 
+        TaskUiTests.renderStates ()
         assertArmPanelSettles ()
         assertRobotModeSwitch ()
         assertNavigationApprovalSurvivesRender ()
@@ -810,7 +833,16 @@ module ViewTests =
             LoginSecrets("", "")
         )
 
-        let window = MainWindow(repository)
+        let window =
+            MainWindow(
+                repository,
+                taskWorkspacePath =
+                    Path.Combine(
+                        Path.GetDirectoryName(settingsPath) |> Option.ofObj |> Option.defaultValue "",
+                        "tasks.json"
+                    )
+            )
+
         window.Show()
         Dispatcher.UIThread.RunJobs()
 
@@ -840,6 +872,15 @@ module ViewTests =
                     | _ -> false)
             )
 
+        let setup =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as button when button.Name = "SetupTab" -> Some button
+                | _ -> None)
+
+        setup.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+        Dispatcher.UIThread.RunJobs()
+
         Assert.True(
             window.GetVisualDescendants()
             |> Seq.exists (function
@@ -862,10 +903,12 @@ module ViewTests =
         errorDetails.SelectAll()
         Assert.Equal(errorDetails.Text, errorDetails.SelectedText)
 
+        Dispatcher.UIThread.RunJobs()
+
         let copyErrors =
             window.GetVisualDescendants()
             |> Seq.pick (function
-                | :? Button as button when string button.Content = "Copy errors" -> Some button
+                | :? Button as button when button.Name = "CopyConnectionErrors" -> Some button
                 | _ -> None)
 
         copyErrors.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
@@ -887,6 +930,16 @@ module ViewTests =
 
         Assert.True(copied, "Copy errors must put the complete error text on the clipboard")
         Assert.Equal(errorDetails.Text, errorDetails.SelectedText)
+        window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None)
+        window.KeyReleaseQwerty(PhysicalKey.Escape, RawInputModifiers.None)
+        Dispatcher.UIThread.RunJobs()
+
+        Assert.True(
+            window.GetVisualDescendants()
+            |> Seq.exists (function
+                | :? TextBlock as text -> text.Text = "Hold unconfirmed"
+                | _ -> false)
+        )
 
         AvaloniaHeadlessPlatform.ForceRenderTimerTick()
 

@@ -11,3 +11,5 @@ TestResults/
 *.log
 
 examples/box-lift/*motion.json
+
+.fake

@@ -1,6 +1,6 @@
 # Axol controller
 
-Standalone F#/.NET 10 Windows desktop controller for supervised Jelly base motion and arm pose holding without VR. Uses Avalonia.FuncUI/Elmish.
+F#/.NET 10 Windows desktop task workspace for Axol, built with Avalonia.FuncUI/Elmish. Chat-style task cards support reviewed inference, continuous execution, local visual completion and persistent Freeze / saved-pose Return controls. See [Task workspace](docs/TASK_WORKSPACE.md) for setup and operation.
 
 ```text
 Avalonia keyboard/UI -> F# runtime -> loopback SSH forward over Tailscale
@@ -21,7 +21,7 @@ dotnet build Axol.slnx -c Release
 .\scripts\Start-Controller.ps1
 ```
 
-Open **Settings**, enter the Tailscale host (`axol`), existing Linux **User ID**, and **SSH password**. Leave **Use SSH password for sudo** checked when both passwords are the same; otherwise enter the separate sudo password. **Save settings** saves preferences and, when Remember is checked, stores the passwords in Windows Credential Manager under a host/user-specific target. `%LOCALAPPDATA%\Axol.Controller\settings.json` contains no passwords. Unchecking Remember and saving removes the saved credential for that host/user; the password stays available only for this app session.
+Open **Setup**, enter the Tailscale host (`axol`), existing Linux **User ID**, and **SSH password**. Leave **Use SSH password for sudo** checked when both passwords are the same; otherwise enter the separate sudo password. **Save settings** saves preferences and, when Remember is checked, stores the passwords in Windows Credential Manager under a host/user-specific target. `%LOCALAPPDATA%\Axol.Controller\settings.json` contains no passwords. Unchecking Remember and saving removes the saved credential for that host/user; the password stays available only for this app session.
 
 Click **Connect**. On first connection, the app refuses authentication until you verify and explicitly trust the displayed SHA256 SSH host fingerprint. A changed host key is also refused. You can verify the matching key on Axol with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` (or the matching host key file if another algorithm was selected). Then click **Trust this SSH host**, followed by **Connect** again.
 

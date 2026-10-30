@@ -53,6 +53,7 @@ type Model =
       Runtime: RuntimeSnapshot
       Video: VideoState
       Policy: PolicyTrial
+      Workspace: TaskWorkspace
       Arms: ArmSnapshot
       ArmWorkspace: ArmWorkspaceState
       ArmText: string
@@ -70,6 +71,7 @@ type Model =
     member this.Simulation = this.Mode.IsSimulation
 
 type Msg =
+    | Work of WorkspaceMessage
     | PolicyInitialize
     | PolicyObserve
     | PolicyTaskChanged of string
@@ -454,6 +456,7 @@ module ControllerState =
           Runtime = RuntimeSnapshot.offline
           Video = VideoStopped
           Policy = PolicyTrial.empty
+          Workspace = TaskWorkspace.empty
           Arms = ArmsOffline "Connect to read measured arm positions"
           ArmWorkspace =
             { Chat = ArmChatSettings.defaults
@@ -611,6 +614,7 @@ module ControllerState =
 
     let rec updateCore message (model: Model) : Model * ControllerEffect list =
         match message with
+        | Work _ -> model, []
         | CaptureNavigationPose ->
             match model.Arms.Telemetry with
             | Some arm when
@@ -1318,7 +1322,7 @@ module ControllerState =
             effects
         | InputRejected error
         | ActionFinished(Error error) -> { model with Error = Some error }, []
-        | ActionFinished(Ok()) -> { model with Error = None }, []
+        | ActionFinished(Ok()) -> model, []
         | Connect when model.Session.Stage = Offline ->
             let valid =
                 if model.Simulation then
