@@ -47,7 +47,7 @@ module private ArmWire =
 
                 stream.Write(buffer, 0, result.Count)
 
-                if stream.Length > 65536L then
+                if stream.Length > 1024L * 1024L then
                     raise (IOException "Arm reply exceeded bounds.")
 
                 finished <- result.EndOfMessage
@@ -61,6 +61,7 @@ module private ArmWire =
 type ArmRuntime() =
     let changed = Event<ArmSnapshot>()
     let statusChanged = Event<ArmTelemetry>()
+    let policyReceived = Event<ArmTelemetry * string>()
 
     let snapshot =
         function
@@ -131,6 +132,7 @@ type ArmRuntime() =
                                         let timeout =
                                             match state.Phase, command with
                                             | MovingArms, _
+                                            | _, PolicyCommand(ExecutePolicySegment _)
                                             | _, StartArmPlan _
                                             | _, ArmPulse -> TimeSpan.FromMilliseconds 750.0
                                             | _ -> TimeSpan.FromSeconds 3.0
@@ -166,6 +168,10 @@ type ArmRuntime() =
                                             raise (IOException "Stale or reordered arm acknowledgement.")
 
                                         inbox.Post(ArmFeedback(job.Id, reply.Status, reply.Error))
+
+                                        reply.Policy
+                                        |> Option.iter (fun raw -> policyReceived.Trigger(reply.Status, raw))
+
                                         do! Task.Delay(20, job.Cancellation.Token)
                             with
                             | :? OperationCanceledException when job.Cancellation.IsCancellationRequested -> ()
@@ -231,6 +237,10 @@ type ArmRuntime() =
                             )
 
                             state
+                        | ArmOnline(job, value, Some(TaskCommand("task_pulse", _)), authority),
+                          TryQueueArmCommand(command, reply) ->
+                            reply.Reply(Ok())
+                            ArmOnline(job, value, Some command, authority)
                         | ArmOnline(_, _, Some _, _), TryQueueArmCommand(_, reply) ->
                             reply.Reply(Error "Another arm command is pending. Wait for its status, then try again.")
                             state
@@ -322,6 +332,7 @@ type ArmRuntime() =
 
     member _.Changed = changed.Publish
     member _.StatusChanged = statusChanged.Publish
+    member _.PolicyReceived = policyReceived.Publish
     member _.Snapshot = agent.PostAndReply ReadArmSnapshot
 
     member _.Connect(access, simulation) =

@@ -10,7 +10,8 @@ type ArmReply =
       Sequence: int64
       Accepted: bool
       Error: string option
-      Status: ArmTelemetry }
+      Status: ArmTelemetry
+      Policy: string option }
 
 module ArmProtocol =
     exception private ArmConnectionRefused of string
@@ -147,6 +148,10 @@ module ArmProtocol =
                   Sequence = root.GetProperty("sequence").GetInt64()
                   Accepted = root.GetProperty("ok").GetBoolean()
                   Error = optionalText "error" root
+                  Policy =
+                    match root.TryGetProperty "policy" with
+                    | true, item when item.ValueKind = JsonValueKind.Object -> Some(item.GetRawText())
+                    | _ -> None
                   Status =
                     { Generation = generation
                       Epoch = epoch
@@ -179,6 +184,18 @@ module ArmProtocol =
 
         let kind =
             match command with
+            | TaskCommand(operation, _) ->
+                if not (operation.StartsWith("task_", StringComparison.Ordinal)) then
+                    invalidArg "operation" "Unknown task command"
+
+                operation
+            | PolicyCommand operation ->
+                match operation with
+                | InitializePolicy -> "policy_initialize"
+                | ObservePolicy _ -> "policy_observe"
+                | ReviewPolicy _ -> "policy_review"
+                | ConfirmPolicyPreview _ -> "policy_previewed"
+                | ExecutePolicySegment _ -> "start"
             | EnableArmJoints -> "enable"
             | EnterNavigationHold _ -> "navigation_hold"
             | ExitNavigationHold -> "exit_navigation"
@@ -193,6 +210,48 @@ module ArmProtocol =
         writer.WriteString("kind", kind)
 
         match command with
+        | TaskCommand(_, payload) ->
+            use document = JsonDocument.Parse payload
+
+            for property in document.RootElement.EnumerateObject() do
+                if
+                    set [ "version"; "generation"; "epoch"; "sequence"; "kind"; "can_move"; "age_ms" ]
+                    |> Set.contains property.Name
+                then
+                    invalidArg "payload" "Reserved transport field"
+
+                property.WriteTo writer
+        | PolicyCommand operation ->
+            match operation with
+            | InitializePolicy -> ()
+            | ObservePolicy cameras ->
+                writer.WritePropertyName "cameras"
+                writer.WriteRawValue(cameras, false)
+            | ReviewPolicy(id, task, state, actions, workspace) ->
+                writer.WriteString("observation_id", string id)
+                writer.WriteString("task", task)
+                writer.WritePropertyName "state"
+                JsonSerializer.Serialize(writer, state)
+                writer.WritePropertyName "actions"
+                JsonSerializer.Serialize(writer, actions)
+                writer.WritePropertyName "workspace"
+
+                JsonSerializer.Serialize(
+                    writer,
+                    {| height = workspace.Height
+                       near = workspace.Near
+                       far = workspace.Far
+                       right = workspace.Right
+                       left = workspace.Left |}
+                )
+            | ConfirmPolicyPreview(id, digest)
+            | ExecutePolicySegment(id, digest) ->
+                writer.WriteString("plan_id", string id)
+                writer.WriteString("digest", digest)
+
+                match operation with
+                | ExecutePolicySegment _ -> writer.WriteBoolean("scene_clear", true)
+                | _ -> ()
         | EnterNavigationHold pose ->
             writer.WriteString("pose_id", string pose.Id)
             writer.WriteString("model_id", pose.ModelId)
@@ -218,6 +277,8 @@ module ArmProtocol =
             | _ -> command
 
         match actionCommand with
+        | TaskCommand _
+        | PolicyCommand(ExecutePolicySegment _)
         | StartArmPlan _
         | ArmPulse ->
             let now = Stopwatch.GetTimestamp()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import asyncio
 import io
 import json
@@ -18,6 +19,7 @@ SLOTS = ("overhead", "left_arm", "right_arm")
 LABELS = {"overhead": "Head / downward stereo", "left_arm": "Left wrist", "right_arm": "Right wrist"}
 MAX_JPEG = 512 * 1024
 MAX_HEADER = 8192
+MAX_WORKER_HEADER = 8 * 1024 * 1024
 PREVIEW_WIDTH = 480
 PREVIEW_FPS = 5
 JPEG_QUALITY = 55
@@ -111,16 +113,43 @@ def worker(spec, simulate):
                     raise RuntimeError("JPEG encoding failed")
                 return encoded.tobytes(), resized.shape[1], resized.shape[0], max(0, (time.perf_counter()-received)*1000)
         write_worker(output, {"status": "ready", "length": 0})
+        def policy_images():
+            if simulate:
+                from PIL import Image
+                jpeg, _, _, _ = capture()
+                image = Image.open(io.BytesIO(jpeg)).convert("RGB").resize((960,600))
+                out = io.BytesIO(); image.save(out,format="PNG")
+                encoded = base64.b64encode(out.getvalue()).decode()
+                return ({"head_left":encoded,"head_right":encoded} if spec["slot"]=="overhead"
+                        else {("left_wrist" if spec["slot"]=="left_arm" else "right_wrist"):encoded})
+            selected = ({"head_left":camera.left_view,"head_right":camera.right_view} if spec["slot"]=="overhead" and stereo
+                        else {("left_wrist" if spec["slot"]=="left_arm" else "right_wrist"):view})
+            if spec["slot"]=="overhead" and not stereo:
+                raise ValueError("Policy requires the head stereo pair")
+            result = {}
+            for name, source in selected.items():
+                raw, _, received = source.read_latest_bgra_with_ts()
+                if raw.shape[:2]!=(600,960) or time.perf_counter()-received>.5:
+                    raise ValueError("Policy requires fresh native 960x600 camera frames")
+                ok, encoded = cv2.imencode(".png",raw[:,:,:3])
+                if not ok: raise ValueError("Policy PNG encoding failed")
+                result[name] = base64.b64encode(encoded).decode()
+            return result
         sequence = 0
         for line in sys.stdin.buffer:
-            if line != b"GET\n":
+            if line not in (b"GET\n", b"POLICY\n"):
                 break
             try:
                 jpeg, width, height, capture_age_ms = capture()
                 if len(jpeg) > MAX_JPEG:
                     raise RuntimeError("JPEG exceeds preview size limit")
                 sequence += 1
-                write_worker(output, dict(status="live", sequence=sequence, width=width, height=height, capture_age_ms=capture_age_ms, length=len(jpeg)), jpeg)
+                header = dict(status="live", sequence=sequence, width=width, height=height, capture_age_ms=capture_age_ms, length=len(jpeg))
+                if line == b"POLICY\n":
+                    began = time.monotonic()
+                    header["policy_images"] = policy_images()
+                    header["capture_age_ms"] += (time.monotonic()-began)*1000
+                write_worker(output, header, jpeg)
             except Exception as error:
                 write_worker(output, dict(status="fault", detail=str(error)[:200], length=0))
     except Exception as error:
@@ -135,6 +164,9 @@ class Capture:
     def __init__(self, spec, simulate, lock_fd):
         self.spec = spec
         self.latest = None
+        self.policy = None
+        self.policy_request = threading.Event()
+        self.policy_ready = threading.Event()
         self.status = spec["status"]
         self.detail = spec["detail"]
         self.started = time.monotonic()
@@ -149,8 +181,8 @@ class Capture:
             threading.Thread(target=self.pump, daemon=True).start()
 
     def read_packet(self):
-        line = self.process.stdout.readline(MAX_HEADER + 1)
-        if not line or len(line) > MAX_HEADER or not line.endswith(b"\n"):
+        line = self.process.stdout.readline(MAX_WORKER_HEADER + 1)
+        if not line or len(line) > MAX_WORKER_HEADER or not line.endswith(b"\n"):
             raise RuntimeError("Camera worker ended or returned an invalid header")
         header = json.loads(line)
         length = header["length"]
@@ -172,7 +204,9 @@ class Capture:
             if header["status"] != "ready":
                 raise RuntimeError(header.get("detail", "Camera startup failed"))
             while self.process.poll() is None:
-                self.process.stdin.write(b"GET\n")
+                want_policy = self.policy_request.is_set()
+                self.policy_request.clear()
+                self.process.stdin.write(b"POLICY\n" if want_policy else b"GET\n")
                 self.process.stdin.flush()
                 header, jpeg = self.read_packet()
                 if jpeg:
@@ -184,6 +218,11 @@ class Capture:
                         {'live': True, 'seen': captured, 'source_id': source, 'history': history})
                 else:
                     health.publish_snapshot('.camera-' + self.spec['slot'], {'live': False})
+                if want_policy:
+                    with self.gate:
+                        self.policy = ({"slot":self.spec["slot"],"source_id":source,"sequence":header.get("sequence"),
+                                        "seen":captured,"images":header.get("policy_images",{})} if jpeg and "policy_images" in header else None)
+                    self.policy_ready.set()
                 with self.gate:
                     self.status = header["status"]
                     self.detail = header.get("detail", f"Preview only · {self.spec['eye']} eye" if self.spec["slot"] == "overhead" else "Preview only")
@@ -193,6 +232,16 @@ class Capture:
             health.publish_snapshot('.camera-' + self.spec['slot'], {'live': False})
             with self.gate:
                 self.status, self.detail, self.latest = "fault", str(error)[:200], None
+
+    def policy_snapshot(self):
+        self.policy_ready.clear()
+        self.policy_request.set()
+        if not self.policy_ready.wait(4): raise ValueError("Camera policy capture timed out")
+        with self.gate:
+            result = self.policy
+        if result is None or not 0 <= time.monotonic()-result["seen"] <= .5:
+            raise ValueError("Policy camera capture unavailable or stale")
+        return result
 
     def snapshot(self):
         with self.gate:
@@ -246,6 +295,15 @@ async def serve(args):
             hello = json.loads(await asyncio.wait_for(socket.recv(), 5))
             if hello != {"version": 1, "kind": "hello", "token": token}:
                 await socket.close(1008, "Invalid camera session")
+                return
+            if socket.request.path == "/policy":
+                if not captures:
+                    raise ValueError("Connect the normal camera previews first")
+                if json.loads(await asyncio.wait_for(socket.recv(),5)) != {"kind":"capture_policy"}:
+                    raise ValueError("Expected policy snapshot request")
+                captured = await asyncio.gather(*(asyncio.to_thread(capture.policy_snapshot) for capture in captures))
+                await socket.send(json.dumps({"version":1,"kind":"policy_observation","cameras":captured,
+                    "simulation":args.simulate},allow_nan=False))
                 return
             if owner is not None:
                 await socket.close(1008, "Camera viewer already connected")

@@ -253,14 +253,22 @@ module private VideoTransport =
                 )
 
             let mutable sequences = Map.empty
+            let mutable lastFeeds = None
+
+            // Keep one credit per camera on the wire. Replenish a single
+            // credit after each reply so a slow feed cannot stall a batch.
+            for _ in CameraSlot.all do
+                do! send "{\"kind\":\"next\"}"
 
             while not token.IsCancellationRequested do
-                do! send "{\"kind\":\"next\"}"
                 use budget = CancellationTokenSource.CreateLinkedTokenSource token
                 budget.CancelAfter(TimeSpan.FromSeconds 2.0)
                 let! bytes = receive socket budget.Token
                 let packet = VideoProtocol.parse job.Id bytes
-                report (VideoStreaming packet.Feeds)
+
+                if lastFeeds <> Some packet.Feeds then
+                    lastFeeds <- Some packet.Feeds
+                    report (VideoStreaming packet.Feeds)
 
                 sequences <-
                     match packet.Frame with
@@ -269,11 +277,13 @@ module private VideoTransport =
                         Map.add frame.Slot frame.Sequence sequences
                     | _ -> sequences
 
+                do! send "{\"kind\":\"next\"}"
                 do! Task.Delay((if packet.Frame.IsSome then 30 else 100), token)
         }
 
 /// Immutable, generation-fenced lifecycle; only transport resources and frame buffers mutate.
 type VideoRuntime() =
+    let mutable policyAccess: CameraAccess option = None
     let changed = Event<VideoState>()
 
     let snapshot =
@@ -381,8 +391,12 @@ type VideoRuntime() =
     member _.TakeFrames() = agent.PostAndReply TakeFrames
     member _.PeekFrames() = agent.PostAndReply PeekFrames
 
+    member _.PolicyAccess = policyAccess
+
     member _.Start(access) =
+        policyAccess <- Some access
         agent.PostAndReply(fun reply -> StartVideo(access, reply))
 
     member _.StopAsync() =
+        policyAccess <- None
         agent.PostAndAsyncReply EndVideo |> Async.StartAsTask :> Task

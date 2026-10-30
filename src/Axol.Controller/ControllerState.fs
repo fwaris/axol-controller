@@ -52,6 +52,8 @@ type Model =
       Session: SessionSnapshot
       Runtime: RuntimeSnapshot
       Video: VideoState
+      Policy: PolicyTrial
+      Workspace: TaskWorkspace
       Arms: ArmSnapshot
       ArmWorkspace: ArmWorkspaceState
       ArmText: string
@@ -69,6 +71,24 @@ type Model =
     member this.Simulation = this.Mode.IsSimulation
 
 type Msg =
+    | Work of WorkspaceMessage
+    | PolicyInitialize
+    | PolicyObserve
+    | PolicyTaskChanged of string
+    | PolicyEndpointChanged of string
+    | PolicyTableHeightChanged of string
+    | PolicyTableFootprintChanged of string
+    | PolicyRepeatChanged of bool
+    | PolicySceneClearChanged of bool
+    | PolicyCamerasCaptured of Guid * Result<string, string>
+    | PolicyPredictionReady of Guid * Result<float list * float list list, string>
+    | PolicyDataReceived of string
+    | PolicyPreviewLoaded of Guid * Result<unit, string>
+    | PolicyCheckPreview
+    | PolicyPreviewChecked of Guid * Result<unit, string>
+    | PolicyRunSegment
+    | PolicyStartServer
+    | PolicyServerStarted of Result<string, string>
     | SettingsChanged of ConnectionSettings
     | HostChanged of string
     | UsernameChanged of string
@@ -139,6 +159,11 @@ type Msg =
     | ConfirmNavigationArrival
 
 type ControllerEffect =
+    | CapturePolicyCameras of Guid
+    | PredictPolicy of Guid * string * string * string * string
+    | OpenPolicyPreview of PolicyPlan
+    | CheckPolicyPreview of PolicyPlan
+    | StartPolicyModelServer
     | SavePreferences of ConnectionSettings * LoginSecrets
     | ConnectSession of ConnectionSettings * LoginSecrets * RobotConnectionMode
     | DisconnectSession
@@ -156,6 +181,264 @@ type ControllerEffect =
     | ExecuteNavigationStep of NavigationStep
     | PrepareNavigationBase of Guid * Guid
 
+
+module PolicyState =
+    let private fail error (model: Model) =
+        { model with
+            Policy =
+                { model.Policy with
+                    Stage = PolicyFailed error
+                    SceneClear = false
+                    Message = error }
+            Error = Some error },
+        []
+
+    let private observe (model: Model) =
+        match model.Arms.Telemetry, PolicyTrial.workspace model.Policy with
+        | Some arms, Ok _ when model.Session.Stage = Ready && model.ClearWorkspace && JointControl.canPlan arms ->
+            let id = Guid.NewGuid()
+
+            { model with
+                Policy =
+                    { model.Policy with
+                        Stage = PolicyCapturing id
+                        SceneClear = false
+                        Message = "Capturing four fresh policy views..." }
+                Error = None },
+            [ CapturePolicyCameras id ]
+        | _, Error error -> fail error model
+        | _ -> fail "Policy observation requires initialized, holding arms and a clear stationary workspace." model
+
+    let private configure change (model: Model) =
+        let value = change model.Policy
+        let active = model.Policy.Stage <> PolicyDisconnected
+
+        { model with
+            Policy =
+                { value with
+                    Stage = (if active then PolicyIdle else PolicyDisconnected)
+                    SceneClear = false
+                    Message = "Settings changed; observe again before preview." } },
+        (if active then [ StopArms ] else [])
+
+    let tryUpdate message (model: Model) =
+        let update () =
+            match message with
+            | PolicyTaskChanged value -> configure (fun p -> { p with Task = value }) model
+            | PolicyEndpointChanged value -> configure (fun p -> { p with Endpoint = value }) model
+            | PolicyTableHeightChanged value -> configure (fun p -> { p with TableHeight = value }) model
+            | PolicyTableFootprintChanged value -> configure (fun p -> { p with TableFootprint = value }) model
+            | PolicyRepeatChanged value ->
+                { model with
+                    Policy = { model.Policy with Repeat = value } },
+                []
+            | PolicySceneClearChanged value ->
+                { model with
+                    Policy = { model.Policy with SceneClear = value } },
+                []
+            | PolicyStartServer -> model, [ StartPolicyModelServer ]
+            | PolicyServerStarted result ->
+                let text =
+                    match result with
+                    | Ok text -> "Model server: " + text
+                    | Error error -> error
+
+                { model with
+                    Policy = { model.Policy with Message = text } },
+                []
+            | PolicyInitialize ->
+                match model.Arms.Telemetry, PolicyTrial.workspace model.Policy with
+                | Some arm, Ok _ when
+                    model.Session.Stage = Ready
+                    && model.ClearWorkspace
+                    && arm.Fault.IsNone
+                    && (arm.Phase = ReadOnlyArms || JointControl.canPlan arm)
+                    ->
+                    { model with
+                        Policy =
+                            { model.Policy with
+                                Stage = PolicyInitializing
+                                SceneClear = false
+                                Message = "Initializing full arms and grippers; cold grippers may open..." }
+                        Error = None },
+                    [ StopWheels; SendArmCommand(PolicyCommand InitializePolicy) ]
+                | _, Error error -> fail error model
+                | _ ->
+                    fail
+                        "Connect stationary, fault-free arms and confirm the clear workspace before initializing policy hold."
+                        model
+            | PolicyObserve when
+                model.Policy.Stage <> PolicyDisconnected
+                && model.Policy.Stage <> PolicyInitializing
+                ->
+                observe model
+            | PolicyObserve -> fail "Initialize policy hold first." model
+            | PolicyCamerasCaptured(id, result) ->
+                match model.Policy.Stage, result with
+                | PolicyCapturing current, Ok raw when current = id ->
+                    { model with
+                        Policy =
+                            { model.Policy with
+                                Stage = PolicyAwaitingState raw
+                                Message = "Binding camera frames to measured joints..." } },
+                    [ SendArmCommand(PolicyCommand(ObservePolicy(PolicyClient.cameraMetadata raw))) ]
+                | PolicyCapturing current, Error error when current = id -> fail error model
+                | _ -> model, []
+            | PolicyPredictionReady(id, result) ->
+                match model.Policy.Stage, result, PolicyTrial.workspace model.Policy with
+                | PolicyPredicting(current, _, task), Ok(state, actions), Ok workspace when current = id ->
+                    { model with
+                        Policy =
+                            { model.Policy with
+                                Stage = PolicyValidating
+                                Message =
+                                    "Checking limits, the parked right arm, table clearance, and a 0.5-second prefix..." } },
+                    [ SendArmCommand(PolicyCommand(ReviewPolicy(id, task, state, actions, workspace))) ]
+                | PolicyPredicting(current, _, _), Error error, _ when current = id -> fail error model
+                | _ -> model, []
+            | PolicyDataReceived raw ->
+                try
+                    use document = System.Text.Json.JsonDocument.Parse raw
+                    let value = document.RootElement
+
+                    match value.GetProperty("kind").GetString(), model.Policy.Stage with
+                    | "initialized", PolicyInitializing ->
+                        { model with
+                            Policy =
+                                { model.Policy with
+                                    Stage = PolicyIdle
+                                    Message = "Policy hold initialized. Observe to propose the first segment." } },
+                        []
+                    | "observation", PolicyAwaitingState cameras ->
+                        let observation = value.GetProperty("observation")
+
+                        let id =
+                            Guid.Parse(
+                                observation.GetProperty("id").GetString()
+                                |> Option.ofObj
+                                |> Option.defaultValue ""
+                            )
+
+                        use expected =
+                            System.Text.Json.JsonDocument.Parse(PolicyClient.cameraMetadata cameras)
+
+                        if
+                            not (
+                                System.Text.Json.JsonElement.DeepEquals(
+                                    expected.RootElement,
+                                    observation.GetProperty("cameras")
+                                )
+                            )
+                        then
+                            fail "Observation does not match this camera snapshot." model
+                        else
+                            { model with
+                                Policy =
+                                    { model.Policy with
+                                        Stage = PolicyPredicting(id, observation.GetRawText(), model.Policy.Task)
+                                        Message = "Fine-tuned Cosmos is predicting 32 native action rows..." } },
+                            [ PredictPolicy(
+                                  id,
+                                  model.Policy.Endpoint,
+                                  model.Policy.Task,
+                                  observation.GetRawText(),
+                                  cameras
+                              ) ]
+                    | "plan", PolicyValidating ->
+                        let plan = PolicyTrial.plan (value.GetProperty("plan"))
+
+                        if model.Arms.Telemetry |> Option.exists (fun arms -> arms.ModelId = plan.ModelId) then
+                            { model with
+                                Policy =
+                                    { model.Policy with
+                                        Stage = PolicyPreviewing plan
+                                        Message = "Play this segment in the simulator, then check its review." } },
+                            [ OpenPolicyPreview plan ]
+                        else
+                            fail "Policy plan belongs to a different robot model." model
+                    | "previewed", PolicyPreviewing plan when
+                        value.GetProperty("digest").GetString() = plan.Digest
+                        && value.GetProperty("id").GetString() = string plan.Id
+                        ->
+                        { model with
+                            Policy =
+                                { model.Policy with
+                                    Stage = PolicyReviewed plan
+                                    SceneClear = false
+                                    Message =
+                                        "Simulator review complete. Confirm the live scene, then explicitly run this segment." } },
+                        []
+                    | "segment_complete", PolicyExecuting id when value.GetProperty("id").GetString() = string id ->
+                        let held =
+                            { model with
+                                Policy =
+                                    { model.Policy with
+                                        Stage = PolicyIdle
+                                        SceneClear = false
+                                        Message = "Segment complete; holding measured pose." } }
+
+                        if model.Policy.Repeat then observe held else held, []
+                    | _ -> model, []
+                with error ->
+                    fail ("Invalid policy response: " + error.Message) model
+            | PolicyPreviewLoaded(id, Error error) ->
+                match model.Policy.Stage with
+                | PolicyPreviewing plan when plan.Id = id -> fail error model
+                | _ -> model, []
+            | PolicyPreviewLoaded _ -> model, []
+            | PolicyCheckPreview ->
+                match model.Policy.Stage with
+                | PolicyPreviewing plan -> model, [ CheckPolicyPreview plan ]
+                | _ -> model, []
+            | PolicyPreviewChecked(id, result) ->
+                match model.Policy.Stage, result with
+                | PolicyPreviewing plan, Ok() when plan.Id = id ->
+                    model, [ SendArmCommand(PolicyCommand(ConfirmPolicyPreview(plan.Id, plan.Digest))) ]
+                | PolicyPreviewing plan, Error error when plan.Id = id ->
+                    { model with
+                        Policy = { model.Policy with Message = error } },
+                    []
+                | _ -> model, []
+            | PolicyRunSegment ->
+                match model.Policy.Stage, model.Arms.Telemetry with
+                | PolicyReviewed plan, Some arms when
+                    model.ClearWorkspace
+                    && model.Policy.SceneClear
+                    && JointControl.canPlan arms
+                    && arms.Phase = ReadyArmPlan
+                    ->
+                    { model with
+                        Policy =
+                            { model.Policy with
+                                Stage = PolicyExecuting plan.Id
+                                SceneClear = false
+                                Message = "Executing approved segment; app focus and fresh authority are required." }
+                        Error = None },
+                    [ SendArmCommand(PolicyCommand(ExecutePolicySegment(plan.Id, plan.Digest))) ]
+                | _ ->
+                    fail "A completed current simulator review and a fresh live-scene confirmation are required." model
+            | _ -> model, []
+
+        match message with
+        | PolicyInitialize
+        | PolicyObserve
+        | PolicyTaskChanged _
+        | PolicyEndpointChanged _
+        | PolicyTableHeightChanged _
+        | PolicyTableFootprintChanged _
+        | PolicyRepeatChanged _
+        | PolicySceneClearChanged _
+        | PolicyCamerasCaptured _
+        | PolicyPredictionReady _
+        | PolicyDataReceived _
+        | PolicyPreviewLoaded _
+        | PolicyCheckPreview
+        | PolicyPreviewChecked _
+        | PolicyRunSegment
+        | PolicyStartServer
+        | PolicyServerStarted _ -> Some(update ())
+        | _ -> None
+
 /// Pure immutable application update. Only the effect interpreter touches resources.
 module ControllerState =
     let robotIdentity (model: Model) =
@@ -172,6 +455,8 @@ module ControllerState =
           Session = SessionSnapshot.offline
           Runtime = RuntimeSnapshot.offline
           Video = VideoStopped
+          Policy = PolicyTrial.empty
+          Workspace = TaskWorkspace.empty
           Arms = ArmsOffline "Connect to read measured arm positions"
           ArmWorkspace =
             { Chat = ArmChatSettings.defaults
@@ -191,6 +476,18 @@ module ControllerState =
     let canSelectRobotMode (model: Model) =
         model.Session.Stage = Offline
         && model.Runtime.Connection = ConnectionState.Offline
+
+    let private acceptsArmTelemetry (current: ArmSnapshot) (incoming: ArmTelemetry) =
+        current.Telemetry
+        |> Option.forall (fun previous ->
+            incoming.Generation = previous.Generation
+            && (incoming.Epoch > previous.Epoch
+                || (incoming.Epoch = previous.Epoch && incoming.CapturedAt >= previous.CapturedAt)))
+
+    let private freshArms (current: ArmSnapshot) (incoming: ArmSnapshot) : ArmSnapshot =
+        match incoming.Telemetry with
+        | Some telemetry when not (acceptsArmTelemetry current telemetry) -> current
+        | _ -> incoming
 
     let proposalForPlanning (model: Model) =
         if model.Session.Stage <> Ready then
@@ -327,8 +624,9 @@ module ControllerState =
             | _ -> model, []
         | _ -> model, []
 
-    let rec update message (model: Model) : Model * ControllerEffect list =
+    let rec updateCore message (model: Model) : Model * ControllerEffect list =
         match message with
+        | Work _ -> model, []
         | CaptureNavigationPose ->
             match model.Arms.Telemetry with
             | Some arm when
@@ -631,16 +929,16 @@ module ControllerState =
         | SelectHandPlanner _ -> model, []
         | SelectFsIKChecks value when canSelectHandPlanner model -> { model with HandChecks = value }, []
         | SelectFsIKChecks _ -> model, []
-        | HostChanged value -> update (SettingsChanged { model.Settings with Host = value }) model
-        | UsernameChanged value -> update (SettingsChanged { model.Settings with Username = value }) model
+        | HostChanged value -> updateCore (SettingsChanged { model.Settings with Host = value }) model
+        | UsernameChanged value -> updateCore (SettingsChanged { model.Settings with Username = value }) model
         | UseSshPasswordForSudoChanged value ->
-            update
+            updateCore
                 (SettingsChanged
                     { model.Settings with
                         SameSudoPassword = value })
                 model
         | RememberPasswordChanged value ->
-            update
+            updateCore
                 (SettingsChanged
                     { model.Settings with
                         RememberPassword = value })
@@ -709,13 +1007,36 @@ module ControllerState =
                 []
         | RuntimeChanged value -> { model with Runtime = value }, []
         | VideoChanged value when model.Session.Stage = Ready -> { model with Video = value }, []
-        | ArmsChanged value when model.Session.Stage = Ready -> { model with Arms = value }, []
-        | ArmStatusReported value when
-            model.Session.Stage = Ready
-            && (model.Arms.Telemetry
-                |> Option.forall (fun current -> current.Generation = value.Generation))
-            ->
-            recordArmEvent (sprintf "Robot %A (epoch %d): %s" value.Phase value.Epoch value.Reason) model, []
+        | ArmsChanged value when model.Session.Stage = Ready ->
+            { model with
+                Arms = freshArms model.Arms value },
+            []
+        | ArmStatusReported value when model.Session.Stage = Ready && acceptsArmTelemetry model.Arms value ->
+            let recorded =
+                recordArmEvent
+                    (sprintf "Robot %A (epoch %d): %s" value.Phase value.Epoch value.Reason)
+                    { model with
+                        Arms = ArmsConnected value }
+
+            if
+                model.Policy.Stage <> PolicyDisconnected
+                && (value.Fault.IsSome
+                    || (value.Reason.StartsWith("Command rejected:")
+                        || value.Reason.StartsWith("Plan rejected:")
+                        || value.Reason.StartsWith("Motion paused:")
+                        || value.Reason.StartsWith("Policy segment tracking")
+                        || value.Reason.StartsWith("Policy joint tracking")))
+            then
+                { recorded with
+                    Policy =
+                        { recorded.Policy with
+                            Stage = PolicyFailed value.Reason
+                            SceneClear = false
+                            Message = value.Reason }
+                    Error = Some value.Reason },
+                []
+            else
+                recorded, []
         | ControlStopObserved cause ->
             let nav = model.Navigation
 
@@ -731,12 +1052,18 @@ module ControllerState =
 
             recordArmEvent (sprintf "UI Stop: %A" cause) { model with Navigation = canceled }, []
         | ControlsSampled(runtime, arms) ->
+            let arms =
+                if model.Session.Stage = Ready then
+                    freshArms model.Arms arms
+                else
+                    model.Arms
+
             synchronizeNavigation
                 runtime
                 arms
                 { model with
                     Runtime = runtime
-                    Arms = if model.Session.Stage = Ready then arms else model.Arms }
+                    Arms = arms }
         | WorkspaceLoaded value -> { model with ArmWorkspace = value }, []
         | ArmTextChanged value -> { model with ArmText = value }, []
         | CopyCosmosChat when not model.ArmHistory.IsEmpty ->
@@ -949,6 +1276,15 @@ module ControllerState =
                             + ". No movement yet; wait for the plan preview, then press Start reviewed plan." ] },
                 [ SendArmCommand command ]
             | Error error -> { model with Error = Some error }, []
+        | ArmCommandQueued(PolicyCommand _, Error error) ->
+            { model with
+                Policy =
+                    { model.Policy with
+                        Stage = PolicyFailed error
+                        SceneClear = false
+                        Message = error }
+                Error = Some error },
+            []
         | ArmCommandQueued(_, Error error) ->
             { model with
                 Error = Some error
@@ -1006,7 +1342,7 @@ module ControllerState =
             effects
         | InputRejected error
         | ActionFinished(Error error) -> { model with Error = Some error }, []
-        | ActionFinished(Ok()) -> { model with Error = None }, []
+        | ActionFinished(Ok()) -> model, []
         | Connect when model.Session.Stage = Offline ->
             let valid =
                 if model.Simulation then
@@ -1045,6 +1381,76 @@ module ControllerState =
                 ClearWorkspace = false },
             [ StopWheels; StopArms; DisconnectSession ]
         | _ -> model, []
+
+    let update message model =
+        let updated, effects =
+            PolicyState.tryUpdate message model
+            |> Option.defaultWith (fun () -> updateCore message model)
+
+        let reset =
+            match message with
+            | Disconnect
+            | SelectRobotMode _ -> true
+            | ArmsChanged(ArmsOffline _) -> true
+            | ArmsChanged(ArmsConnected value) ->
+                model.Arms.Telemetry
+                |> Option.exists (fun previous -> previous.Generation <> value.Generation)
+            | ControlsSampled(_, snapshot) ->
+                match model.Arms.Telemetry, snapshot.Telemetry with
+                | Some previous, Some value -> previous.Generation <> value.Generation
+                | _ -> false
+            | SessionChanged value when value.Stage <> Ready -> true
+            | _ -> false
+
+        let stopped =
+            match message with
+            | ControlStopObserved KeyboardStop
+            | ControlStopObserved WindowClosing -> true
+            | ControlStopObserved _ ->
+                match model.Policy.Stage with
+                | PolicyExecuting _ -> true
+                | _ -> false
+            | _ -> effects |> List.contains StopArms
+
+        let cameraLost =
+            match message with
+            | VideoChanged VideoStopped
+            | VideoChanged(VideoFailed _) -> true
+            | VideoChanged(VideoStreaming feeds) ->
+                CameraSlot.all
+                |> List.exists (fun slot ->
+                    feeds
+                    |> Map.tryFind slot
+                    |> Option.forall (fun feed -> feed.Condition <> LiveCamera))
+            | _ -> false
+
+        if reset then
+            { updated with
+                Policy =
+                    { updated.Policy with
+                        Stage = PolicyDisconnected
+                        SceneClear = false } },
+            effects
+        elif cameraLost && updated.Policy.Stage <> PolicyDisconnected then
+            let reason = "Policy camera unavailable; observe again after all cameras are live."
+
+            { updated with
+                Policy =
+                    { updated.Policy with
+                        Stage = PolicyFailed reason
+                        SceneClear = false
+                        Message = reason } },
+            StopArms :: effects
+        elif stopped && updated.Policy.Stage <> PolicyDisconnected then
+            { updated with
+                Policy =
+                    { updated.Policy with
+                        Stage = PolicyIdle
+                        SceneClear = false
+                        Message = "Stopped; observe again." } },
+            effects
+        else
+            updated, effects
 
 module ControllerEffects =
     let initialize (repository: SettingsRepository) simulation () =
@@ -1101,6 +1507,19 @@ module ControllerEffects =
 
         let command effect =
             match effect with
+            | CapturePolicyCameras id ->
+                Cmd.OfTask.perform
+                    (fun () -> PolicyClient.capture video.PolicyAccess model.Simulation)
+                    ()
+                    (fun result -> PolicyCamerasCaptured(id, result))
+            | PredictPolicy(id, endpoint, task, observation, cameras) ->
+                Cmd.OfTask.perform (fun () -> PolicyClient.predict endpoint task observation cameras) () (fun result ->
+                    PolicyPredictionReady(id, result))
+            | OpenPolicyPreview plan ->
+                Cmd.OfTask.perform PolicyPreview.openPlan plan (fun result -> PolicyPreviewLoaded(plan.Id, result))
+            | CheckPolicyPreview plan ->
+                Cmd.OfTask.perform PolicyPreview.completed plan (fun result -> PolicyPreviewChecked(plan.Id, result))
+            | StartPolicyModelServer -> Cmd.OfTask.perform PolicyPreview.startServer () PolicyServerStarted
             | ConnectSession(settings, secrets, mode) ->
                 Cmd.OfTask.perform
                     (fun () ->
@@ -1211,6 +1630,11 @@ module ControllerEffects =
                                 | InterpretNavigation _
                                 | PrepareNavigationBase _
                                 | ExecuteNavigationStep _ -> return Ok()
+                                | CapturePolicyCameras _
+                                | PredictPolicy _
+                                | OpenPolicyPreview _
+                                | CheckPolicyPreview _
+                                | StartPolicyModelServer
                                 | CopyTextToClipboard _ -> return Ok()
                             with error ->
                                 return Error error.Message

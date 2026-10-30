@@ -414,6 +414,42 @@ def validate_reset_config(config):
 
 def plan(request, simulate=False):
     global _planning_context, _collision_check
+    if request.get("action", {}).get("kind") in ("policy", "task_policy", "task_return"):
+        if request["action"]["kind"] == "policy":
+            from policy_trial import make_plan
+        else:
+            from task_planner import make_plan
+        if _planning_context is not None:
+            mode, model, solver = _planning_context
+            if mode != simulate:
+                raise ValueError("Planner session mode cannot change")
+        elif simulate:
+            model, solver = Model(), None
+            _planning_context = (True, model, solver)
+        else:
+            from almond_axol.utils.affinity import core_groups
+            groups = core_groups() or {}
+            ik = groups.get("ik",set())
+            background = ik if ik.isdisjoint(groups.get("realtime",set())) else groups.get("background",set())
+            if background and hasattr(os,"sched_setaffinity"): os.sched_setaffinity(0,background)
+            from almond_axol.constants import URDF_PATH
+            from almond_axol.kinematics import KinematicsSolver
+            model, solver = Model(URDF_PATH), KinematicsSolver()
+            _planning_context = (False, model, solver)
+        result = make_plan(model, request, simulate)
+        if solver is not None:
+            import jax
+            import jax.numpy as jnp
+            if _collision_check is None:
+                from almond_axol.kinematics.model import collision_cost_params
+                floors, _ = collision_cost_params(solver.robot,solver.robot_coll,.025)
+                floors = np.minimum(floors,np.asarray(solver.robot_coll.compute_self_collision_distance(solver.robot,jnp.zeros(14))))
+                check = jax.jit(jax.vmap(lambda q: solver.robot_coll.compute_self_collision_distance(solver.robot,q)))
+                _collision_check = (floors,check)
+            floors,check = _collision_check
+            distances = np.asarray(check(jnp.asarray(result["path"])))
+            if np.any(distances < floors-.001): raise ValueError("SDK torso/arm clearance violated")
+        return result
     planner = request.get("planner", "sdk")
     extra_checks = request.get("extra_checks", True)
     if type(extra_checks) is not bool:
@@ -584,12 +620,12 @@ if __name__ == "__main__":
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     try:
         while True:
-            raw = sys.stdin.readline(65537)
+            raw = sys.stdin.readline(1048577)
             if not raw:
                 break
             request_id = None
             try:
-                if len(raw) > 65536 or not raw.endswith("\n"):
+                if len(raw) > 1048576 or not raw.endswith("\n"):
                     raise ValueError("Oversized or incomplete planner request")
                 request = json.loads(raw)
                 request_id = request.get("request_id")

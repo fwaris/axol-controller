@@ -11,7 +11,7 @@ open System.Threading.Tasks
 open Axol.Client
 open Xunit
 
-type VideoSimulator() =
+type VideoSimulator(?requiresPipeline: bool) =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
     let port =
@@ -27,9 +27,13 @@ type VideoSimulator() =
         )
 
     do
-        start.ArgumentList.Add(Path.Combine(root, "robot/video_server.py"))
-        start.ArgumentList.Add "--simulate"
-        start.ArgumentList.Add "--port"
+        if defaultArg requiresPipeline false then
+            start.ArgumentList.Add(Path.Combine(root, "robot/tests/video_pipeline_fixture.py"))
+        else
+            start.ArgumentList.Add(Path.Combine(root, "robot/video_server.py"))
+            start.ArgumentList.Add "--simulate"
+            start.ArgumentList.Add "--port"
+
         start.ArgumentList.Add(string port)
         start.UseShellExecute <- false
         start.CreateNoWindow <- true
@@ -70,6 +74,36 @@ type VideoSimulator() =
             server.Dispose()
 
 module VideoTests =
+    [<Fact>]
+    let ``video pipelines exactly one bounded three-camera burst across network latency`` () =
+        task {
+            use simulator = new VideoSimulator(requiresPipeline = true)
+            let video = VideoRuntime()
+
+            try
+                video.Start simulator.Access
+                let deadline = DateTime.UtcNow.AddSeconds 5.
+
+                while video.PeekFrames().Count < 3 && DateTime.UtcNow < deadline do
+                    do! Task.Delay 20
+
+                let first = video.PeekFrames()
+                Assert.Equal(3, first.Count)
+                do! Task.Delay 900
+                let current = video.TakeFrames()
+                Assert.Equal(3, current.Count)
+
+                for slot in CameraSlot.all do
+                    Assert.True(current[slot].Sequence > first[slot].Sequence)
+                    Assert.True(VideoProtocol.isFresh current[slot])
+
+                match snd video.Snapshot with
+                | VideoStreaming _ -> ()
+                | other -> failwithf "Bounded pipeline ended: %A" other
+            finally
+                video.StopAsync().GetAwaiter().GetResult()
+        }
+
     let private feeds =
         "\"feeds\":[{\"slot\":\"overhead\",\"serial\":\"1\",\"status\":\"live\",\"detail\":\"preview\"},{\"slot\":\"left_arm\",\"serial\":\"2\",\"status\":\"opening\",\"detail\":\"preview\"},{\"slot\":\"right_arm\",\"serial\":\"3\",\"status\":\"disabled\",\"detail\":\"preview\"}]"
 
@@ -120,6 +154,8 @@ module VideoTests =
         task {
             use simulator = new VideoSimulator()
             let video = VideoRuntime()
+            let changes = System.Collections.Concurrent.ConcurrentQueue<VideoState>()
+            video.Changed.Add changes.Enqueue
 
             let awaitFrames () =
                 task {
@@ -138,9 +174,11 @@ module VideoTests =
                 video.Start(simulator.Access)
                 let! first = awaitFrames ()
                 let generation = first[Head].Session
+                changes.Clear()
                 do! Task.Delay 600
                 let latest = video.TakeFrames()
                 Assert.InRange(latest.Count, 1, 3)
+                Assert.Empty changes
 
                 for slot, frame in latest |> Map.toList do
                     Assert.True(frame.Sequence > first[slot].Sequence)

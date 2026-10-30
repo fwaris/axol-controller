@@ -943,3 +943,50 @@ asyncio.run(main())
                 server.WaitForExit()
                 File.Delete log
         }
+
+module PolicyProtocolTests =
+    [<Fact>]
+    let policyPreparationCarriesNoMovementAuthority () =
+        let commands =
+            [ InitializePolicy
+              ObservePolicy """[{"slot":"overhead"}]"""
+              ReviewPolicy(
+                  System.Guid.NewGuid(),
+                  "Move a cup",
+                  List.replicate 16 0.,
+                  List.replicate 32 (List.replicate 16 0.),
+                  { Height = 0.7
+                    Near = 1.2
+                    Far = 1.8
+                    Right = -0.5
+                    Left = 0.5 }
+              )
+              ConfirmPolicyPreview(System.Guid.NewGuid(), String.replicate 64 "a") ]
+
+        for command in commands do
+            use document =
+                JsonDocument.Parse(
+                    ArmProtocol.encode (ArmFixtures.telemetry ()) 1L ArmAuthority.empty (PolicyCommand command)
+                )
+
+            Assert.False(fst (document.RootElement.TryGetProperty "can_move"))
+
+    [<Fact>]
+    let policyStartBindsDigestAndSceneButEmptyAuthorityCannotMove () =
+        let id = System.Guid.NewGuid()
+
+        use document =
+            JsonDocument.Parse(
+                ArmProtocol.encode
+                    (ArmFixtures.telemetry ())
+                    1L
+                    ArmAuthority.empty
+                    (PolicyCommand(ExecutePolicySegment(id, String.replicate 64 "a")))
+            )
+
+        let value = document.RootElement
+        Assert.Equal("start", value.GetProperty("kind").GetString())
+        Assert.Equal(string id, value.GetProperty("plan_id").GetString())
+        Assert.Equal(String.replicate 64 "a", value.GetProperty("digest").GetString())
+        Assert.True(value.GetProperty("scene_clear").GetBoolean())
+        Assert.False(value.GetProperty("can_move").GetBoolean())

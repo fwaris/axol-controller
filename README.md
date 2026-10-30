@@ -1,6 +1,6 @@
 # Axol controller
 
-Standalone F#/.NET 10 Windows desktop controller for supervised Jelly base motion and arm pose holding without VR. Uses Avalonia.FuncUI/Elmish.
+F#/.NET 10 Windows desktop task workspace for Axol, built with Avalonia.FuncUI/Elmish. Chat-style task cards support reviewed inference, continuous execution, local visual completion and persistent Freeze / saved-pose Return controls. See [Task workspace](docs/TASK_WORKSPACE.md) for setup and operation.
 
 ```text
 Avalonia keyboard/UI -> F# runtime -> loopback SSH forward over Tailscale
@@ -9,19 +9,23 @@ Avalonia keyboard/UI -> F# runtime -> loopback SSH forward over Tailscale
 
 ## Build and run
 
+The active checkout is `D:\s\ChatGPT\axol setup`, outside OneDrive. Recovered Git history and uncommitted task-workspace changes are preserved here. Open this folder for future development. Credentials, settings and saved poses continue to use Windows Credential Manager and LocalAppData.
+
 Use the **Connection mode** switch while disconnected: **Real Axol** connects over SSH with your saved settings; **Simulation** starts local test processes and shows moving green squares as camera test images. Changing modes clears previous telemetry and arm proposals. It does not connect or enable motors; press **Connect**, then explicitly arm or enable joints as needed. Disconnect before switching modes.
 
 Local simulation requires `.venv/Scripts/python.exe` with `robot/requirements-simulator.txt` installed, or an interpreter supplied through `AXOL_SIMULATOR_PYTHON`. The existing `-Simulation` launcher remains supported.
 
+With `AXOL_MODE=simulation` and no `AXOL_ENDPOINT`, Connect starts and owns the local base, arm and camera simulator services. Supply `AXOL_ENDPOINT` only when connecting to an already running external simulator.
+
 Requires the .NET 10 SDK (`global.json` pins 10.0.401, allowing newer patches) and Tailscale. The Windows app uses SSH.NET; no terminal or local Python is required for a normal robot connection. Windows OpenSSH is used only for manual recovery.
 
 ```powershell
-cd D:\s\repos\axol-controller
+cd 'D:\s\ChatGPT\axol setup'
 dotnet build Axol.slnx -c Release
 .\scripts\Start-Controller.ps1
 ```
 
-Open **Settings**, enter the Tailscale host (`axol`), existing Linux **User ID**, and **SSH password**. Leave **Use SSH password for sudo** checked when both passwords are the same; otherwise enter the separate sudo password. **Save settings** saves preferences and, when Remember is checked, stores the passwords in Windows Credential Manager under a host/user-specific target. `%LOCALAPPDATA%\Axol.Controller\settings.json` contains no passwords. Unchecking Remember and saving removes the saved credential for that host/user; the password stays available only for this app session.
+Open **Setup**, enter the Tailscale host (`axol`), existing Linux **User ID**, and **SSH password**. Leave **Use SSH password for sudo** checked when both passwords are the same; otherwise enter the separate sudo password. **Save settings** saves preferences and, when Remember is checked, stores the passwords in Windows Credential Manager under a host/user-specific target. `%LOCALAPPDATA%\Axol.Controller\settings.json` contains no passwords. Unchecking Remember and saving removes the saved credential for that host/user; the password stays available only for this app session.
 
 Click **Connect**. On first connection, the app refuses authentication until you verify and explicitly trust the displayed SHA256 SSH host fingerprint. A changed host key is also refused. You can verify the matching key on Axol with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` (or the matching host key file if another algorithm was selected). Then click **Trust this SSH host**, followed by **Connect** again.
 
@@ -71,7 +75,13 @@ Previews are JPEG, capped at 480 pixels wide and 5 frames per second per camera.
 
 SSH handshakes and camera warmup finish before the control connection starts. Video uses its own SSH connection and loopback WebSocket on the control port plus one: normally Windows `127.0.0.1:8767` forwards to Axol `127.0.0.1:8767`. Wheels remain on 8766, arms on 8768 through a third SSH connection. Endpoints stay private to loopback with camera/arm session tokens. Reserve all three ports; ports above 65533 cannot provide the full arm session.
 
-Each physical camera captures in a separate process using the installed SDK, and the video server retains only its latest frame. The F# client pulls one packet at a time, coalesces frames per camera, and decodes outside the UI thread. Camera status uses DU states and Elmish messages; image presentation bypasses Elmish. Camera failure leaves the motion runtime independent. Disconnect stops the camera workers before restoring Axol's previous service. The ZED daemon and SDK installation are untouched.
+Each physical camera captures in a separate process using the installed SDK, and the video server retains only its latest frame. The F# client uses a bounded request pipeline, coalesces frames per camera, and decodes outside the UI thread. Camera status uses DU states and Elmish messages; image presentation bypasses Elmish. Camera failure leaves the motion runtime independent. Disconnect stops the camera workers before restoring Axol's previous service. The ZED daemon and SDK installation are untouched.
+
+An independent decoder continuously samples the latest-frame cache, with one pending decoded pixel buffer per camera. It keeps running while the UI is busy, reuses pooled working buffers, and never posts individual frames to the UI dispatcher or Elmish. The UI first presents the newest decoded pixels in one reusable `WriteableBitmap` per camera, then evaluates freshness; it invalidates painting only. `Image.Source` stays unchanged between frames of the same size. Only camera health changes enter Elmish. Cameras and the motion canvas retain their visual parents when resizing or switching compact views; those changes alter visibility and layout. Regression checks verify changing pixels with stable sources during resizing, view switching, and an intentional UI stall longer than the stale-image timeout.
+
+The video client keeps at most three requests in flight, replenishing one after each reply. This shares network latency across the camera feeds without accumulating an unbounded frame queue. The latest-frame cache and decode stage remain bounded; stale images are still cleared at the existing freshness limit. Older camera adapters remain compatible with the unchanged version-one protocol.
+
+Real Axol validation on 2026-10-29 recorded 1,314 displayed frames across the three feeds in 90 seconds (about 4.9 fps per camera), with no blank transitions, image-source replacements or visual detachments. Before the transport/presentation correction, the same setup recorded 90 frame updates and 76 blank transitions in 30 seconds. Local regression checks also pause the UI for 1.1 seconds while capture/decoding continues, then verify fresh pixels appear without blanking. These measurements retain the configured 5 fps limit and existing freshness checks.
 
 Hardware check on the installed SDK 0.2.16: all three configured cameras produced fresh 480×300 JPEGs through the SSH video connection during a 20-second sustained check with wheels disabled; disconnect restored the prior service. Automated tests cover camera authentication, competing viewers, reconnect generations, bounded packets/latest frames, rendered images, and clearing images on video loss. Motion direction and stopping-distance acceptance still require supervised hardware trials.
 
@@ -141,7 +151,7 @@ SDK behavior was inspected against [Almond's public Axol source](https://github.
 
 IK geometry, bounded solving and trajectory timing are maintained in the standalone `D:\s\repos\FsIK` repository. The controller's `Axol.MathNetPlanner` process, Kinematics integration tests and benchmarks consume the local `FsIK` NuGet package. Its namespace is `FsIK`. The library derives from the allocation campaign champion and exposes immutable records, DUs and lists. The pinned `0.1.0-local.7` package includes double-precision geometry and reusable solver/trajectory scratch, plus bounded local IK for hand translations. Each accepted waypoint limits absolute joint change to 0.1 rad; failed local intervals are subdivided without global restart seeds. Exhausted limits reject the complete plan. See `D:\s\repos\FsIK\docs\PATH_CONTINUITY_RESULTS.md` for correctness, allocation and timing results.
 
-The pinned `FsIKPackageVersion` is in `Directory.Packages.props`. `NuGet.Config` maps only FsIK to `../FsIK/artifacts/packages`; other dependencies use nuget.org. Build the local package before restoring the controller on a fresh machine:
+The pinned `FsIKPackageVersion` is in `Directory.Packages.props`. `NuGet.Config` maps only FsIK to `../../repos/FsIK/artifacts/packages` (the existing `D:\s\repos\FsIK` checkout); other dependencies use nuget.org. Build the local package before restoring the controller on a fresh machine:
 
 ```text
 dotnet fsi D:\s\repos\FsIK\scripts\Build.fsx pack
@@ -175,3 +185,5 @@ Axol has native SDK motion control and LeRobot recording/replay, but our inspect
 SDK does not provide a ROS JointTrajectory/FollowJointTrajectory receiver. Future
 trajectory contracts can follow those conventions with an Axol SDK adapter;
 LeRobot is useful for recording demonstrations and learning camera-guided actions.
+
+Fine-tuned policy with mandatory simulator review: [workflow and setup](docs/POLICY_PREVIEW.md).

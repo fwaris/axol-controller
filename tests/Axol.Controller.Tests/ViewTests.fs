@@ -180,6 +180,7 @@ module ViewTests =
                     RuntimeSnapshot.offline,
                     ArmsConnected
                         { telemetry with
+                            Epoch = 21L
                             CapturedAt = System.Diagnostics.Stopwatch.GetTimestamp() }
                 )
             )
@@ -252,6 +253,226 @@ module ViewTests =
             Assert.False((chatButton "Copy Cosmos chat").IsEnabled)
         finally
             window.Close()
+
+    let private assertOwnedSimulationStartup (repository: SettingsRepository) =
+        let oldMode = System.Environment.GetEnvironmentVariable "AXOL_MODE"
+        let oldEndpoint = System.Environment.GetEnvironmentVariable "AXOL_ENDPOINT"
+
+        let window =
+            try
+                System.Environment.SetEnvironmentVariable("AXOL_MODE", "simulation")
+                System.Environment.SetEnvironmentVariable("AXOL_ENDPOINT", null)
+
+                MainWindow(
+                    settingsRepository = repository,
+                    taskWorkspacePath =
+                        Path.Combine(Path.GetTempPath(), "Axol.Tests", System.Guid.NewGuid().ToString(), "tasks.json")
+                )
+            finally
+                System.Environment.SetEnvironmentVariable("AXOL_MODE", oldMode)
+                System.Environment.SetEnvironmentVariable("AXOL_ENDPOINT", oldEndpoint)
+
+        let connect () =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as button when button.Name = "WorkspaceConnect" -> Some button
+                | _ -> None)
+
+        let images () =
+            window.GetVisualDescendants()
+            |> Seq.choose (function
+                | :? Image as image -> Some image
+                | _ -> None)
+            |> Seq.filter (fun image -> not (isNull image.Source))
+            |> Seq.length
+
+        let label text =
+            window.GetVisualDescendants()
+            |> Seq.exists (function
+                | :? TextBlock as label -> label.Text = text
+                | _ -> false)
+
+        let waitFor description predicate =
+            let deadline = System.DateTime.UtcNow.AddSeconds 10.
+
+            while not (predicate ()) && System.DateTime.UtcNow < deadline do
+                for item in window.GetVisualDescendants() do
+                    match item with
+                    | :? CameraPanel as panel -> panel.RefreshFrames()
+                    | _ -> ()
+
+                Dispatcher.UIThread.RunJobs()
+                System.Threading.Thread.Sleep 20
+
+            let labels =
+                window.GetVisualDescendants()
+                |> Seq.choose (function
+                    | :? TextBlock as label -> label.Text |> Option.ofObj
+                    | _ -> None)
+                |> String.concat " / "
+
+            Assert.True(predicate (), description + ": " + labels + "; live images: " + string (images ()))
+
+        try
+            window.Show()
+            Dispatcher.UIThread.RunJobs()
+            Assert.True(label "SIMULATION")
+
+            for _ in 1..2 do
+                let startup = System.Diagnostics.Stopwatch.StartNew()
+                (connect ()).RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                waitFor "Simulation without an external endpoint did not start its local services" (fun () ->
+                    label "● Connected   " && images () = 3)
+
+                let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../temp"))
+                Directory.CreateDirectory directory |> ignore
+
+                File.AppendAllText(
+                    Path.Combine(directory, "video-startup-times.txt"),
+                    $"{startup.Elapsed.TotalSeconds:F2}s\n"
+                )
+
+                let canvas =
+                    window.GetVisualDescendants()
+                    |> Seq.tryPick (function
+                        | :? MotionCanvas as canvas -> Some canvas
+                        | _ -> None)
+
+                let cameraPanel =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? CameraPanel as panel -> Some panel
+                        | _ -> None)
+
+                let canvasParent =
+                    canvas |> Option.bind (fun canvas -> canvas.GetVisualParent() |> Option.ofObj)
+
+                let cameraParent = cameraPanel.GetVisualParent()
+                let presentedBefore = cameraPanel.PresentedFrameCount
+
+                let bitmap =
+                    cameraPanel.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? Image as image ->
+                            match image.Source with
+                            | :? Avalonia.Media.Imaging.Bitmap as bitmap -> Some bitmap
+                            | _ -> None
+                        | _ -> None)
+
+                let pixelHash () =
+                    use bytes = new MemoryStream()
+                    bitmap.Save bytes
+
+                    System.Security.Cryptography.SHA256.HashData(bytes.ToArray())
+                    |> System.Convert.ToHexString
+
+                let initialPixels = pixelHash ()
+                let mutable blankFrames = 0
+                let mutable replacements = 0
+
+                let subscriptions =
+                    cameraPanel.GetVisualDescendants()
+                    |> Seq.choose (function
+                        | :? Image as image when not (isNull image.Source) ->
+                            Some(
+                                image.PropertyChanged.Subscribe(fun change ->
+                                    if change.Property = Image.SourceProperty then
+                                        if isNull image.Source then
+                                            blankFrames <- blankFrames + 1
+                                        else
+                                            replacements <- replacements + 1)
+                            )
+                        | _ -> None)
+                    |> Seq.toList
+
+                try
+                    let imageArea () =
+                        cameraPanel.GetVisualDescendants()
+                        |> Seq.choose (function
+                            | :? Image as image ->
+                                image.Source
+                                |> Option.ofObj
+                                |> Option.map (fun source ->
+                                    let size = source.Size
+
+                                    let scale =
+                                        min (image.Bounds.Width / size.Width) (image.Bounds.Height / size.Height)
+
+                                    size.Width * size.Height * scale * scale)
+                            | _ -> None)
+                        |> Seq.sum
+
+                    let areaAt width height =
+                        window.Width <- width
+                        window.Height <- height
+                        Dispatcher.UIThread.RunJobs()
+                        AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+                        Assert.True(cameraPanel.IsEffectivelyVisible, "An empty preview hid the live cameras")
+
+                        Assert.True(
+                            cameraPanel.Bounds.Height > height * 0.6,
+                            "The cameras did not fill the available height"
+                        )
+
+                        imageArea ()
+
+                    let compactArea = areaAt 1000. 730.
+                    let normalArea = areaAt 1360. 940.
+                    let largeArea = areaAt 1920. 1080.
+                    Assert.True(normalArea > compactArea * 1.5, "Images did not grow with the window")
+                    Assert.True(largeArea > normalArea * 1.2, "Wide windows did not enlarge the images")
+
+                    for step in 1..60 do
+                        window.Width <- if step % 3 = 0 then 1360. else 1000.
+                        Dispatcher.UIThread.RunJobs()
+
+                        let name =
+                            if step % 2 = 0 then
+                                "ShowLiveCameras"
+                            else
+                                "ShowMotionPreview"
+
+                        let toggle =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? Button as button when button.Name = name -> Some button
+                                | _ -> None)
+
+                        toggle.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        cameraPanel.RefreshFrames()
+                        Dispatcher.UIThread.RunJobs()
+                        AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+
+                        canvas
+                        |> Option.iter (fun canvas -> Assert.Same(Option.toObj canvasParent, canvas.GetVisualParent()))
+
+                        Assert.Same(cameraParent, cameraPanel.GetVisualParent())
+                        System.Threading.Thread.Sleep 50
+
+                    // Capture/decoding must continue independently of a delayed
+                    // UI thread and present the newest pixels before expiry.
+                    System.Threading.Thread.Sleep 1100
+                    cameraPanel.RefreshFrames()
+                    Dispatcher.UIThread.RunJobs()
+                    Assert.Equal(0, blankFrames)
+                    Assert.Equal(0, replacements)
+                    Assert.NotEqual<string>(initialPixels, pixelHash ())
+
+                    Assert.True(
+                        cameraPanel.PresentedFrameCount >= presentedBefore + 9L,
+                        "Camera frames did not continue during resize and view switching"
+                    )
+                finally
+                    subscriptions |> List.iter _.Dispose()
+
+                (connect ()).RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                waitFor "Owned simulation did not disconnect and clear its camera frames" (fun () ->
+                    string (connect ()).Content = "Connect" && images () = 0)
+        finally
+            window.Close()
+            waitFor "Owned simulation window did not finish cleanup" (fun () -> not window.IsVisible)
 
     let private assertReconnect (repository: SettingsRepository) root videoPort =
         let controlPort = videoPort - 1
@@ -334,6 +555,13 @@ module ViewTests =
 
                     MainWindow(
                         settingsRepository = repository,
+                        taskWorkspacePath =
+                            Path.Combine(
+                                Path.GetTempPath(),
+                                "Axol.Tests",
+                                System.Guid.NewGuid().ToString(),
+                                "tasks.json"
+                            ),
                         armWorkspace = workspace,
                         armChat = chat,
                         driveKeysReleased = (fun () -> true)
@@ -387,11 +615,20 @@ module ViewTests =
                 window.Show()
                 Dispatcher.UIThread.RunJobs()
 
+                let manualTab =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? Button as button when button.Name = "ManualTab" -> Some button
+                        | _ -> None)
+
+                manualTab.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                Dispatcher.UIThread.RunJobs()
+
                 for cycle in 1..3 do
                     Assert.True((button "Connect").IsEnabled)
                     (button "Connect").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                    waitFor "Simulated session did not connect disarmed" (fun () -> label "CONNECTED · DISARMED")
-                    Assert.False((button "Connect").IsEnabled)
+                    waitFor "Simulated session did not connect disarmed" (fun () -> label "● Connected   ")
+                    Assert.True((button "Disconnect").IsEnabled)
 
                     if cycle = 1 then
                         let clearance =
@@ -411,7 +648,7 @@ module ViewTests =
                             .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         waitFor "Arms did not enable holding" (fun () -> (button "Stop / Hold Arms").IsEnabled)
-                        Assert.False((button "Arm").IsEnabled)
+                        Assert.False((button "Arm wheels").IsEnabled)
 
                         let request =
                             window.GetVisualDescendants()
@@ -462,14 +699,21 @@ module ViewTests =
                         waitFor "Apply did not become available after text-focus Stop" (fun () ->
                             (button "Apply proposal / Plan only").IsEnabled)
 
+                        let previousPlan =
+                            window.ArmSnapshot.Telemetry |> Option.bind _.Plan |> Option.map _.Id
+
                         (button "Apply proposal / Plan only")
                             .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         waitFor "Explicit replanning after text focus did not restore preview" (fun () ->
-                            window.GetVisualDescendants()
-                            |> Seq.exists (function
-                                | :? Button as item -> string item.Content = "Start reviewed plan" && item.IsEnabled
-                                | _ -> false))
+                            (window.ArmSnapshot.Telemetry
+                             |> Option.bind _.Plan
+                             |> Option.exists (fun plan -> Some plan.Id <> previousPlan))
+                            && (window.GetVisualDescendants()
+                                |> Seq.exists (function
+                                    | :? Button as item ->
+                                        string item.Content = "Start reviewed plan" && item.IsEnabled
+                                    | _ -> false)))
 
                         (button "Copy arm diagnostics")
                             .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
@@ -604,9 +848,15 @@ module ViewTests =
                             (images () |> List.filter (fun image -> not (isNull image.Source))).Length = 3)
 
                     (button "Disconnect").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                    waitFor "Connect remained disabled after disconnect" (fun () -> (button "Connect").IsEnabled)
+
+                    waitFor "Connect remained disabled after disconnect" (fun () ->
+                        window.GetVisualDescendants()
+                        |> Seq.exists (function
+                            | :? Button as b -> string b.Content = "Connect" && b.IsEnabled
+                            | _ -> false))
+
                     Assert.True(label "OFFLINE")
-                    Assert.False((button "Arm").IsEnabled)
+                    Assert.False((button "Arm wheels").IsEnabled)
                     Assert.True(images () |> List.forall (fun image -> isNull image.Source))
             finally
                 window.Close()
@@ -789,6 +1039,8 @@ module ViewTests =
             .SetupWithoutStarting()
         |> ignore
 
+        TaskUiTests.renderStates ()
+        TaskUiTests.assertStableVisualParents ()
         assertArmPanelSettles ()
         assertRobotModeSwitch ()
         assertNavigationApprovalSurvivesRender ()
@@ -810,7 +1062,16 @@ module ViewTests =
             LoginSecrets("", "")
         )
 
-        let window = MainWindow(repository)
+        let window =
+            MainWindow(
+                repository,
+                taskWorkspacePath =
+                    Path.Combine(
+                        Path.GetDirectoryName(settingsPath) |> Option.ofObj |> Option.defaultValue "",
+                        "tasks.json"
+                    )
+            )
+
         window.Show()
         Dispatcher.UIThread.RunJobs()
 
@@ -840,6 +1101,15 @@ module ViewTests =
                     | _ -> false)
             )
 
+        let setup =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as button when button.Name = "SetupTab" -> Some button
+                | _ -> None)
+
+        setup.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+        Dispatcher.UIThread.RunJobs()
+
         Assert.True(
             window.GetVisualDescendants()
             |> Seq.exists (function
@@ -862,10 +1132,12 @@ module ViewTests =
         errorDetails.SelectAll()
         Assert.Equal(errorDetails.Text, errorDetails.SelectedText)
 
+        Dispatcher.UIThread.RunJobs()
+
         let copyErrors =
             window.GetVisualDescendants()
             |> Seq.pick (function
-                | :? Button as button when string button.Content = "Copy errors" -> Some button
+                | :? Button as button when button.Name = "CopyConnectionErrors" -> Some button
                 | _ -> None)
 
         copyErrors.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
@@ -887,6 +1159,16 @@ module ViewTests =
 
         Assert.True(copied, "Copy errors must put the complete error text on the clipboard")
         Assert.Equal(errorDetails.Text, errorDetails.SelectedText)
+        window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None)
+        window.KeyReleaseQwerty(PhysicalKey.Escape, RawInputModifiers.None)
+        Dispatcher.UIThread.RunJobs()
+
+        Assert.True(
+            window.GetVisualDescendants()
+            |> Seq.exists (function
+                | :? TextBlock as text -> text.Text = "Hold unconfirmed"
+                | _ -> false)
+        )
 
         AvaloniaHeadlessPlatform.ForceRenderTimerTick()
 
@@ -911,11 +1193,27 @@ module ViewTests =
 
         // Decode and present all three simulated feeds through the actual high-rate UI boundary.
         let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+        assertOwnedSimulationStartup repository
 
         let port =
-            use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
-            listener.Start()
-            (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+            // Keep the three simulator listeners outside the Windows dynamic
+            // client-port range so parallel loopback tests cannot claim a
+            // neighbouring listener port as an outgoing connection.
+            [ 22001..3..25001 ]
+            |> List.tryFind (fun cameraPort ->
+                let listeners =
+                    [ for port in cameraPort - 1 .. cameraPort + 1 ->
+                          new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, port) ]
+
+                try
+                    try
+                        listeners |> List.iter _.Start()
+                        true
+                    with :? System.Net.Sockets.SocketException ->
+                        false
+                finally
+                    listeners |> List.iter _.Stop())
+            |> Option.defaultWith (fun () -> failwith "No free three-port simulator range for the UI test")
 
         let start =
             System.Diagnostics.ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
@@ -978,6 +1276,22 @@ module ViewTests =
                 (images () |> List.filter (fun image -> not (isNull image.Source))).Length = 3,
                 sprintf "Video %A; %d images; labels: %s" video.Snapshot (images().Length) labels
             )
+
+            // A short, wide viewport fits three full feeds across one row.
+            cameraWindow.Width <- 1280.
+            cameraWindow.Height <- 400.
+            Dispatcher.UIThread.RunJobs()
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+
+            Assert.True(
+                images ()
+                |> List.filter (fun image -> not (isNull image.Source))
+                |> List.forall (fun image -> image.Bounds.Width > 350. && image.Bounds.Height > 200.),
+                "The wide camera layout did not use a full-height row"
+            )
+
+            use widePreview = cameraWindow.CaptureRenderedFrame() |> Option.ofObj |> Option.get
+            widePreview.Save(Path.Combine(directory, "camera-preview-wide.png"))
 
             server.Kill true
             server.WaitForExit()

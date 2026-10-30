@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -69,6 +71,21 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
                             sequences[frame["slot"]] = frame["sequence"]
                         await asyncio.sleep(.03)
                     self.assertEqual(set(video_server.SLOTS), set(sequences))
+                    async with connect(f"ws://127.0.0.1:{port}/policy",max_size=12*1024*1024) as snapshot:
+                        await snapshot.send(json.dumps(dict(version=1,kind="hello",token="video-test")))
+                        await snapshot.send('{"kind":"capture_policy"}')
+                        captured=json.loads(await snapshot.recv())
+                        self.assertTrue(captured["simulation"])
+                        self.assertEqual(3,len(captured["cameras"]))
+                        images={name:png for camera in captured["cameras"] for name,png in camera["images"].items()}
+                        self.assertEqual({"head_left","head_right","left_wrist","right_wrist"},set(images))
+                        from PIL import Image
+                        for png in images.values():
+                            image=Image.open(io.BytesIO(base64.b64decode(png)))
+                            self.assertEqual((960,600),image.size);self.assertEqual("PNG",image.format)
+                    # A policy snapshot never replaces the normal preview owner.
+                    await viewer.send('{"kind":"next"}')
+                    self.assertIsInstance(await viewer.recv(),bytes)
                 await asyncio.sleep(.3)
         finally:
             process.terminate()
