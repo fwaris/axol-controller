@@ -501,7 +501,18 @@ module WorkspaceView =
                                       [ navigation
                                         row
                                             [ label (readiness "Motion" work.MotionReady) 11. true
-                                              label ("   " + readiness "Completion" work.VerifierReady) 11. true ] ]
+                                              label ("   " + readiness "Completion" work.VerifierReady) 11. true ]
+                                        match model.AppPlanningProgress with
+                                        | Some value when
+                                            model.Arms.Telemetry |> Option.exists (fun arm -> arm.Phase = PlanningArms)
+                                            ->
+                                            let progress = value.Progress
+
+                                            label
+                                                ($"App planner · {progress.Stage} · {progress.Completed}/{progress.Total}")
+                                                11.
+                                                true
+                                        | _ -> () ]
                               ) ]
                         ContentControl.create
                             [ Grid.column 2

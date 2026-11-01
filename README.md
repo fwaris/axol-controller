@@ -9,7 +9,7 @@ Avalonia keyboard/UI -> F# runtime -> loopback SSH forward over Tailscale
 
 ## Build and run
 
-The active checkout is `D:\s\ChatGPT\axol setup`, outside OneDrive. Recovered Git history and uncommitted task-workspace changes are preserved here. Open this folder for future development. Credentials, settings and saved poses continue to use Windows Credential Manager and LocalAppData.
+The active checkout is `D:\s\repos\axol-controller`, outside OneDrive. Use this folder for source, builds, tests and the running app. Credentials, settings and saved poses continue to use Windows Credential Manager and LocalAppData.
 
 Use the **Connection mode** switch while disconnected: **Real Axol** connects over SSH with your saved settings; **Simulation** starts local test processes and shows moving green squares as camera test images. Changing modes clears previous telemetry and arm proposals. It does not connect or enable motors; press **Connect**, then explicitly arm or enable joints as needed. Disconnect before switching modes.
 
@@ -20,7 +20,7 @@ With `AXOL_MODE=simulation` and no `AXOL_ENDPOINT`, Connect starts and owns the 
 Requires the .NET 10 SDK (`global.json` pins 10.0.401, allowing newer patches) and Tailscale. The Windows app uses SSH.NET; no terminal or local Python is required for a normal robot connection. Windows OpenSSH is used only for manual recovery.
 
 ```powershell
-cd 'D:\s\ChatGPT\axol setup'
+cd 'D:\s\repos\axol-controller'
 dotnet build Axol.slnx -c Release
 .\scripts\Start-Controller.ps1
 ```
@@ -55,7 +55,31 @@ Recovery requires the inherited session lock to be free and no Jelly Rust contro
 
 Recovery does not require an E-Stop or power cycle. Fan noise is not a session indicator: Jetson performance and cooling settings can remain active while no operation is running. Use operation status and process ownership to diagnose a blocked connection; do not disable cooling or blindly delete the interrupted-session record.
 
-Normal control replies have a one-second transport timeout so camera/arm startup and Tailscale jitter do not immediately drop the session. This does not extend movement authority: manual wheels stop/disarm after 500 ms without fresh input (navigation retains 150 ms). A bounded sender keeps fresh inputs flowing independently of reply latency. Shutdown sends the arm service one termination request and waits for verified cleanup; a failed arm exit or remaining core still blocks service restoration.
+Control acknowledgements have separate transport deadlines: 3 s for stationary/disarmed commands, 1 s for armed base replies, and 750 ms for arm movement/Start replies. These reply deadlines do not renew motion authority. Manual wheels stop/disarm after 500 ms without fresh input (navigation retains 150 ms). Arms use a separate authenticated heartbeat channel with a 500 ms input-to-robot authority deadline; the local servo, feedback and SDK watchdogs remain unchanged. A bounded sender keeps fresh inputs flowing independently of reply latency. Shutdown sends the arm service one termination request and waits for verified cleanup; a failed arm exit or remaining core still blocks service restoration.
+
+## Remote arm authority
+
+Arm motion uses a **500 ms remote authority budget**, renewed every 20 ms on a
+separate authenticated `/authority` WebSocket beside `/arms`. Heartbeats continue
+while command acknowledgements are pending. Time in transit consumes the budget;
+delayed or expired packets cannot restart motion. Stop/focus revocation remains
+latched until a new explicit Start. Update both app and adapter: older versions
+cannot silently fall back to the previous heartbeat path.
+
+The remote budget is separate from the robot-local checks:
+
+| Check | Limit |
+| --- | --- |
+| Remote arm authority, from the captured input | 500 ms maximum |
+| UI capture age before sending movement authority | 100 ms |
+| Robot servo-loop gap | 50 ms |
+| Robot measured-arm feedback age | 100 ms |
+| SDK motor watchdog, fed by the local servo | 150 ms |
+| Arm tracking error | 2° |
+
+Local collision, joint, speed, acceleration, contact and base interlocks are
+unchanged. Reconnect starts read-only. After an interruption, create and review a
+fresh plan before starting. See [the arm authority protocol](docs/ARM_CONTROLLER.md#independent-remote-arm-authority).
 
 ## Driving
 
@@ -65,7 +89,7 @@ Release movement keys to request zero. **Space** or **Stop / Disarm** revokes mo
 
 Initial settings: wheel max 5 rad/s, translation magnitude <=0.2 normalized, yaw <=0.2 normalized, turn scale 0.5. Existing parking gains and slew are retained; axis snap and yaw hold are disabled for first calibration. Lift is disabled; arm control requires a separate explicit Enable Arms action. Requests are **normalized demands**, not m/s or rad/s body motion, odometry, or verified position. The displayed parking/fault flags are SDK reports.
 
-The UI captures input every 20 ms. The F# worker sends only fresh captures (100 ms maximum age), keeps at most 32 requests in flight with expiring input deadlines, and disconnects after a one-second non-arm response timeout. The adapter independently expires manual wheel motion after 500 ms (navigation after 150 ms), checks expiry before renewing, and invalidates old arm epochs. Its loop runs at 50 Hz, with SDK command timeout 200 ms and CAN timeout 200 ms. Zero commands use the configured slew; these timeouts are not a guaranteed physical stopping distance. Stop/disarm retains parking hold; adapter shutdown disables wheels.
+The UI captures input every 20 ms. The F# worker sends only fresh captures (100 ms maximum age), keeps at most 32 requests in flight with expiring input deadlines, and uses a 1 s armed-base reply timeout (3 s while disarmed). The adapter independently expires manual wheel motion after 500 ms (navigation after 150 ms), checks expiry before renewing, and invalidates old arm epochs. Its loop runs at 50 Hz, with SDK command timeout 200 ms and CAN timeout 200 ms. Zero commands use the configured slew; these timeouts are not a guaranteed physical stopping distance. Stop/disarm retains parking hold; adapter shutdown disables wheels.
 
 ## Camera previews
 
@@ -73,7 +97,7 @@ Visual base/arm telemetry is sampled together at 10 Hz while keyboard and moveme
 
 Connect automatically opens previews for **Head / downward stereo**, **Left wrist**, and **Right wrist**, using the serial assignments and streaming preferences already saved on Axol. No VR session is needed. Cameras do not arm wheels. The head preview shows one stereo eye (left by default, or right if selected in Axol's settings); depth and model inference are not started.
 
-Previews are JPEG, capped at 480 pixels wide and 5 frames per second per camera. Status shows opening, live, disabled, unassigned, stale, or a camera fault. Images clear after about 900 ms without a fresh received frame. These previews support supervised manual driving; they do not provide autonomous navigation.
+Remote previews are JPEG, capped at 320 pixels wide, quality 40 and 5 frames per second per camera. Simulation uses 480×300 test images. Status shows opening, live, disabled, unassigned, stale, or a camera fault. Images clear after about 900 ms without a fresh received frame. These previews support supervised manual driving; they do not provide autonomous navigation.
 
 SSH handshakes and camera warmup finish before the control connection starts. Video uses its own SSH connection and loopback WebSocket on the control port plus one: normally Windows `127.0.0.1:8767` forwards to Axol `127.0.0.1:8767`. Wheels remain on 8766, arms on 8768 through a third SSH connection. Endpoints stay private to loopback with camera/arm session tokens. Reserve all three ports; ports above 65533 cannot provide the full arm session.
 
@@ -89,21 +113,24 @@ Hardware check on the installed SDK 0.2.16: all three configured cameras produce
 
 ## Development simulation and tests
 
-FsIK hand translations now use package `0.1.0-local.7` with continuous timing.
-The **FsIK extra geometry audit** checkbox defaults on and can be changed only
-while holding or disconnected. Turning it off skips the additional 0.1 mm /
-0.1 degree per-sample audit. Required protocol, model/start identity, finite
-values, joint limits, other-arm immobility, velocity, acceleration, tip speed,
-general 5 mm / 5 degree path checks and collision checks remain enforced.
-This option never enables arms or starts a plan.
+All arm motion paths are planned in the Windows app's retained F# `Axol.Motion`
+service, using pinned FsIK `0.1.0-local.7` and FsMotion `0.1.0-local.4` packages.
+This covers manual joints/hands, saved poses and reset, policy/task trajectories,
+task joins/return, preparation raise/unfold and display-only geometry. Preparation
+candidate batches use up to eight parallel workers. The app imports the actual
+URDF and calibrated SDK collision profile; the robot independently validates the
+complete trajectory before review and explicit Start. Required joint, geometry,
+freshness, identity, speed, acceleration, tip-speed and contact guards remain.
+See [App-side F# arm planning](docs/APP_ARM_PLANNING.md) for inputs, transport,
+model validation, measured timings and the blocked SDK VR-reset endpoint.
 
-One numerical worker and its .NET child are reused serially within an arm
-connection, caching only immutable model chains and SDK compilation resources.
-Targets and trajectories are not cached. Replies must match a unique request ID
-and the current arm epoch. Cancellation, timeout, malformed replies and disconnect
-discard the worker; reconnect reads measured joints and never resumes old motion.
-The same controls apply to real and simulated sessions; physical commissioning
-of the new continuous trajectories remains an operator task.
+Each window retains one authenticated planning host and bounded immutable-model
+cache. Requests use a separate reverse SSH channel; high-rate camera presentation
+and animation stay outside Elmish. Planning progress is generation/epoch-bound.
+Cancellation, timeout, invalid replies or disconnect discard pending work;
+reconnect reads measured joints and never resumes an old movement. Real and
+simulated sessions use the same numerical service. Physical enabling and Start
+remain explicit operator actions.
 
 The desktop Simulation session sends measured arm joints over a one-way,
 nonblocking loopback UDP feed on port 8003. Start the read-only 3D viewer with
@@ -111,8 +138,8 @@ nonblocking loopback UDP feed on port 8003. Start the read-only 3D viewer with
 The launcher accepts `--python` for an environment containing `viser` and
 `yourdfpy`, and `--urdf` for the official Axol URDF with its mesh assets.
 Its defaults use the existing simulator environment/assets under
-`temp/mathnet-ik/Simulation`. The viewer follows measured joints from both SDK
-and FsIK plans only after explicit Start; it cannot send motor commands.
+`temp/mathnet-ik/Simulation`. The viewer follows measured joints from reviewed
+plans only after explicit Start; it cannot send motor commands.
 Missing telemetry is labeled stale after 500 ms and retains the last pose.
 This is kinematic visualization, without physical dynamics or room collisions.
 Only one Simulation session should feed the viewer at a time; competing fresh
@@ -128,12 +155,20 @@ dotnet test Axol.slnx -c Debug
 dotnet test Axol.slnx -c Release
 .\.venv\Scripts\python.exe -m unittest discover -s robot\tests -v
 dotnet tool restore
-dotnet fantomas src tests --check
+dotnet fantomas --check src
+dotnet fantomas --check tests
+dotnet build benchmarks/Axol.Ik.Benchmarks/Axol.Ik.Benchmarks.fsproj -c Release
 ```
 
 Client integration tests start isolated simulators and an SSH test server on ephemeral loopback ports. Set `AXOL_TEST_PYTHON` to use another interpreter with the test dependencies installed. These fixtures never import the Axol SDK or access hardware. The simulator launcher explicitly selects SIMULATION mode, displayed before Connect.
 
 Run both Debug and Release suites: VS Code Solution Explorer uses Debug by default, and its connection handshakes must work with unoptimized F# task continuations as well as Release code.
+
+Latest validation (2026-11-01): all 222 Release F# tests and 214 Python tests passed,
+along with five targeted Debug motion/latency tests, Fantomas, and the benchmark
+consumer build. The F# suite includes 103 Windows UI tests. Read-only deployment
+verified all 21 adapter assets by SHA-256, preparation support, and three live
+camera feeds. No physical movement was commissioned during these checks.
 
 ## Hardware acceptance and later work
 
@@ -143,7 +178,8 @@ Cosmos3 Edge can now propose bounded arm pose actions. See [the arm operator gui
 
 ## Layout
 
-- `src/Axol.Client`: immutable input/domain model, versioned protocol, transport runtime, DU/message-driven connection lifecycle, SSH transport and credential boundary.
+- `src/Axol.Motion`: app-side numerical planning, authenticated planning host, imported robot/collision model, preparation and task trajectories; consumes FsIK/FsMotion packages.
+- `src/Axol.Client`: immutable input/domain model, versioned protocol, independent arm authority channel, transport runtime, DU/message-driven connection lifecycle, SSH transport and credential boundary.
 - `src/Axol.Controller`: pure Elmish model/update, effect interpreter, Settings UI, keyboard/focus handling, desktop lifecycle.
 - `robot`: Linux SDK adapter, service/session supervisor, simulator, adapter tests.
 - `scripts`: manual launcher.
@@ -154,24 +190,28 @@ SDK behavior was inspected against [Almond's public Axol source](https://github.
 
 ## FsIK package
 
-IK geometry, bounded solving and trajectory timing are maintained in the standalone `D:\s\repos\FsIK` repository. The controller's `Axol.MathNetPlanner` process, Kinematics integration tests and benchmarks consume the local `FsIK` NuGet package. Its namespace is `FsIK`. The library derives from the allocation campaign champion and exposes immutable records, DUs and lists. The pinned `0.1.0-local.7` package includes double-precision geometry and reusable solver/trajectory scratch, plus bounded local IK for hand translations. Each accepted waypoint limits absolute joint change to 0.1 rad; failed local intervals are subdivided without global restart seeds. Exhausted limits reject the complete plan. See `D:\s\repos\FsIK\docs\PATH_CONTINUITY_RESULTS.md` for correctness, allocation and timing results.
+IK geometry, bounded solving and trajectory timing are maintained in the standalone `D:\s\repos\FsIK` repository. The controller's `Axol.Motion` service, Kinematics integration tests and benchmarks consume the local `FsIK` NuGet package. `Axol.MathNetPlanner` remains a legacy/offline JSON worker. Its namespace is `FsIK`. The library derives from the allocation campaign champion and exposes immutable records, DUs and lists. The pinned `0.1.0-local.7` package includes double-precision geometry and reusable solver/trajectory scratch, plus bounded local IK for hand translations. Each accepted waypoint limits absolute joint change to 0.1 rad; failed local intervals are subdivided without global restart seeds. Exhausted limits reject the complete plan. See `D:\s\repos\FsIK\docs\PATH_CONTINUITY_RESULTS.md` for correctness, allocation and timing results.
 
-The pinned `FsIKPackageVersion` is in `Directory.Packages.props`. `NuGet.Config` maps only FsIK to `../../repos/FsIK/artifacts/packages` (the existing `D:\s\repos\FsIK` checkout); other dependencies use nuget.org. Build the local package before restoring the controller on a fresh machine:
+The FsIK and FsMotion versions are pinned in `Directory.Packages.props`. `NuGet.Config` maps both packages to `../../repos/FsIK/artifacts/packages` (the sibling `D:\s\repos\FsIK` checkout); other dependencies use nuget.org. A fresh machine needs both pinned packages in that feed. When they do not yet exist, build them from the corresponding shared-library revision before restoring the controller:
 
 ```text
 dotnet fsi D:\s\repos\FsIK\scripts\Build.fsx pack
+dotnet pack D:\s\repos\FsIK\src\FsMotion\FsMotion.fsproj -c Release -o D:\s\repos\FsIK\artifacts\packages
+
+dotnet restore Axol.slnx
 dotnet test Axol.slnx -c Release
 ```
 
-For subsequent solver changes, bump `FsIKVersion` in the library, build and validate the new package, then update the controller's pinned `FsIKPackageVersion`. The Linux ARM64 planner bundle depends on the pinned package DLL and is rebuilt when that version changes. Package validation uses the frozen 1,100 known-reachable target corpus and independent NumPy oracle; see the FsIK README. `src/Axol.Kinematics` is no longer a controller source project. Robot JSON protocol, model identity, plan review and explicit Start remain controller responsibilities.
+Package versions are immutable; do not overwrite an existing local package. For subsequent solver changes, bump `FsIKVersion` in the library, build and validate the new package, then update the controller's pinned `FsIKPackageVersion`. The Linux ARM64 planner bundle depends on the pinned package DLL and is rebuilt when that version changes. Package validation uses the frozen 1,100 known-reachable target corpus and independent NumPy oracle; see the FsIK README. `src/Axol.Kinematics` is no longer a controller source project. Robot JSON protocol, model identity, plan review and explicit Start remain controller responsibilities.
 
 
 ## Offline collision planning and coordinated box demo
 
 The sibling [FsIK repository](https://github.com/fwaris/FsIK) contains the standalone
-FsMotion collision-planning component (`0.1.0-local.2`). It plans bounded joint-space
-routes with conservative capsule collision checks and fail-closed swept-edge
-validation. It is separate from IK and is not integrated into hardware execution.
+FsMotion collision-planning component (`0.1.0-local.4`). It plans bounded joint-space
+routes with calibrated capsule collision checks, swept-edge validation and shared
+trajectory timing. The app uses it for hardware plans subject to independent robot
+validation, operator review and explicit Start.
 
 A reproducible [two-arm cardboard-box example](examples/box-lift/BOX_DEMO.md)
 uses FsIK endpoint/local IK, FsMotion approach/return routes, and one shared clock

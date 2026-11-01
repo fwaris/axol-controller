@@ -80,6 +80,10 @@ type private WheelTimingEvent =
     | SentCommand of observed: int64 * sequence: int64 * command: ControlCommand * captured: int64
     | ReceivedReply of observed: int64 * reply: RobotReply
 
+type private WheelStopRequest =
+    | ExplicitWheelStop
+    | DrivingInputSuspended
+
 /// Owns a bounded input sender and one correlated acknowledgement reader.
 type ControllerRuntime(?diagnosticPath: string) =
     let gate = obj ()
@@ -145,16 +149,30 @@ type ControllerRuntime(?diagnosticPath: string) =
     let publish value = changed.Trigger value
     let current () = lock gate (fun () -> snapshot)
 
-    let stop () =
+    let stopWith request =
         let value =
             lock gate (fun () ->
+                // Focus loss must revoke pending/in-flight drive authority, but
+                // an already-disarmed base has no lease to revoke. Sending a
+                // redundant Stop would change the epoch of a reviewed arm plan.
+                let revoke =
+                    request = ExplicitWheelStop
+                    || pendingArm
+                    || not locallyStopped
+                    || navigation <> NoNavigation
+                    || positioning.IsSome
+                    || pendingPositioning.IsSome
+                    || (snapshot.Robot |> Option.exists _.Armed)
+
                 navigation <- NoNavigation
                 positioning <- None
                 pendingPositioning <- None
-                pendingStop <- true
+                pendingStop <- pendingStop || revoke
                 pendingArm <- false
                 locallyStopped <- true
-                revision <- revision + 1L
+
+                if revoke then
+                    revision <- revision + 1L
 
                 input <-
                     { input with
@@ -173,6 +191,8 @@ type ControllerRuntime(?diagnosticPath: string) =
                 snapshot)
 
         publish value
+
+    let stop () = stopWith ExplicitWheelStop
 
     let run identity (socket: ClientWebSocket) (cancellation: CancellationTokenSource) endpoint expectedSimulation =
         task {
@@ -574,7 +594,7 @@ type ControllerRuntime(?diagnosticPath: string) =
                 wasAllowed && not value.CanDrive)
 
         if mustStop then
-            stop ()
+            stopWith DrivingInputSuspended
 
     member _.Arm() : Result<unit, string> =
         lock gate (fun () ->
@@ -681,6 +701,8 @@ type ControllerRuntime(?diagnosticPath: string) =
             | _ -> Error "Navigation requires a stopped, fault-free robot and no pending command")
 
     member _.Stop() = stop ()
+
+    member _.SuspendDriving() = stopWith DrivingInputSuspended
 
     member _.Connect(endpoint: Uri, ?expectedSimulation: bool) : Result<unit, string> =
         if endpoint.Scheme <> "ws" || not endpoint.IsLoopback then

@@ -44,6 +44,7 @@ module ArmFixtures =
         JsonSerializer.SerializeToUtf8Bytes
             {| version = 1
                kind = "hello"
+               remote_authority = {| version = 1; budget_ms = 500 |}
                sequence = 0L
                ok = true
                error = Unchecked.defaultof<obj>
@@ -163,6 +164,52 @@ type ArmSimulator() =
             for suffix in [ ".arms"; ".base"; ".base.new" ] do
                 if File.Exists(prefix + suffix) then
                     File.Delete(prefix + suffix)
+
+type ArmLatencyProxy(access: ArmAccess, replyDelay: float, authorityDelay: float) =
+    let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+    let port = ArmFixtures.freePort ()
+    let info = ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
+
+    do
+        info.UseShellExecute <- false
+        info.CreateNoWindow <- true
+        info.RedirectStandardOutput <- true
+        info.RedirectStandardError <- true
+
+        for argument in
+            [ Path.Combine(root, "robot/tests/arm_latency_proxy.py")
+              "--port"
+              string port
+              "--upstream"
+              string access.Endpoint.Port
+              "--reply-delay"
+              string replyDelay
+              "--authority-delay"
+              string authorityDelay ] do
+            info.ArgumentList.Add argument
+
+    let child = Process.Start info |> Option.ofObj |> Option.get
+
+    do
+        child.BeginErrorReadLine()
+
+        let ready =
+            child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 8.).GetAwaiter().GetResult()
+
+        if String.IsNullOrWhiteSpace ready then
+            failwith "Delayed arm proxy did not start"
+
+    member _.Access =
+        { access with
+            Endpoint = Uri $"ws://127.0.0.1:{port}/arms" }
+
+    interface IDisposable with
+        member _.Dispose() =
+            if not child.HasExited then
+                child.Kill true
+
+            child.WaitForExit()
+            child.Dispose()
 
 module ArmTests =
     [<Theory>]
@@ -737,6 +784,62 @@ module ArmTests =
         Assert.Equal(Ok(), ArmAction.validate "axol" telemetry.ModelId ReturnToSdkRest)
 
 
+    [<Theory>]
+    [<InlineData(0.35, 0.0, false)>]
+    [<InlineData(0.35, 0.14, false)>]
+    [<InlineData(0.35, 0.14, true)>]
+    let ``independent authority survives delayed control replies and remote heartbeat latency``
+        replyDelay
+        authorityDelay
+        stopDuringMotion
+        =
+        task {
+            use simulator = new ArmSimulator()
+            use proxy = new ArmLatencyProxy(simulator.Access, replyDelay, authorityDelay)
+            let runtime = ArmRuntime()
+
+            try
+                runtime.Connect(proxy.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                runtime.Submit EnableArmJoints
+                do! until runtime false (phase HoldingArms)
+                runtime.Submit(PlanArmAction(TranslateHand(LeftArm, { Forward = 0.; Left = 0.; Up = 0.0508 })))
+                do! until runtime false (phase ReadyArmPlan)
+                let plan = runtime.Snapshot.Telemetry.Value.Plan.Value
+                Assert.True(plan.Duration.TotalSeconds > 1.5)
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                runtime.Submit(StartArmPlan plan.Id)
+                do! until runtime true (phase MovingArms)
+                let watch = Stopwatch.StartNew()
+
+                while watch.Elapsed.TotalSeconds < 1.0 do
+                    runtime.CaptureAuthority
+                        { CanMove = true
+                          CapturedAt = Stopwatch.GetTimestamp() }
+
+                    Assert.True(phase MovingArms runtime.Snapshot, sprintf "%A" runtime.Snapshot)
+                    do! Task.Delay 10
+
+                if stopDuringMotion then
+                    runtime.SuspendMovement()
+                    // A subsequent fresh sample cannot cancel the explicit revoke.
+                    runtime.CaptureAuthority
+                        { CanMove = true
+                          CapturedAt = Stopwatch.GetTimestamp() }
+
+                    do! until runtime true (phase HoldingArms)
+                    Assert.True(runtime.Snapshot.Telemetry.Value.Plan.IsNone)
+                else
+                    do! until runtime true (phase HoldingArms)
+                    Assert.StartsWith("Target reached; holding", runtime.Snapshot.Telemetry.Value.Reason)
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
 module ArmTimeoutTests =
     [<Theory>]
     [<InlineData(1.0, false, false)>]
@@ -758,10 +861,18 @@ module ArmTimeoutTests =
 
             info.ArgumentList.Add
                 """
-import asyncio,json,os,base64
+import asyncio,json,os,base64,time
 from websockets.asyncio.server import serve
 template=json.loads(base64.b64decode(os.environ['AXOL_TEST_HELLO']))
 async def peer(socket):
+    if socket.request.path=='/authority':
+        hello=json.loads(await socket.recv())
+        common=dict(version=1,generation=template['status']['generation'])
+        await socket.send(json.dumps(dict(common,kind='authority_hello',budget_ms=500,server_time=time.monotonic())))
+        async for raw in socket:
+            request=json.loads(raw)
+            await socket.send(json.dumps(dict(common,kind='authority_ack',sequence=request['sequence'],server_time=time.monotonic())))
+        return
     await socket.recv()
     await socket.send(json.dumps(template))
     first=True
@@ -869,11 +980,19 @@ module PlanningFocusTests =
 
             info.ArgumentList.Add
                 """
-import asyncio,json,os,base64
+import asyncio,json,os,base64,time
 from websockets.asyncio.server import serve
 template=json.loads(base64.b64decode(os.environ['AXOL_TEST_HELLO']))
 template['status'].update(phase=os.environ['AXOL_TEST_PHASE'],enabled=True,mode_active=True)
 async def peer(socket):
+    if socket.request.path=='/authority':
+        hello=json.loads(await socket.recv())
+        common=dict(version=1,generation=template['status']['generation'])
+        await socket.send(json.dumps(dict(common,kind='authority_hello',budget_ms=500,server_time=time.monotonic())))
+        async for raw in socket:
+            request=json.loads(raw)
+            await socket.send(json.dumps(dict(common,kind='authority_ack',sequence=request['sequence'],server_time=time.monotonic())))
+        return
     await socket.recv()
     await socket.send(json.dumps(template))
     async for raw in socket:
@@ -990,3 +1109,18 @@ module PolicyProtocolTests =
         Assert.Equal(String.replicate 64 "a", value.GetProperty("digest").GetString())
         Assert.True(value.GetProperty("scene_clear").GetBoolean())
         Assert.False(value.GetProperty("can_move").GetBoolean())
+
+
+    [<Theory>]
+    [<InlineData("authority_id")>]
+    [<InlineData("authority_epoch")>]
+    [<InlineData("authority_deadline")>]
+    let ``task payload cannot override remote authority fields`` field =
+        Assert.Throws<System.ArgumentException>(fun () ->
+            ArmProtocol.encode
+                (ArmFixtures.telemetry ())
+                1L
+                ArmAuthority.empty
+                (TaskCommand("task_pulse", sprintf "{\"%s\":null}" field))
+            |> ignore)
+        |> ignore

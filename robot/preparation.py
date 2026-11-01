@@ -198,6 +198,7 @@ class Preparation:
             if plan["preparation_profile"]=="preparation_unfold":
                 base=self.stationary()
                 if self.park!=(base["generation"],base["epoch"]) or not self.geometry or plan["preparation_binding"]["geometry_id"]!=self.geometry["id"]:raise ValueError("Table geometry binding expired")
+            c.remote_authority.begin(message)
             self.motion_started=c.clock();self.motion_stage=0;self.motion_wait=None
             c.state=replace(c.state,phase="moving",started=c.clock(),last_authority=c.clock(),reason="Executing explicitly reviewed preparation")
             self.stage="raising" if plan["preparation_profile"]=="preparation_raise" else "unfolding"

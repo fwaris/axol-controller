@@ -6,14 +6,22 @@ to a dedicated Python arm service through a separate SSH connection at
 binds only to Axol loopback, reads the installed settings, and uses the existing
 Rust controller. No VR is required.
 
+All numerical arm planning runs in the app's `Axol.Motion` F# library, using
+pinned FsIK/FsMotion packages and the actual robot model. The robot independently
+validates the returned trajectory before review and explicit Start. Planning and
+collision-model inputs are described in [App-side F# arm planning](APP_ARM_PLANNING.md).
+Remote arm authority uses the separate 500 ms channel described [below](#independent-remote-arm-authority); robot-local watchdogs remain unchanged.
+
 ## Operator workflow
 
-1. Launch `scripts/Start-Controller.ps1`, open Settings, and Connect as usual.
+1. Launch `scripts/Start-Controller.ps1`, open Setup, and Connect as usual.
    Connect reads arm positions; it does **not** enable arms or wheels.
 2. Scroll to **Arms / Cosmos**. Check the workspace and supervise the robot.
    **Enable Arms / Hold** enables seven joints per arm and holds the measured
    pose. Gripper motors are excluded, avoiding jaw opening/calibration.
-   Base driving stays locked until disconnect.
+   Ordinary base driving stays locked while arm mode is active. The separate
+   [preparation positioning workflow](TASK_PREPARATION.md) requires a verified carry
+   pose and explicit positioning preparation/arming.
    Measured angles up to **0.2° outside a model limit** are accepted for
    enabling/holding and planning, covering the observed −0.030° elbow reading. Larger
    deviations are refused. The SDK still clamps targets to its installed
@@ -67,7 +75,7 @@ installed SDK rest angles and any saved `teleop.rest_pose_left/right` overrides.
 The hardware target is the SDK IK worker's settled VR startup pose, not just these raw angles. Both arms are included; grippers are excluded. Review all joint targets and the
 duration, then press **Start reviewed plan**. After completion, request a hand
 translation and plan it from the fresh measured rest pose. Reset never starts
-automatically, and uses the SDK model regardless of the hand-planner selection.
+automatically. The app plans against the exported SDK model and reset configuration.
 
 Reset uses a slow quintic joint return with the existing joint, velocity,
 acceleration, tip-speed and cross-arm limits. For SDK capsule overlaps already
@@ -154,14 +162,16 @@ and Start. Compound or ambiguous requests continue through Cosmos.
 Numeric inch distances are converted to metres before inference. For an explicit
 raise/lower request with one metre distance, the numeric schema preserves that
 distance rather than letting the model round it (2 inches = 0.0508 metres).
-The model supplies a proposal; the separate robot planner checks physical
-reachability. Rejected malformed replies include a bounded excerpt of Cosmos's
+The model supplies a proposal; the app's F# planner checks reachability and
+collision geometry, followed by independent robot acceptance. Rejected malformed replies include a bounded excerpt of Cosmos's
 response in the chat, which can be copied for troubleshooting.
 
 Cosmos returns a typed proposal, never joint trajectories or motor authority.
-Heavy SDK IK and planning run in an isolated worker process. First use can take
-several minutes for JAX compilation; the arms keep holding meanwhile. Stop
-cancels the worker and invalidates its result.
+Numerical route search, IK and retiming run in the app, with bounded parallel
+preparation work. A separate authenticated reverse SSH channel carries model
+inputs and complete trajectories. The robot retains final SDK acceptance and
+local execution checks. Missing planning service, cancellation or an invalid
+result leaves no startable plan. Stop cancels outstanding work and retains hold.
 
 ## Limits and lifecycle
 
@@ -171,10 +181,12 @@ Targets run at 120 Hz through the installed 240 Hz Rust controller with its
 requires at most 5 mm position/path error and 5° orientation error. Measured
 joint convergence must be within 2°; failures cancel and hold.
 
-The service validates joint limits, SDK torso/arm collision distances, and a
-conservative sampled cross-arm clearance approximation. These checks do not
-model objects, people, cables, loads, or full link meshes. Use a supervised,
-clear workspace. External collision perception is a future extension.
+The app imports the robot URDF, full-link/open-gripper envelopes and calibrated
+SDK collision capsules. It validates complete retimed paths; the robot repeats
+independent geometry/SDK checks before accepting them. Confirmed table geometry
+also constrains preparation unfolding. Objects, people, cables and loads outside
+that model remain operator responsibilities; external collision perception is
+a future extension. See [the model contract](APP_ARM_PLANNING.md#inputs-and-model).
 
 Commands use per-connection generations, increasing sequence numbers and
 motion epochs. Only one client owns the arms; the F# transport keeps one pending
@@ -217,8 +229,9 @@ upstream reference.
 Stationary arm commands/status have a bounded 3 s acknowledgement deadline to
 tolerate SDK startup and planning-related delays. Start, movement pulses, and
 every command while the latest status is Moving retain the 750 ms deadline.
-The robot's 150 ms movement-authority expiry, SDK watchdogs, telemetry limits,
-and explicit Start requirements are unchanged. No timeout retries a command or
+Remote arm movement authority has a 500 ms input-to-robot budget, renewed on a
+separate authenticated channel; SDK watchdogs, telemetry limits and explicit
+Start requirements are unchanged. No timeout retries a command or
 reconnects automatically. Errors identify the command, phase and deadline;
 disconnect/reconnect the complete session before planning again.
 
@@ -236,7 +249,16 @@ Regression checks cover a 1 s stationary reply delay, a stationary delay beyond
 and never enable hardware.
 
 
-## Settled VR startup baseline
+## Historical implementation and commissioning notes
+
+The following dated records describe earlier implementations and numerical or
+physical checks. Current planning runs in `Axol.Motion`; see the current model
+and acceptance contract above. Earlier successful VR-reset trials do not imply
+that today's configured endpoint passes: the current imported SDK profile rejects
+that endpoint for about 1.9 mm of elbow/base clearance shortage, while the
+recorded training-ready target passes. Collision floors are unchanged.
+
+### Settled VR startup baseline
 
 VR startup constructs `IKWorker`, calls `_settle_rest_pose`, updates its rest
 angles, and computes the startup trajectory to that settled pose. The configured
@@ -293,7 +315,8 @@ channels. Previously every non-Arm base reply had a 1 s deadline, even while
 the wheels were disarmed and the operator was enabling arms. Disarmed base
 replies now have a bounded 3 s deadline. Armed base replies retain 1 s, explicit
 wheel Arm retains 10 s. Manual wheel input now has a 500 ms lease; navigation
-retains 150 ms, and the arm controller's own movement watchdog is unchanged. No command is retried, queued as a backlog, or automatically resumed.
+retains 150 ms. Arm remote authority uses its separate 500 ms budget; robot-local
+servo and feedback checks remain unchanged. No command is retried, queued as a backlog, or automatically resumed.
 
 Timeout errors now identify the base command, armed state and deadline. Copied
 arm diagnostics include the session message, session error and base transport
@@ -398,3 +421,42 @@ Native reset planning now leaves the inherited realtime CPU before JAX work,
 using the SDK IK core (or a background core when IK and realtime overlap).
 
 The operator-controlled compact carry and table-aware training-ready preparation workflow is documented in [Task preparation](TASK_PREPARATION.md). It uses separate positioning authority; ordinary wheel arming remains locked in arm manipulation.
+
+
+## Independent remote arm authority
+
+The client and adapter negotiate authority protocol version 1 with a 500 ms
+budget. Updated clients require matching adapters. The existing `/arms` socket
+continues to serialize commands and acknowledgements; `/authority` uses its own
+authenticated socket on the same forwarded port and cannot claim motor ownership.
+Its 20 ms sender and reply reader run independently. A slow Start acknowledgement,
+preview reply, or clock acknowledgement does not gate heartbeat delivery.
+
+Each explicit Start creates a unique authority ID bound to that request's motion
+epoch and arm-session generation. Ordinary plans, preparation raise/unfold,
+reviewed policy segments and task starts/returns all use this mechanism. The
+original Start epoch remains the heartbeat binding when task setup advances the
+control epoch internally. Ordinary command generation/sequence/epoch checks are
+unchanged.
+
+Heartbeats use only the latest UI capture, still limited to 100 ms age. A
+conservative monotonic robot-clock estimate with a 5 ms reserve sets an absolute
+deadline at most 500 ms after that capture; time in transit consumes the budget.
+Robot checks reject excessive deadlines. Expired, queued, superseded or old-ID
+packets cannot extend or revive expired authority. Clock replies have one pending
+latest-only slot, and writes have a 100 ms client budget. Stop/focus revocation is
+latched for the current ID, including when revocation arrives before Start. A
+fresh capture alone cannot resume movement; a new reviewed explicit Start is
+required. Channel loss stops movement and retains joint holding torque.
+
+Only the remote operator-authority budget changed. The robot's 50 ms servo-gap
+guard, 100 ms measured-feedback freshness, 2° tracking tolerance, SDK's 150 ms
+watchdog, collision/limit/speed checks, base interlock, and navigation deadlines
+remain unchanged. The local 120 Hz servo continues feeding the SDK independently
+of the remote connection. Reconnect starts read-only.
+
+Regression tests cover exact 500 ms expiry, packets delayed in transit, old and
+revoked IDs, authentication/ownership, replay, blocked acknowledgement writers,
+channel loss, full simulated motion with 350 ms control-reply delay and 280 ms
+heartbeat RTT, and Stop during a delayed acknowledgement. These tests do not
+enable physical motors.

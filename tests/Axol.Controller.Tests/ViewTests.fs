@@ -681,6 +681,7 @@ module ViewTests =
             waitFor "Owned simulation window did not finish cleanup" (fun () -> not window.IsVisible)
 
     let private assertReconnect (repository: SettingsRepository) root videoPort =
+        use planningService = new Axol.Motion.AppPlanningHost()
         let controlPort = videoPort - 1
 
         let start =
@@ -704,6 +705,8 @@ module ViewTests =
             System.Diagnostics.ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
 
         armsStart.UseShellExecute <- false
+        armsStart.Environment["AXOL_APP_PLANNER_PORT"] <- string planningService.Port
+        armsStart.Environment["AXOL_APP_PLANNER_TOKEN"] <- planningService.Token
         armsStart.CreateNoWindow <- true
         armsStart.RedirectStandardOutput <- true
         armsStart.Environment["AXOL_CONTROLLER_INTERLOCK"] <- interlock
@@ -761,6 +764,7 @@ module ViewTests =
 
                     MainWindow(
                         settingsRepository = repository,
+                        planningService = planningService,
                         taskWorkspacePath =
                             Path.Combine(
                                 Path.GetTempPath(),
@@ -980,7 +984,13 @@ module ViewTests =
 
                         waitFor "Previous Stop had not returned to holding" (fun () -> armPhase "HoldingArms")
                         click "Clear Cosmos chat"
-                        click "Use MathNet IK"
+
+                        Assert.True(
+                            window.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? SelectableTextBlock as item -> item.Text = "Arm planning: F# on this computer"
+                                | _ -> false)
+                        )
 
                         let translationRequest =
                             window.GetVisualDescendants()
@@ -1020,7 +1030,7 @@ module ViewTests =
                                     Some item.Text
                                 | _ -> None)
 
-                        Assert.Contains("MathNet", preview)
+                        Assert.Contains("App F#", preview)
                         window.Activate()
                         Dispatcher.UIThread.RunJobs()
                         Assert.True(window.IsActive, "The headless controller must be active before Start")

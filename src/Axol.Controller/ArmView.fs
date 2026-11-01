@@ -77,42 +77,9 @@ module ArmView =
                             | Some _ ->
                                 "Arms are already enabled. Choose a hand or joint plan, or optionally reset to the VR baseline."
                     )
-                    label ("Hand translation planner: " + ArmPlanner.name model.HandPlanner)
-                    WrapPanel.create
-                        [ WrapPanel.children
-                              [ button
-                                    "Use SDK IK"
-                                    (ControllerState.canSelectHandPlanner model)
-                                    (SelectHandPlanner SdkPlanner)
-                                    dispatch
-                                button
-                                    "Use MathNet IK"
-                                    (ControllerState.canSelectHandPlanner model)
-                                    (SelectHandPlanner MathNetPlanner)
-                                    dispatch ] ]
-                    CheckBox.create
-                        [ CheckBox.name "FsIKExtraChecks"
-                          CheckBox.content "FsIK extra geometry audit"
-                          CheckBox.isChecked (model.HandChecks = FullChecks)
-                          CheckBox.isEnabled (
-                              model.HandPlanner = MathNetPlanner && ControllerState.canSelectHandPlanner model
-                          )
-                          CheckBox.onIsCheckedChanged (fun event ->
-                              match event.Source with
-                              | :? CheckBox as control ->
-                                  dispatch (
-                                      SelectFsIKChecks(
-                                          if control.IsChecked.GetValueOrDefault() then
-                                              FullChecks
-                                          else
-                                              RequiredChecks
-                                      )
-                                  )
-                              | _ -> ()) ]
+                    label "Arm planning: F# on this computer"
                     label
-                        "Optional audit: stricter straightness/orientation checks. Joint bounds, speed, acceleration, collision checks and explicit Start remain required. FsIK uses continuous timing and reuses the planner worker."
-                    label
-                        "MathNet is an experimental hand-translation planner. It holds orientation and the other arm. Joint steps and saved poses use the SDK planner. Choosing a planner does not enable or move the arms."
+                        "FsIK hand translation and FsMotion collision-aware routes use the robot's URDF, calibrated collision geometry and measured joints. The robot checks the trajectory again before review and Start."
                     label
                         "Base driving is locked in arm manipulation. Navigation hold permits only individually reviewed base steps while arms stay fixed. Manual arm mode leaves grippers untouched. Measured angles up to 0.2° outside a joint limit allow Enable/Hold and planning; planning uses the nearest legal boundary and shows any adjustment for review. Motion targets use model limits. Supervise with a clear workspace; external obstacles are not modeled."
                     View.createWithKey
@@ -226,7 +193,7 @@ module ArmView =
                                     label
                                         "Start becomes available after a validated plan preview. Connect, confirm the workspace, Enable Arms / Hold, then Set VR baseline / Plan only." ] ]
                     label
-                        "Set VR baseline uses the native SDK VR reset, including its configured speed and contact guard. Review both arms, then Start. Reset is optional; other plans start from the measured pose. Later plans use fresh measured joints; grippers stay unchanged."
+                        "Set VR baseline is planned on this computer and preserves the configured SDK contact and command-step guards. Review both arms, then Start. Reset is optional; other plans start from the measured pose. Later plans use fresh measured joints; grippers stay unchanged."
                     label "MANUAL JOINT CONTROL"
                     label
                         "Set a step in degrees (up to 5°). − / + plans one joint change; review the targets, then press Start reviewed plan."

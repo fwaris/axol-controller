@@ -23,10 +23,20 @@ LOCK = Path("/run/axol-controller.lock")
 STATE = Path("/run/axol-controller-state.json")
 
 
-def authorize_stdin(stream, output):
-    """No ownership or service changes until the authenticated app says START."""
+def authorize_stdin(stream, output, planning=None):
+    "No ownership or service changes until the authenticated app says START."
     print("SESSION_AUTHENTICATED", file=output, flush=True)
-    return stream.readline().strip() == "AXOL_START"
+    line=stream.readline(4096).strip()
+    if line.startswith("AXOL_APP_PLANNER "):
+        data=json.loads(line[len("AXOL_APP_PLANNER "):])
+        if (not isinstance(data,dict) or set(data)!={"port","token"}
+            or type(data["port"]) is not int or not 1<=data["port"]<=65535
+            or not isinstance(data["token"],str) or not re.fullmatch("[0-9a-f]{64}",data["token"])):
+            raise ValueError("Invalid loopback app planning configuration")
+        if planning is not None:planning.update(data)
+        line=stream.readline(4096).strip()
+    return line == "AXOL_START"
+
 
 
 def monitor_stdin(stream, stop):
@@ -291,7 +301,7 @@ def run_session(args):
             if args.port <= 65533:
                 arm_token = secrets.token_hex(32)
                 arms = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("arm_server.py")), "--port", str(args.port + 2)],
-                    env=dict(environment, AXOL_CONTROLLER_ARM_TOKEN=arm_token), stdout=subprocess.PIPE, stderr=sys.stderr,
+                    env=dict(environment, AXOL_CONTROLLER_ARM_TOKEN=arm_token, **({'AXOL_APP_PLANNER_PORT':str(args.app_planning['port']),'AXOL_APP_PLANNER_TOKEN':args.app_planning['token']} if getattr(args,'app_planning',None) else {})), stdout=subprocess.PIPE, stderr=sys.stderr,
                     start_new_session=True, pass_fds=(descriptor,))
                 import select
                 if not select.select([arms.stdout], [], [], 8)[0] or not arms.stdout.readline(256).startswith(b"ARM_READY "):
@@ -359,7 +369,9 @@ def main():
         with ownership():
             restore_saved_service()
     else:
-        if not args.stdin_control or authorize_stdin(sys.stdin, sys.stdout):
+        planning={}
+        if not args.stdin_control or authorize_stdin(sys.stdin, sys.stdout, planning):
+            args.app_planning=planning
             run_session(args)
 
 

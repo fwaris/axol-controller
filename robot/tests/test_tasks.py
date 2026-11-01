@@ -182,8 +182,9 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.controller.tasks.run)
     async def test_heartbeat_expiry_stops_continuous_motion(self):
         await self.begin("continuous");await self.predict()
-        for _ in range(22):
+        for step in range(62):
             self.now+=1/RATE;self.refresh();await self.controller.read_state();await self.controller.tick()
+            if step in (21,58):self.assertEqual("moving",self.controller.state.phase)
         self.assertEqual("holding",self.controller.state.phase)
         self.assertIsNone(self.controller.tasks.run)
 

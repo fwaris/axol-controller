@@ -414,6 +414,9 @@ def validate_reset_config(config):
 
 def plan(request, simulate=False):
     global _planning_context, _collision_check
+    if os.environ.get('AXOL_APP_PLANNER_PORT'):
+        from app_motion_bridge import plan_on_app
+        return plan_on_app(request, simulate)
     if request.get("action", {}).get("kind") in ("preparation_raise", "preparation_unfold"):
         from preparation_planner import plan as prepare_plan
         if _planning_context is not None and _planning_context[0] == simulate:

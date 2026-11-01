@@ -124,6 +124,8 @@ class Server(paramiko.ServerInterface):
         self.remote_port = remote_port
         self.delay = delay
         self.destinations = {}
+        self.reverse_listeners = {}
+        self.transport = None
 
     def event(self, text):
         with (self.root / "events.log").open("a", encoding="utf-8") as output:
@@ -144,6 +146,37 @@ class Server(paramiko.ServerInterface):
             return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
         self.destinations[chanid] = destination
         return paramiko.OPEN_SUCCEEDED
+
+    def check_port_forward_request(self,address,port):
+        if address!='127.0.0.1':return False
+        listener=socket.socket()
+        listener.bind((address,port));listener.listen(8);listener.settimeout(.2)
+        actual=listener.getsockname()[1]
+        self.reverse_listeners[(address,actual)]=listener
+        self.event('PLANNING_TUNNEL')
+        def accept():
+            while self.transport.is_active():
+                try:peer,origin=listener.accept()
+                except socket.timeout:continue
+                except OSError:break
+                def bridge(peer=peer,origin=origin):
+                    channel=self.transport.open_forwarded_tcpip_channel((address,actual),origin)
+                    def outgoing():
+                        try:
+                            while data:=peer.recv(8192):channel.sendall(data)
+                        except OSError:pass
+                        finally:channel.shutdown_write()
+                    threading.Thread(target=outgoing,daemon=True).start()
+                    try:
+                        while data:=channel.recv(8192):peer.sendall(data)
+                    finally:channel.close();peer.close()
+                threading.Thread(target=bridge,daemon=True).start()
+        threading.Thread(target=accept,daemon=True).start()
+        return actual
+
+    def cancel_port_forward_request(self,address,port):
+        listener=self.reverse_listeners.pop((address,port),None)
+        if listener is not None:listener.close()
 
     def check_channel_exec_request(self, channel, command):
         if PASSWORD.encode() in command or SUDO.encode() in command:
@@ -190,6 +223,11 @@ class Server(paramiko.ServerInterface):
             self.event("SUDO_AUTH")
             channel.sendall(b"SESSION_AUTHENTICATED\n")
             instruction = stream.readline().strip()
+            if instruction.startswith(b'AXOL_APP_PLANNER '):
+                data=json.loads(instruction[len(b'AXOL_APP_PLANNER '):])
+                if not 1<=data['port']<=65535 or len(data['token'])!=64:raise ValueError('Bad planning configuration')
+                self.event('PLANNING_CONFIGURED')
+                instruction=stream.readline().strip()
             if instruction != b"AXOL_START":
                 self.event("CANCEL_BEFORE_START " + (instruction.decode() if instruction in (b"", b"AXOL_STOP") else f"unexpected bytes={len(instruction)}"))
                 channel.send_exit_status(0)
@@ -268,6 +306,7 @@ class Server(paramiko.ServerInterface):
 def connection(sock, key, root, remote_port, delay):
     transport = paramiko.Transport(sock)
     server = Server(root, remote_port, delay)
+    server.transport=transport
     # Paramiko keeps weak channel references. Retain accepted session channels
     # until closed, including the interval before the exec request arrives.
     channels = []
@@ -286,6 +325,7 @@ def connection(sock, key, root, remote_port, delay):
         pass
     finally:
         transport.close()
+        for listener in server.reverse_listeners.values():listener.close()
 
 
 def forward(channel, destination):

@@ -11,7 +11,8 @@ type ArmReply =
       Accepted: bool
       Error: string option
       Status: ArmTelemetry
-      Policy: string option }
+      Policy: string option
+      RemoteAuthorityVersion: int option }
 
 module ArmProtocol =
     exception private ArmConnectionRefused of string
@@ -79,6 +80,7 @@ module ArmProtocol =
             | false, _ -> SdkPlanner
             | true, item when item.GetString() = "sdk" -> SdkPlanner
             | true, item when item.GetString() = "mathnet" -> MathNetPlanner
+            | true, item when item.GetString() = "fsharp" -> AppFSharpPlanner
             | _ -> raise (InvalidDataException "Unknown arm plan solver.")
           Start = pose (value.GetProperty "start")
           Target = pose (value.GetProperty "target")
@@ -162,6 +164,11 @@ module ArmProtocol =
                     match root.TryGetProperty "policy" with
                     | true, item when item.ValueKind = JsonValueKind.Object -> Some(item.GetRawText())
                     | _ -> None
+                  RemoteAuthorityVersion =
+                    match root.TryGetProperty "remote_authority" with
+                    | true, value when value.GetProperty("budget_ms").GetInt32() = 500 ->
+                        Some(value.GetProperty("version").GetInt32())
+                    | _ -> None
                   Status =
                     { Generation = generation
                       Epoch = epoch
@@ -183,11 +190,19 @@ module ArmProtocol =
         | ArmConnectionRefused reason -> Error("Arm connection refused: " + reason)
         | error -> Error("Invalid arm reply: " + error.Message)
 
-    let encode (status: ArmTelemetry) (sequence: int64) authority command =
+    let private encodeCore (remote: ArmRemoteGrant option) (status: ArmTelemetry) (sequence: int64) authority command =
         use stream = new MemoryStream()
         use writer = new Utf8JsonWriter(stream)
         writer.WriteStartObject()
         writer.WriteNumber("version", 1)
+
+        match remote with
+        | Some grant ->
+            writer.WriteString("authority_id", string grant.Id)
+            writer.WriteNumber("authority_epoch", grant.Epoch)
+            writer.WriteNumber("authority_deadline", grant.Deadline)
+        | None -> ()
+
         writer.WriteString("generation", status.Generation.ToString())
         writer.WriteNumber("sequence", sequence)
         writer.WriteNumber("epoch", status.Epoch)
@@ -225,7 +240,17 @@ module ArmProtocol =
 
             for property in document.RootElement.EnumerateObject() do
                 if
-                    set [ "version"; "generation"; "epoch"; "sequence"; "kind"; "can_move"; "age_ms" ]
+                    set
+                        [ "version"
+                          "generation"
+                          "epoch"
+                          "sequence"
+                          "kind"
+                          "can_move"
+                          "age_ms"
+                          "authority_id"
+                          "authority_epoch"
+                          "authority_deadline" ]
                     |> Set.contains property.Name
                 then
                     invalidArg "payload" "Reserved transport field"
@@ -333,3 +358,9 @@ module ArmProtocol =
         writer.WriteEndObject()
         writer.Flush()
         stream.ToArray()
+
+    let encode status sequence authority command =
+        encodeCore None status sequence authority command
+
+    let encodeRemote grant status sequence authority command =
+        encodeCore (Some grant) status sequence authority command

@@ -76,7 +76,7 @@ class TaskExecutor:
             return
         age=message.get("age_ms")
         fresh=type(age) in (int,float) and math.isfinite(age) and 0<=age<=100 and message.get("can_move") is True
-        if fresh: c.state=replace(c.state,last_authority=now)
+        if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_pulse":
             self.check_identity(message)
             if not fresh: raise ValueError("Task application heartbeat expired")
@@ -103,6 +103,7 @@ class TaskExecutor:
                 raise ValueError("Saved start pose identity mismatch")
             if not fresh: raise ValueError("Explicit task start requires fresh application authority")
             c.stop("New explicit task authority; previous motion discarded")
+            c.remote_authority.begin(message)
             c.state=replace(c.state,last_authority=now)
             self.run=dict(id=run_id,deadline=now+limit,mode=mode,workspace=table,
                           task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True)
@@ -180,6 +181,7 @@ class TaskExecutor:
         elif kind=="task_execute":
             plan=self.match_plan(message)
             if not self.reviewed: raise ValueError("Current simulator playback must finish before execution")
+            c.remote_authority.begin(message)
             self.start(plan,message)
             self.event("started",plan_id=plan["id"])
         elif kind=="task_pause":
@@ -332,7 +334,7 @@ class TaskExecutor:
         self.require_ready()
         if c.clock()>self.run["deadline"]: raise ValueError("Task time limit reached")
         # Authority is separate from model output; continuous/return was granted by task_begin.
-        if c.clock()-c.state.last_authority>=.150:
+        if c.remote_authority.expired(c.state.last_authority):
             raise ValueError("Application movement authority expired")
         if self.observation:
             if c.clock()-self.observation["seen"]>30: raise ValueError("Observation expired")

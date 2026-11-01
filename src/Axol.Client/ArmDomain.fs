@@ -141,12 +141,14 @@ type ArmPhase =
 type ArmPlanner =
     | SdkPlanner
     | MathNetPlanner
+    | AppFSharpPlanner
 
 module ArmPlanner =
     let name =
         function
         | SdkPlanner -> "SDK"
         | MathNetPlanner -> "MathNet"
+        | AppFSharpPlanner -> "App F#"
 
 type ArmPlanPreview =
     { Id: Guid
@@ -244,3 +246,8 @@ type ArmChatReply =
     | ClarifyArmRequest of string
     | SuggestArmAction of ArmAction * string
     | RejectArmRequest of string
+
+type ArmRemoteGrant =
+    { Id: Guid
+      Epoch: int64
+      Deadline: float }

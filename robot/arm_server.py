@@ -238,8 +238,9 @@ class State:
 
 class PlanningSession:
     """Serial numerical worker; cancellation discards the entire process tree."""
-    def __init__(self, simulation):
+    def __init__(self, simulation, binding=None):
         self.simulation = simulation
+        self.binding = binding
         self.process = None
         self.lock = asyncio.Lock()
 
@@ -264,6 +265,8 @@ class PlanningSession:
         await process.wait()
 
     async def request(self, request):
+        if self.binding is not None:
+            request = dict(request, execution_binding=self.binding())
         async with self.lock:
             try:
                 if self.process is None or self.process.returncode is not None:
@@ -299,10 +302,12 @@ class PlanningSession:
 
 
 class ArmController:
-    def __init__(self, backend, interlock, clock=time.monotonic):
+    def __init__(self, backend, interlock, clock=time.monotonic, remote_authority_required=False):
         self.backend = backend
         self.interlock = interlock
         self.clock = clock
+        from arm_authority import RemoteAuthority
+        self.remote_authority=RemoteAuthority(clock,remote_authority_required)
         self.state = State()
         self.operation = None  # at most one enabling/planning resource
         self.navigation_pose = None
@@ -311,7 +316,7 @@ class ArmController:
         self.target = None     # latest target only, never a network trajectory queue
         self.last_tick = clock()
         self.closed = False
-        self.planning_session = PlanningSession(backend.simulation)
+        self.planning_session = PlanningSession(backend.simulation, lambda: dict(generation=self.state.generation, epoch=self.state.epoch))
         self.policy_observation = None
         self.policy_delivery = None
         self.policy_sent_plan = None
@@ -355,6 +360,7 @@ class ArmController:
             self.state = replace(self.state, phase="faulted", fault=str(error), reason=str(error))
 
     def stop(self, reason):
+        self.remote_authority.revoke()
         self.preparation.interrupt(reason)
         task_run = (self.tasks.run or {}).get("id")
         self.tasks.cancel()
@@ -425,6 +431,7 @@ class ArmController:
                     f"{item['joint']} {item['measured_deg']:.3f}° → {item['planned_deg']:.3f}° ({item['source']})"
                     for item in adjustments)
                 reason = ("MathNet IK: review plan, then click Start" if planner == "mathnet"
+                          else "App F# planner: review plan, then click Start" if plan.get('planner') == 'fsharp'
                           else "SDK planner: review plan, then click Start")
                 if plan.get("baseline") == "vr_settled_rest":
                     reason = "Native SDK VR reset: review both arms, then click Start"
@@ -453,7 +460,7 @@ class ArmController:
         if self.state.phase == "moving":
             paused = ("Native SDK reset exceeded its 30-second playback limit" if self.state.plan.get("native_reset") and now-self.state.started >= 30 else
                       f"Control-loop gap {gap*1000:.1f} ms exceeds 50 ms" if gap > .05 else
-                      f"Movement authority age {(now-self.state.last_authority)*1000:.1f} ms reached 150 ms" if now-self.state.last_authority >= .150 else
+                      "Remote movement authority expired; 500 ms budget" if self.remote_authority.expired(self.state.last_authority) else
                       f"Arm telemetry age {(now-self.state.seen)*1000:.1f} ms exceeds 100 ms" if now-self.state.seen > .100 else
                       self.interlock.stationary_error())
             if paused is not None:
@@ -721,12 +728,13 @@ class ArmController:
                         self.backend.begin_rest_guard(threshold)
                     if plan.get("native_reset"):
                         self.backend.begin_native_reset(plan, np.asarray(self.state.measured))
+                    self.remote_authority.begin(message)
                     self.state = replace(self.state, phase="moving", started=self.clock(), last_authority=self.clock(), reset_tick_slot=-1, reset_finished=False, reason="Executing reviewed native SDK reset" if plan.get("native_reset") else "Executing reviewed plan")
                 elif self.state.phase == "moving":
                     if not fresh:
                         self.stop("UI snapshot expired or window inactive; hold retained")
                     else:
-                        self.state = replace(self.state, last_authority=self.clock())
+                        if not self.remote_authority.required:self.state = replace(self.state, last_authority=self.clock())
             else:
                 raise ValueError("Unsupported command")
         except Exception as failure:
@@ -774,6 +782,7 @@ class ArmController:
 
     async def release(self):
         self.stop("Controller disconnected; movement cannot resume")
+        self.remote_authority.connected=False
         self.closed = True
         if self.operation is not None:
             # Let transactional enable finish holding; planning was cancelled.
@@ -789,7 +798,7 @@ async def serve(backend, interlock, port, token, stopped):
     from websockets.asyncio.server import serve as websocket_server
     from websockets.exceptions import ConnectionClosed
     from websockets.protocol import State as SocketState
-    controller = ArmController(backend, interlock)
+    controller = ArmController(backend, interlock, remote_authority_required=True)
     owner = None
     owner_released = asyncio.Event()
     owner_released.set()
@@ -798,6 +807,10 @@ async def serve(backend, interlock, port, token, stopped):
         nonlocal owner
         claimed = False
         try:
+            if socket.request.path == "/authority":
+                from arm_authority import serve_authority
+                await serve_authority(socket,controller,token,lambda:owner is not None and owner.state==SocketState.OPEN)
+                return
             if socket.request.path != "/arms":
                 raise ValueError("Use /arms")
             hello = json.loads(await asyncio.wait_for(socket.recv(), 3))
@@ -813,7 +826,7 @@ async def serve(backend, interlock, port, token, stopped):
             claimed = True
             await controller.claim()
             await socket.send(json.dumps({"version": 1, "kind": "hello", "sequence": 0, "ok": controller.state.fault is None,
-                                          "error": controller.state.fault, "status": controller.status()}, allow_nan=False))
+                                          "error": controller.state.fault, "status": controller.status(), "remote_authority":{"version":1,"budget_ms":500}}, allow_nan=False))
             async for raw in socket:
                 if not isinstance(raw, str):
                     raise ValueError("Text JSON required")

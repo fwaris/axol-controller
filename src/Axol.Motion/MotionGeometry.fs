@@ -1,0 +1,356 @@
+namespace Axol.Motion
+
+open System
+open System.Threading
+open FsIK
+open FsMotion
+
+type TableBounds =
+    { Height: float
+      Near: float
+      Far: float
+      Right: float
+      Left: float }
+
+type SweepBounds =
+    { Forward: float
+      Rear: float
+      Left: float
+      Right: float
+      Width: float
+      MinimumZ: float }
+
+type SweepLimits =
+    { Forward: float
+      Side: float
+      Rear: float
+      Floor: float }
+
+type HeightReference =
+    { Tips: float list
+      Grippers: Map<string, float> }
+
+type BoundaryAdjustment =
+    { Joint: string
+      Source: string
+      MeasuredDeg: float
+      PlannedDeg: float }
+
+type GeometryFailure =
+    | JointLimit of int * float
+    | SdkClearance of string * string * float * float
+    | CrossArmClearance of float
+    | GripperIntersection of string * string
+    | SweptLimit of string
+    | LoweredHand of string * float * float
+    | LoweredGripper of string * float * float
+    | TableIntersection of string
+    | FloorIntersection of string
+
+exception MotionGeometryRejected of GeometryFailure
+
+module MotionGeometry =
+    let describe (failure: GeometryFailure) : string =
+        match failure with
+        | SdkClearance(first, second, distance, minimum) ->
+            $"Modeled clearance {first} / {second} is {(minimum - distance) * 1000.:F3} mm short ({distance * 1000.:F3} mm; requires {minimum * 1000.:F3} mm)."
+        | JointLimit(index, angle) -> $"Joint {index} exceeds its model limit ({angle:F6} rad)."
+        | CrossArmClearance distance -> $"Cross-arm clearance is {distance * 1000.:F3} mm; requires 100 mm."
+        | GripperIntersection(first, second) -> $"The open-gripper envelope {first} intersects {second}."
+        | SweptLimit direction -> $"The planned sweep exceeds the confirmed {direction} clearance."
+        | LoweredHand(side, height, minimum) ->
+            $"{side} hand lowers to {height:F6} m below its {minimum:F6} m starting height."
+        | LoweredGripper(name, height, minimum) ->
+            $"{name} lowers to {height:F6} m below its {minimum:F6} m starting envelope."
+        | TableIntersection name -> $"{name} intersects the confirmed tabletop clearance."
+        | FloorIntersection name -> $"{name} intersects the modeled floor clearance."
+
+    let errorText (error: exn) : string =
+        match error with
+        | MotionGeometryRejected failure -> describe failure
+        | _ -> error.Message
+
+    let private transform (pose: Pose) (p: Vec3) =
+        Geometry.add pose.Position (Geometry.rotate pose.Orientation p)
+
+    let tipsFromFrames (frames: Map<string, Pose>) : Vec3 list =
+        [ for side in [ "left"; "right" ] -> transform frames[side + "_gripper"] (Geometry.v 0. 0. -0.145) ]
+
+    let tips (model: MotionModel) (q: float list) =
+        MotionModel.frames model q |> tipsFromFrames
+
+    let normalize (model: MotionModel) source (q: float list) =
+        if q.Length <> 14 || not (List.forall Double.IsFinite q) then
+            invalidArg "start" "Fourteen finite joints required"
+
+        let corrections =
+            List.zip3 model.NativeJoints model.Limits q
+            |> List.choose (fun (name, limit, value) ->
+                if value < limit.Lower - Math.PI / 900. || value > limit.Upper + Math.PI / 900. then
+                    invalidArg source $"Measured joint {name} exceeds the 0.2-degree boundary allowance"
+
+                let target = Math.Clamp(value, limit.Lower, limit.Upper)
+
+                if target = value then
+                    None
+                else
+                    Some
+                        { Joint = name
+                          Source = source
+                          MeasuredDeg = value * 180. / Math.PI
+                          PlannedDeg = target * 180. / Math.PI })
+
+        List.map2 (fun limit value -> Math.Clamp(value, limit.Lower, limit.Upper)) model.Limits q, corrections
+
+    let boxesFromFrames (model: MotionModel) (frames: Map<string, Pose>) =
+        model.Envelope
+        |> List.map (fun box -> box.Link, box.Corners |> List.map (transform frames[box.Link]))
+
+    let private extrema (points: Vec3 list) =
+        let lo =
+            Geometry.v (points |> List.minBy _.X).X (points |> List.minBy _.Y).Y (points |> List.minBy _.Z).Z
+
+        let hi =
+            Geometry.v (points |> List.maxBy _.X).X (points |> List.maxBy _.Y).Y (points |> List.maxBy _.Z).Z
+
+        lo, hi
+
+    let boundsFromFrames (model: MotionModel) (frames: Map<string, Pose>) : SweepBounds =
+        let lo, hi = boxesFromFrames model frames |> List.collect snd |> extrema
+
+        { Forward = hi.X
+          Rear = -lo.X
+          Left = hi.Y
+          Right = -lo.Y
+          Width = hi.Y - lo.Y
+          MinimumZ = lo.Z }
+
+    let bounds (model: MotionModel) (q: float list) =
+        MotionModel.frames model q |> boundsFromFrames model
+
+    let merge (a: SweepBounds) (b: SweepBounds) =
+        let left, right = max a.Left b.Left, max a.Right b.Right
+
+        { Forward = max a.Forward b.Forward
+          Rear = max a.Rear b.Rear
+          Left = left
+          Right = right
+          Width = left + right
+          MinimumZ = min a.MinimumZ b.MinimumZ }
+
+    let private gripperBottoms (model: MotionModel) (frames: Map<string, Pose>) =
+        boxesFromFrames model frames
+        |> List.choose (fun (name, points) ->
+            if name.EndsWith("_gripper", StringComparison.Ordinal) then
+                Some(name, (points |> List.minBy _.Z).Z)
+            else
+                None)
+        |> Map.ofList
+
+    let references (model: MotionModel) (measured: float list) (normalized: float list) : HeightReference =
+        let measuredFrames, normalizedFrames =
+            MotionModel.frames model measured, MotionModel.frames model normalized
+
+        let first, last = tipsFromFrames measuredFrames, tipsFromFrames normalizedFrames
+
+        let a, b =
+            gripperBottoms model measuredFrames, gripperBottoms model normalizedFrames
+
+        { Tips = List.map2 (fun (a: Vec3) (b: Vec3) -> min a.Z b.Z) first last
+          Grippers = a |> Map.map (fun name height -> min height b[name]) }
+
+    let linksFromFrames (frames: Map<string, Pose>) =
+        [ for side, index in [ "left", 0; "right", 1 ] do
+              for suffix in [ "s2"; "s3"; "e1"; "e2"; "w0"; "w1"; "w2"; "gripper" ] do
+                  yield frames[side + "_" + suffix].Position
+
+              yield (tipsFromFrames frames)[index] ]
+
+    let links (model: MotionModel) (q: float list) =
+        MotionModel.frames model q
+        |> linksFromFrames
+        |> List.map (fun p -> [ p.X; p.Y; p.Z ])
+
+    let private intersects margin (a: Vec3 * Vec3) (b: Vec3 * Vec3) =
+        let lo, hi = a
+        let otherLo, otherHi = b
+
+        hi.X + margin >= otherLo.X
+        && otherHi.X + margin >= lo.X
+        && hi.Y + margin >= otherLo.Y
+        && otherHi.Y + margin >= lo.Y
+        && hi.Z + margin >= otherLo.Z
+        && otherHi.Z + margin >= lo.Z
+
+    let private tableOverlap (table: TableBounds) (lo: Vec3, hi: Vec3) =
+        hi.X >= table.Near - 0.035
+        && lo.X <= table.Far + 0.035
+        && hi.Y >= table.Right - 0.035
+        && lo.Y <= table.Left + 0.035
+        && lo.Z <= table.Height + 0.035
+
+    /// Uses the library's capsule distance kernel on the SDK's imported policy.
+    /// Finite measured boundary positions can be inspected without authorizing
+    /// them as commands; command limit validation is explicit below.
+    let collisionAtFrames (model: MotionModel) (frames: Map<string, Pose>) =
+        let shapes =
+            model.Shapes
+            |> List.map (fun shape -> Model.transformShape frames[shape.Link] shape.Shape)
+            |> List.toArray
+
+        let labels = model.ShapeNames |> List.toArray
+
+        for rule in model.PairRules do
+            let separation = Collision.distance shapes[rule.First] shapes[rule.Second]
+
+            if not (Double.IsFinite separation) then
+                invalidOp "Non-finite collision distance"
+
+            if separation < rule.MinimumDistance then
+                raise (
+                    MotionGeometryRejected(
+                        SdkClearance(labels[rule.First], labels[rule.Second], separation, rule.MinimumDistance)
+                    )
+                )
+
+    let checkFrames
+        (model: MotionModel)
+        (frames: Map<string, Pose>)
+        (reference: HeightReference option)
+        (limits: SweepLimits option)
+        (table: TableBounds option)
+        =
+        collisionAtFrames model frames
+        let links = linksFromFrames frames |> List.toArray
+
+        let leftSegments =
+            Array.init 8 (fun index ->
+                { A = links[index]
+                  B = links[index + 1]
+                  Radius = 0. })
+
+        let rightSegments =
+            Array.init 8 (fun index ->
+                { A = links[index + 9]
+                  B = links[index + 10]
+                  Radius = 0. })
+
+        let mutable cross = Double.PositiveInfinity
+
+        for left in 0..7 do
+            for right in 0..7 do
+                cross <- min cross (Collision.distance leftSegments[left] rightSegments[right])
+
+        if cross < 0.1 then
+            raise (MotionGeometryRejected(CrossArmClearance cross))
+
+        let boxes =
+            boxesFromFrames model frames
+            |> List.map (fun (name, points) -> name, extrema points)
+
+        for name, bounds in boxes do
+            if name.EndsWith("_gripper", StringComparison.Ordinal) then
+                let other =
+                    if name.StartsWith("left_", StringComparison.Ordinal) then
+                        "right_"
+                    else
+                        "left_"
+
+                for otherName, otherBounds in boxes do
+                    if
+                        otherName.StartsWith(other, StringComparison.Ordinal)
+                        && intersects 0.005 bounds otherBounds
+                    then
+                        raise (MotionGeometryRejected(GripperIntersection(name, otherName)))
+
+            match table with
+            | Some table when tableOverlap table bounds -> raise (MotionGeometryRejected(TableIntersection name))
+            | _ -> ()
+
+            match limits with
+            | Some limits ->
+                let lo, hi = bounds
+
+                if hi.X > limits.Forward + 1e-7 then
+                    raise (MotionGeometryRejected(SweptLimit "forward"))
+
+                if max (abs lo.Y) (abs hi.Y) > limits.Side + 1e-7 then
+                    raise (MotionGeometryRejected(SweptLimit "side"))
+
+                if -lo.X > limits.Rear + 1e-7 then
+                    raise (MotionGeometryRejected(SweptLimit "rear"))
+
+                if
+                    (name.StartsWith("left_", StringComparison.Ordinal)
+                     || name.StartsWith("right_", StringComparison.Ordinal))
+                    && not (name.EndsWith("_gripper", StringComparison.Ordinal))
+                    && lo.Z < limits.Floor - 1e-6
+                then
+                    raise (MotionGeometryRejected(FloorIntersection name))
+            | _ -> ()
+
+        match reference with
+        | Some reference ->
+            if reference.Tips.Length = 2 then
+                for side, tip, minimum in List.zip3 [ "left"; "right" ] (tipsFromFrames frames) reference.Tips do
+                    if tip.Z < minimum - 1e-6 then
+                        raise (MotionGeometryRejected(LoweredHand(side, tip.Z, minimum)))
+
+            let bottoms = gripperBottoms model frames
+
+            for KeyValue(name, minimum) in reference.Grippers do
+                if bottoms[name] < minimum - 1e-6 then
+                    raise (MotionGeometryRejected(LoweredGripper(name, bottoms[name], minimum)))
+        | None -> ()
+
+        boundsFromFrames model frames
+
+    let check (model: MotionModel) (q: float list) reference limits table =
+        if q.Length <> 14 then
+            invalidArg "q" "Fourteen joint positions required"
+
+        List.zip model.Limits q
+        |> List.iteri (fun index (limit, value) ->
+            if not (Double.IsFinite value) || value < limit.Lower || value > limit.Upper then
+                raise (MotionGeometryRejected(JointLimit(index, value))))
+
+        MotionModel.frames model q
+        |> fun frames -> checkFrames model frames reference limits table
+
+    let checkPath
+        (model: MotionModel)
+        (rows: float list list)
+        reference
+        limits
+        table
+        (cancellation: CancellationToken)
+        =
+        rows
+        |> List.mapi (fun index q ->
+            if index % 64 = 0 then
+                cancellation.ThrowIfCancellationRequested()
+
+            check model q reference limits table)
+        |> List.reduce merge
+
+    let table (value: System.Text.Json.JsonElement) =
+        let result =
+            { Height = MotionJson.number (value.GetProperty "height")
+              Near = MotionJson.number (value.GetProperty "near")
+              Far = MotionJson.number (value.GetProperty "far")
+              Right = MotionJson.number (value.GetProperty "right")
+              Left = MotionJson.number (value.GetProperty "left") }
+
+        if
+            result.Height <= -1.
+            || result.Height >= 2.
+            || result.Near < -0.5
+            || result.Near >= result.Far
+            || result.Far > 2.
+            || result.Right < -2.
+            || result.Right >= result.Left
+            || result.Left > 2.
+        then
+            invalidArg "workspace" "Invalid confirmed table geometry"
+
+        result

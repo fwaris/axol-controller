@@ -15,6 +15,7 @@ open Avalonia.Themes.Fluent
 open Avalonia.Styling
 open Avalonia.Threading
 open Axol.Client
+open Axol.Motion
 open Elmish
 
 module Keyboard =
@@ -44,7 +45,8 @@ type MainWindow
         ?armWorkspace: ArmWorkspace,
         ?armChat: IArmChat,
         ?driveKeysReleased: unit -> bool,
-        ?taskWorkspacePath: string
+        ?taskWorkspacePath: string,
+        ?planningService: AppPlanningHost
     ) as this =
     inherit HostWindow()
 
@@ -59,6 +61,10 @@ type MainWindow
         )
 
     let repository = defaultArg settingsRepository (SettingsRepository.Default())
+
+    let planningHost =
+        planningService |> Option.defaultWith (fun () -> new AppPlanningHost())
+
     let video = VideoRuntime()
     let arms = ArmRuntime()
     let workspace = defaultArg armWorkspace (ArmWorkspace.Default())
@@ -90,9 +96,9 @@ type MainWindow
     let connection =
         ManagedConnection(
             runtime,
-            (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+            (fun settings secrets progress -> SshRobotSession(settings, secrets, progress, planningHost = planningHost)),
             simulation,
-            simulationFactory = (fun () -> LocalSimulationSession() :> IRobotSession)
+            simulationFactory = (fun () -> LocalSimulationSession(planningHost = planningHost) :> IRobotSession)
         )
 
     let timer = DispatcherTimer(Interval = TimeSpan.FromMilliseconds 20.0)
@@ -159,7 +165,12 @@ type MainWindow
 
     let stop cause =
         pressed <- Set.empty
-        runtime.Stop()
+
+        match cause with
+        | WindowDeactivated
+        | TextEntryFocused -> runtime.SuspendDriving()
+        | _ -> runtime.Stop()
+
         let background = TaskWorkspace.background taskWorkspace
 
         match cause with
@@ -275,7 +286,7 @@ type MainWindow
             | Some(:? TextBox) -> stop TextEntryFocused
             | Some(:? SelectableTextBlock) when not (TaskWorkspace.background taskWorkspace) ->
                 pressed <- Set.empty
-                runtime.Stop()
+                runtime.SuspendDriving()
                 arms.CaptureAuthority ArmAuthority.empty
 
                 if arms.Snapshot.Telemetry |> Option.exists (fun value -> value.Phase = MovingArms) then
@@ -295,6 +306,7 @@ type MainWindow
                         do! arms.DisconnectAsync() |> Async.AwaitTask
                         do! video.StopAsync() |> Async.AwaitTask
                         do! connection.DisconnectAsync() |> Async.AwaitTask
+                        do! planningHost.StopAsync() |> Async.AwaitTask
 
                         Dispatcher.UIThread.Post(
                             Action(fun () ->
@@ -324,6 +336,11 @@ type MainWindow
 
         video.Changed.Add(fun value ->
             Dispatcher.UIThread.Post(Action(fun () -> dispatch |> Option.iter (fun send -> send (VideoChanged value)))))
+
+        planningHost.Progress.Add(fun update ->
+            Dispatcher.UIThread.Post(
+                Action(fun () -> dispatch |> Option.iter (fun send -> send (AppPlanningProgressChanged update)))
+            ))
 
         arms.PolicyReceived.Add(fun (status, raw) ->
             Dispatcher.UIThread.Post(

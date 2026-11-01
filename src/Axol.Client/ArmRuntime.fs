@@ -12,7 +12,8 @@ open System.Threading.Tasks
 type private ArmJob =
     { Id: Guid
       Cancellation: CancellationTokenSource
-      Socket: ClientWebSocket }
+      Socket: ClientWebSocket
+      Remote: ArmRemoteAuthority }
 
 type private ArmSession =
     | ArmIdle of string
@@ -28,17 +29,30 @@ type private ArmMessage =
     | TryQueueArmCommand of ArmCommand * AsyncReplyChannel<Result<unit, string>>
     | RevokeArmMovementAuthority
     | CaptureArmAuthority of ArmAuthority
-    | NextArmCommand of Guid * AsyncReplyChannel<(ArmTelemetry * ArmCommand * ArmAuthority) option>
+    | NextArmCommand of
+        Guid *
+        AsyncReplyChannel<(ArmTelemetry * ArmCommand * ArmAuthority * ArmRemoteGrant option) option>
     | ReadArmSnapshot of AsyncReplyChannel<ArmSnapshot>
     | CloseArms of AsyncReplyChannel<unit>
 
 module private ArmWire =
+    let starts =
+        function
+        | StartArmPlan _
+        | PolicyCommand(ExecutePolicySegment _) -> true
+        | TaskCommand(kind, _) ->
+            List.contains kind [ "task_preparation_start"; "task_begin"; "task_return"; "task_execute" ]
+        | _ -> false
+
     // As with the base handshake, validate outside the resumable continuation
     // to avoid the pinned compiler's invalid Debug IL for an inline raise.
     let requireHello simulation (reply: ArmReply) =
         if reply.Kind <> "hello" || not reply.Accepted then
             let message = reply.Error |> Option.defaultValue "Arm connection refused."
             raise (IOException message)
+
+        if reply.RemoteAuthorityVersion <> Some 1 then
+            raise (IOException "Matching adapter with independent 500 ms arm authority is required")
 
         if reply.Status.Simulation <> simulation then
             raise (IOException "Arm adapter mode does not match this app session.")
@@ -113,6 +127,12 @@ type ArmRuntime() =
 
                                 ArmWire.requireHello simulation response
                                 let generation = response.Status.Generation
+
+                                job.Remote.Failed.Add(fun text ->
+                                    reason <- text
+                                    job.Cancellation.Cancel())
+
+                                do! job.Remote.StartAsync(generation, job.Cancellation.Token)
                                 inbox.Post(ArmFeedback(job.Id, response.Status, None))
                                 let mutable sequence = 0L
 
@@ -123,9 +143,14 @@ type ArmRuntime() =
 
                                     match next with
                                     | None -> do! Task.Delay(20, job.Cancellation.Token)
-                                    | Some(state, command, authority) ->
+                                    | Some(state, command, authority, grant) ->
                                         sequence <- sequence + 1L
-                                        let bytes = ArmProtocol.encode state sequence authority command
+
+                                        let bytes =
+                                            match grant with
+                                            | Some value ->
+                                                ArmProtocol.encodeRemote value state sequence authority command
+                                            | None -> ArmProtocol.encode state sequence authority command
 
                                         use budget =
                                             CancellationTokenSource.CreateLinkedTokenSource job.Cancellation.Token
@@ -135,9 +160,9 @@ type ArmRuntime() =
                                         let timeout =
                                             match state.Phase, command with
                                             | MovingArms, _
-                                            | _, PolicyCommand(ExecutePolicySegment _)
-                                            | _, StartArmPlan _
                                             | _, ArmPulse -> TimeSpan.FromMilliseconds 750.0
+                                            | _, command when ArmWire.starts command ->
+                                                TimeSpan.FromMilliseconds 750.0
                                             | _ -> TimeSpan.FromSeconds 3.0
 
                                         budget.CancelAfter timeout
@@ -180,6 +205,8 @@ type ArmRuntime() =
                             | :? OperationCanceledException when job.Cancellation.IsCancellationRequested -> ()
                             | error -> reason <- "Arm connection ended: " + error.Message
 
+                            do! job.Remote.StopAsync()
+
                             try
                                 if job.Socket.State = WebSocketState.Open then
                                     use budget = new CancellationTokenSource(TimeSpan.FromSeconds 2.0)
@@ -214,7 +241,8 @@ type ArmRuntime() =
                             let job =
                                 { Id = Guid.NewGuid()
                                   Cancellation = new CancellationTokenSource()
-                                  Socket = new ClientWebSocket() }
+                                  Socket = new ClientWebSocket()
+                                  Remote = new ArmRemoteAuthority(access) }
 
                             run job access simulation
                             reply.Reply()
@@ -232,6 +260,7 @@ type ArmRuntime() =
 
                             ArmOnline(job, value, pending, authority)
                         | ArmOnline(job, value, _, authority), TryQueueArmCommand(StopArmMovement, reply) ->
+                            job.Remote.Revoke()
                             reply.Reply(Ok())
                             ArmOnline(job, value, Some StopArmMovement, { authority with CanMove = false })
                         | ArmOnline(_, _, Some StopArmMovement, _), TryQueueArmCommand(_, reply) ->
@@ -257,6 +286,7 @@ type ArmRuntime() =
 
                             state
                         | ArmOnline(job, value, _, authority), QueueArmCommand StopArmMovement ->
+                            job.Remote.Revoke()
                             ArmOnline(job, value, Some StopArmMovement, { authority with CanMove = false })
                         | ArmOnline(_, _, Some StopArmMovement, _), QueueArmCommand _ -> state
                         | ArmOnline(job, value, _, authority), QueueArmCommand command ->
@@ -266,24 +296,40 @@ type ArmRuntime() =
                             ->
                             // Idle previews and numerical work cannot move the robot. Drop pending movement,
                             // revoke authority, and retain an explicit operator Stop.
+                            job.Remote.Revoke()
                             let pending = if pending = Some StopArmMovement then pending else None
                             ArmOnline(job, value, pending, ArmAuthority.empty)
                         | ArmOnline(job, value, _, _), RevokeArmMovementAuthority ->
+                            job.Remote.Revoke()
                             ArmOnline(job, value, Some StopArmMovement, ArmAuthority.empty)
                         | ArmOnline(job, value, pending, _), CaptureArmAuthority authority ->
+                            job.Remote.Capture authority
                             ArmOnline(job, value, pending, authority)
                         | ArmOnline(job, value, pending, authority), NextArmCommand(id, reply) when id = job.Id ->
                             let command =
                                 match pending with
                                 | Some command -> command
-                                | None when value.Phase = MovingArms ->
-                                    if ArmAuthority.fresh (Stopwatch.GetTimestamp()) authority then
-                                        ArmPulse
-                                    else
-                                        StopArmMovement
+                                | None when
+                                    value.Phase = MovingArms
+                                    && not (ArmAuthority.fresh (Stopwatch.GetTimestamp()) authority)
+                                    ->
+                                    job.Remote.Revoke()
+                                    StopArmMovement
                                 | None -> ArmStatus
 
-                            reply.Reply(Some(value, command, authority))
+                            // Bind Start inside the same mailbox turn as dispatch. A subsequent Stop
+                            // revokes this exact grant, even before its control acknowledgement.
+                            let command, grant =
+                                if ArmWire.starts command then
+                                    match job.Remote.TryBegin(value.Epoch, authority) with
+                                    | Ok grant -> command, Some grant
+                                    | Error reason ->
+                                        inbox.Post(ArmFeedback(job.Id, value, Some reason))
+                                        ArmStatus, None
+                                else
+                                    command, None
+
+                            reply.Reply(Some(value, command, authority, grant))
                             ArmOnline(job, value, None, authority)
                         | _, NextArmCommand(_, reply) ->
                             reply.Reply None

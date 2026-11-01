@@ -59,6 +59,7 @@ type Model =
       ArmText: string
       PoseName: string
       JointStepDegrees: string
+      AppPlanningProgress: Axol.Motion.PlanningUpdate option
       HandPlanner: ArmPlanner
       HandChecks: FsIKChecks
       ArmProposal: ArmProposal
@@ -100,6 +101,7 @@ type Msg =
     | SaveSettings
     | TrustHostKey
     | SessionChanged of SessionSnapshot
+    | AppPlanningProgressChanged of Axol.Motion.PlanningUpdate
     | RuntimeChanged of RuntimeSnapshot
     | VideoChanged of VideoState
     | ActionFinished of Result<unit, string>
@@ -482,7 +484,8 @@ module ControllerState =
           ArmText = ""
           PoseName = ""
           JointStepDegrees = "1"
-          HandPlanner = SdkPlanner
+          AppPlanningProgress = None
+          HandPlanner = AppFSharpPlanner
           HandChecks = FullChecks
           ArmProposal = NoArmProposal
           ArmHistory = []
@@ -1023,11 +1026,32 @@ module ControllerState =
                 { model with
                     Error = Some "No SSH host fingerprint is awaiting approval." },
                 []
+        | AppPlanningProgressChanged value ->
+            match model.Arms.Telemetry with
+            | Some arm when
+                model.Session.Stage = Ready
+                && arm.Generation = value.Generation
+                && arm.Epoch = value.Epoch
+                && arm.Phase = PlanningArms
+                ->
+                { model with
+                    AppPlanningProgress = Some value },
+                []
+            | _ -> model, []
         | RuntimeChanged value -> { model with Runtime = value }, []
         | VideoChanged value when model.Session.Stage = Ready -> { model with Video = value }, []
         | ArmsChanged value when model.Session.Stage = Ready ->
             { model with
-                Arms = freshArms model.Arms value },
+                Arms = freshArms model.Arms value
+                AppPlanningProgress =
+                    match (freshArms model.Arms value).Telemetry, model.AppPlanningProgress with
+                    | Some arm, Some progress when
+                        arm.Phase = PlanningArms
+                        && arm.Generation = progress.Generation
+                        && arm.Epoch = progress.Epoch
+                        ->
+                        Some progress
+                    | _ -> None },
             []
         | ArmStatusReported value when model.Session.Stage = Ready && acceptsArmTelemetry model.Arms value ->
             let recorded =

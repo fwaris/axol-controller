@@ -9,6 +9,7 @@ open System.Threading
 open System.Threading.Tasks
 open Renci.SshNet
 open Renci.SshNet.Common
+open Axol.Motion
 
 type HostKeyChallenge =
     { Host: string
@@ -100,7 +101,14 @@ print(json.dumps(result))
                 sftp.DeleteFile(path name)
 
 /// SSH and remote process resources live only in this transport boundary.
-type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progress: string -> unit) =
+type SshRobotSession
+    (settings: ConnectionSettings, secrets: LoginSecrets, progress: string -> unit, ?planningHost: AppPlanningHost) =
+    let planner =
+        lazy (planningHost |> Option.defaultWith (fun () -> new AppPlanningHost()))
+
+    let ownsPlanner = planningHost.IsNone
+    let mutable planningClient: SshClient option = None
+    let mutable planningForward: ForwardedPortRemote option = None
     let mutable client: SshClient option = None
     let mutable forward: ForwardedPortLocal option = None
     let mutable videoClient: SshClient option = None
@@ -341,7 +349,9 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                         sftp.CreateDirectory directory
 
                 let files =
-                    [ "preparation_kinematics.py"
+                    [ "app_motion_model.py"
+                      "app_motion_bridge.py"
+                      "preparation_kinematics.py"
                       "preparation.py"
                       "preparation_planner.py"
                       "preparation_geometry.json"
@@ -351,6 +361,7 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                       "video_server.py"
                       "arm_interlock.py"
                       "arm_server.py"
+                      "arm_authority.py"
                       "arm_planner.py"
                       "policy_trial.py"
                       "task_planner.py"
@@ -395,7 +406,21 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                 startupBudget.CancelAfter ConnectionBudgets.robotStartup
                 let startupToken = startupBudget.Token
 
-                // Complete both SSH handshakes before the control socket starts its timed requests.
+                progress "Preparing the separate app-planning tunnel…"
+                let planningSsh = new SshClient(connectionInfo ())
+                planningClient <- Some planningSsh
+                planningSsh.HostKeyReceived.Add checkHostKey
+                planningSsh.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
+                do! planningSsh.ConnectAsync startupToken
+
+                let planningPort =
+                    new ForwardedPortRemote("127.0.0.1", 0u, "127.0.0.1", uint32 planner.Value.Port)
+
+                planningSsh.AddForwardedPort planningPort
+                planningPort.Start()
+                planningForward <- Some planningPort
+
+                // Complete all SSH handshakes before control sockets start timed requests.
                 if settings.LocalPort < 65535 && settings.RemotePort < 65535 then
                     progress "Preparing the separate camera tunnel…"
                     let cameraSsh = new SshClient(connectionInfo ())
@@ -487,6 +512,17 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                 startupToken.ThrowIfCancellationRequested()
                 progress "Starting the exclusive base session; movement stays disarmed…"
                 startSent.TrySetResult() |> ignore
+
+                let planningPort =
+                    planningForward
+                    |> Option.defaultWith (fun () -> invalidOp "App planning tunnel is unavailable")
+
+                let planningConfig =
+                    JsonSerializer.Serialize
+                        {| port = int planningPort.BoundPort
+                           token = planner.Value.Token |}
+
+                writeLine ("AXOL_APP_PLANNER " + planningConfig)
                 writeLine "AXOL_START"
                 do! awaitMarker ready.Task completion.Task startupToken
                 return Uri $"ws://127.0.0.1:{settings.LocalPort}/control"
@@ -536,6 +572,23 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                 videoClient |> Option.iter _.Dispose()
                 armForward |> Option.iter _.Dispose()
                 armClient |> Option.iter _.Dispose()
+
+                planningForward
+                |> Option.iter (fun value ->
+                    try
+                        value.Dispose()
+                    with _ ->
+                        ())
+
+                planningClient
+                |> Option.iter (fun value ->
+                    try
+                        value.Dispose()
+                    with _ ->
+                        ())
+
+                if ownsPlanner && planner.IsValueCreated then
+                    do! planner.Value.StopAsync()
 
                 match failure with
                 | Some error when startSent.Task.IsCompletedSuccessfully ->

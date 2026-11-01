@@ -456,3 +456,121 @@ module RuntimeTests =
                 runtime.Stop()
                 runtime.DisconnectAsync().GetAwaiter().GetResult()
         }
+
+    [<Fact>]
+    let ``focus loss while disarmed preserves the stationary preparation epoch`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            let original = runtime.Snapshot.Robot.Value
+
+            for _ in 1..3 do
+                runtime.SubmitInput
+                    { Keys = Set.empty
+                      CanDrive = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                runtime.SubmitInput
+                    { InputSnapshot.empty with
+                        CapturedAt = Stopwatch.GetTimestamp() }
+
+                do! Task.Delay 100
+                let stopped = runtime.Snapshot.Robot.Value
+                Assert.False(stopped.Armed)
+                Assert.Equal(JellyMotion.zero, stopped.Requested)
+                Assert.Equal(original.Generation, stopped.Generation)
+                Assert.Equal(original.Epoch, stopped.Epoch)
+
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``passive suspension preserves a stopped binding but explicit Stop revokes it`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            let original = runtime.Snapshot.Robot.Value.Epoch
+            runtime.SuspendDriving()
+            runtime.SuspendDriving()
+            do! Task.Delay 120
+            Assert.Equal(original, runtime.Snapshot.Robot.Value.Epoch)
+            runtime.Stop()
+
+            do!
+                feedUntil runtime [] (fun snapshot ->
+                    snapshot.Robot |> Option.exists (fun robot -> robot.Epoch > original))
+
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``passive suspension revokes arming even when its enable is in flight`` () =
+        task {
+            use simulator = new SimulatorFixture(enableDelay = 0.20)
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            let original = runtime.Snapshot.Robot.Value.Epoch
+            Assert.True(runtime.Arm() |> Result.isOk)
+            do! Task.Delay 60
+            runtime.SuspendDriving()
+            do! Task.Delay 350
+            Assert.False(runtime.Snapshot.Robot.Value.Armed)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            Assert.True(runtime.Snapshot.Robot.Value.Epoch > original)
+            Assert.True(runtime.Arm() |> Result.isError)
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``passive suspension stops active driving and cannot automatically rearm`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            do! connectAndArm runtime simulator.Endpoint
+            do! feedUntil runtime [ DriveKey.Deadman; DriveKey.Forward ] moving
+            let original = runtime.Snapshot.Robot.Value.Epoch
+            runtime.SuspendDriving()
+
+            do!
+                feedUntil runtime [] (fun snapshot ->
+                    snapshot.Robot
+                    |> Option.exists (fun robot -> not robot.Armed && robot.Epoch > original))
+
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
+        }
+
+
+    [<Fact>]
+    let ``focus loss preserves the acknowledged parked epoch after driving`` () =
+        task {
+            use simulator = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+            do! connectAndArm runtime simulator.Endpoint
+            let armedEpoch = runtime.Snapshot.Robot.Value.Epoch
+            runtime.Stop()
+
+            do!
+                feedUntil runtime [] (fun snapshot ->
+                    snapshot.Robot
+                    |> Option.exists (fun robot -> not robot.Armed && robot.Parked && robot.Epoch > armedEpoch))
+
+            let parked = runtime.Snapshot.Robot.Value
+            runtime.SuspendDriving()
+
+            runtime.SubmitInput
+                { InputSnapshot.empty with
+                    CapturedAt = Stopwatch.GetTimestamp() }
+
+            do! Task.Delay 120
+            Assert.Equal(parked.Epoch, runtime.Snapshot.Robot.Value.Epoch)
+            Assert.True(runtime.Snapshot.Robot.Value.Parked)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
+        }

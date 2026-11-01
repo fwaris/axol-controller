@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="MotionModel.fs" />
+    <Compile Include="MotionGeometry.fs" />
+    <Compile Include="MotionResult.fs" />
+    <Compile Include="BasicPlanner.fs" />
+    <Compile Include="PreparationPlanner.fs" />
+    <Compile Include="TaskPlanner.fs" />
+    <Compile Include="MotionPlanning.fs" />
+    <Compile Include="AppPlanningHost.fs" />
+    <PackageReference Include="FsIK" />
+    <PackageReference Include="FsMotion" />
+    <PackageReference Include="FSharp.Control.AsyncSeq" />
+  </ItemGroup>
+</Project>

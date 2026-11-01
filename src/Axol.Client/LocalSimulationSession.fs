@@ -8,6 +8,7 @@ open System.Net.Sockets
 open System.Text
 open System.Threading
 open System.Threading.Tasks
+open Axol.Motion
 
 module private LocalSimulation =
     let repository () =
@@ -58,7 +59,11 @@ module private LocalSimulation =
             failwith "No free local simulator ports. Close older simulator sessions and retry.")
 
 /// Owns only local simulator processes; it never opens SSH or imports the hardware SDK.
-type LocalSimulationSession() =
+type LocalSimulationSession(?planningHost: AppPlanningHost) =
+    let planner =
+        lazy (planningHost |> Option.defaultWith (fun () -> new AppPlanningHost()))
+
+    let ownsPlanner = planningHost.IsNone
     let children = ResizeArray<Process>()
 
     let completed =
@@ -86,6 +91,10 @@ type LocalSimulationSession() =
             info.RedirectStandardOutput <- true
             info.RedirectStandardError <- true
             info.Environment["AXOL_CONTROLLER_INTERLOCK"] <- interlock
+
+            if file = "arm_server.py" then
+                info.Environment["AXOL_APP_PLANNER_PORT"] <- string planner.Value.Port
+                info.Environment["AXOL_APP_PLANNER_TOKEN"] <- planner.Value.Token
             // One-way visualization only; unavailable viewers never affect control.
             info.Environment["AXOL_SIMULATION_VIEWER_PORT"] <- "8003"
 
@@ -163,6 +172,9 @@ type LocalSimulationSession() =
 
                 for suffix in [ ".arms"; ".base"; ".base.new" ] do
                     File.Delete(interlock + suffix)
+
+                if ownsPlanner && planner.IsValueCreated then
+                    do! planner.Value.StopAsync()
 
                 completed.TrySetResult() |> ignore
             }

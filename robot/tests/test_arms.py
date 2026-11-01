@@ -472,7 +472,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_authority_cannot_be_renewed(self):
         plan_id = await self.prepared()
         self.assertTrue((await self.send("start", plan_id=plan_id, can_move=True, age_ms=0))["ok"])
-        for _ in range(17):
+        for _ in range(51):
             self.now += .01; self.base.tick(); await self.controller.read_state(); await self.controller.tick()
         self.assertEqual("holding", self.controller.state.phase)
         await self.send("pulse", can_move=True, age_ms=0)

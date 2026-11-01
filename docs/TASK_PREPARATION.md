@@ -28,6 +28,16 @@ Tasks. Repeated telemetry does not repeat the notification; a failed retry does.
 A rejected route leaves the arms holding with no accepted trajectory. **Reset
 preparation · retain hold** clears that failed session; it does not start movement.
 
+## Planning location
+
+The app's `src/Axol.Motion` F# library searches and retimes all preparation routes.
+It uses pinned FsIK/FsMotion packages, the measured 14-joint start, imported URDF
+and calibrated SDK collision profile, full-link/open-gripper envelopes, corridor
+limits and, for unfolding, the newly confirmed table geometry. Candidate batches
+use up to eight workers, leaving two logical CPUs available where possible.
+The robot performs independent final validation and executes only the explicitly
+reviewed plan. See [App-side F# arm planning](APP_ARM_PLANNING.md).
+
 ## Geometry and timing
 
 The planner searches deterministic mirrored shoulder-back, shoulder-out, elbow-plane
@@ -84,6 +94,13 @@ retains the existing 150-second bound; the preparation sequence is capped at
 200 ms and require measured tracking within 2° before advancing.
 
 ## Authority and freshness
+
+Raise and unfold use a 500 ms remote arm-authority deadline, renewed every 20 ms
+on an independent authenticated channel. Pending Start/status replies cannot
+block these renewals. Time in transit counts; expired packets cannot resume a
+stopped plan. The local 50 ms servo-gap, 100 ms arm-feedback and 2° tracking
+checks, SDK 150 ms watchdog, collision limits and explicit Start remain unchanged.
+See [the authority protocol](ARM_CONTROLLER.md#independent-remote-arm-authority).
 
 Positioning uses distinct prepare/arm/sample messages, not ordinary manual driving.
 Bindings include a random token, robot model, arm session generation and epoch,

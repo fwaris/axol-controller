@@ -7,7 +7,7 @@ https://docs.almond.bot/
 
 ## Active workspace
 
-- Use `D:\s\ChatGPT\axol setup` for this app's source, builds, tests and UI work.
+- Use `D:\s\repos\axol-controller` for this app's source, builds, tests and UI work.
 - Do not develop in the former OneDrive workspace.
 - The standalone solver remains in `D:\s\repos\FsIK`; use its pinned NuGet package through `NuGet.Config`.
 

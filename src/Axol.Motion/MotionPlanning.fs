@@ -1,0 +1,53 @@
+namespace Axol.Motion
+
+open System
+open System.Text.Json
+open System.Threading
+
+module MotionPlanning =
+    let defaults =
+        { Workers = max 1 (min 8 (Environment.ProcessorCount - 2))
+          MaxSearchSeconds = 120. }
+
+    /// Pure numerical dispatch shared by real and simulation sessions. The
+    /// caller owns networking and cancellation; no branch can enable motors.
+    let plan
+        (options: PlanningOptions)
+        (model: MotionModel)
+        (request: string)
+        (context: JsonElement)
+        (report: PlanningProgress -> unit)
+        (token: CancellationToken)
+        =
+        async {
+            do! Async.SwitchToThreadPool()
+            token.ThrowIfCancellationRequested()
+
+            if request.Length > 1024 * 1024 then
+                invalidArg "request" "Planning request exceeds its bounded size"
+
+            use document = JsonDocument.Parse(request: string)
+            let input = document.RootElement
+            let action = input.GetProperty "action"
+            let kind = MotionJson.text (action.GetProperty "kind")
+
+            report
+                { RequestId = kind
+                  Stage = "Calculating " + kind
+                  Completed = 0
+                  Total = 1 }
+
+            match kind with
+            | "preparation_raise"
+            | "preparation_unfold" -> return! PreparationPlanner.plan options model request input report token
+            | "task_policy"
+            | "task_return" -> return TaskPlanner.plan model request input token
+            | "policy" -> return TaskPlanner.policyPrefix model request input token
+            | "task_visualization" -> return BasicPlanner.visualization model input
+            | "hold"
+            | "rest"
+            | "saved"
+            | "joint"
+            | "translate" -> return BasicPlanner.plan model request input context token
+            | _ -> return invalidArg "kind" "Unsupported arm planning operation"
+        }

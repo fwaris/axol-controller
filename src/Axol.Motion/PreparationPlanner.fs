@@ -1,0 +1,655 @@
+namespace Axol.Motion
+
+open System
+open System.Text.Json
+open System.Threading
+open FSharp.Control
+open FsIK
+open FsMotion
+
+type private PreparationCandidate =
+    { Points: float list list
+      Bounds: SweepBounds
+      Limits: SweepLimits
+      Score: float * float * float * float }
+
+module PreparationPlanner =
+    let private radians degrees = degrees * Math.PI / 180.
+
+    let private interpolate (a: float list) b t =
+        List.map2 (fun x y -> x + (y - x) * t) a b
+
+    let private distance a b =
+        List.map2 (fun x y -> (x - y) * (x - y)) a b |> List.sum |> sqrt
+
+    let private mapCandidates workers (token: CancellationToken) work inputs =
+        inputs
+        |> AsyncSeq.ofSeq
+        |> AsyncSeq.mapAsyncParallelThrottled workers (fun input ->
+            async {
+                do! Async.SwitchToThreadPool()
+                token.ThrowIfCancellationRequested()
+                return work input
+            })
+        |> AsyncSeq.toListAsync
+
+    let private sampled points =
+        let fractions =
+            ([ for i in 0..32 -> float i / 32. ]
+             @ [ 0.00001; 0.00004; 0.00017; 0.0007; 0.003; 0.012; 0.05 ]
+             @ [ 0.95; 0.988; 0.997; 0.9993; 0.99983; 0.99996; 0.99999 ])
+            |> List.distinct
+            |> List.sort
+
+        points
+        |> List.pairwise
+        |> List.collect (fun (a, b) -> fractions |> List.map (interpolate a b))
+
+    let rec private permutations =
+        function
+        | [] -> [ [] ]
+        | values ->
+            [ for value in values do
+                  for rest in permutations (List.filter ((<>) value) values) do
+                      yield value :: rest ]
+
+    let private jointStages start (goal: float list) order =
+        let mutable current = start
+        let points = ResizeArray<float list>()
+        points.Add start
+
+        for joint in order do
+            let next =
+                current
+                |> List.mapi (fun index value ->
+                    if index = joint || index = joint + 7 then
+                        goal[index]
+                    else
+                        value)
+
+            if next <> current then
+                points.Add next
+
+            current <- next
+
+        if current <> goal then
+            points.Add goal
+
+        List.ofSeq points
+
+    let private carryTargets (model: MotionModel) =
+        [ for back in [ -75.; -60.; -45. ] do
+              for outward in [ -70.; -55. ] do
+                  for plane in [ -120.; -90. ] do
+                      for fold in [ 100.; 120.; 140. ] do
+                          let left = [ back; outward; plane; fold; 0.; 0.; 0. ] |> List.map radians
+                          let q = left @ (left |> List.map (~-))
+                          let frames = MotionModel.frames model q
+
+                          if
+                              MotionGeometry.tipsFromFrames frames |> List.forall (fun tip -> tip.Z >= 0.67)
+                              && [ "left_e2"; "right_e2" ]
+                                 |> List.forall (fun link -> frames[link].Position.Z >= 0.65)
+                          then
+                              yield q ]
+
+    let private wristAttitude (model: MotionModel) (initial: float list) (goal: float list) =
+        let start = MotionModel.frames model initial
+
+        let zero =
+            goal
+            |> List.mapi (fun index value ->
+                if List.contains index [ 4; 5; 6; 11; 12; 13 ] then
+                    0.
+                else
+                    value)
+
+        let frames = MotionModel.frames model zero
+
+        let joints =
+            Model.jointDefinitions model.Robot
+            |> List.map (fun joint -> joint.Name, joint)
+            |> Map.ofList
+
+        let result = List.toArray goal
+
+        for side, offset in [ "left", 0; "right", 7 ] do
+            let names = [ 4; 5; 6 ] |> List.map (fun i -> model.NativeJoints[offset + i])
+            let selected = names |> List.map (fun name -> joints[name])
+            let basePose = Geometry.compose frames[selected[0].Parent] selected[0].Origin
+
+            let fixedRotation =
+                Geometry.multiply (Geometry.conjugate basePose.Orientation) frames[side + "_gripper"].Orientation
+
+            let relative =
+                Geometry.multiply
+                    (Geometry.multiply (Geometry.conjugate basePose.Orientation) start[side + "_gripper"].Orientation)
+                    (Geometry.conjugate fixedRotation)
+
+            let x = Geometry.rotate relative (Geometry.v 1. 0. 0.)
+            let y = Geometry.rotate relative (Geometry.v 0. 1. 0.)
+            let z = Geometry.rotate relative (Geometry.v 0. 0. 1.)
+            let angles = [ atan2 x.Y x.X; asin (Math.Clamp(-x.Z, -1., 1.)); atan2 y.Z z.Z ]
+            let mutable basis = Geometry.identity.Orientation
+
+            for index in 0..2 do
+                if index > 0 then
+                    basis <- Geometry.multiply basis selected[index].Origin.Orientation
+
+                let axis = Geometry.rotate basis selected[index].Axis
+
+                let sign =
+                    if index = 0 then axis.Z
+                    elif index = 1 then axis.Y
+                    else axis.X
+
+                if abs (abs sign - 1.) > 1e-8 then
+                    invalidOp "Unsupported wrist axis convention"
+
+                let raw = angles[index] / sign
+                let slot = offset + 4 + index
+                let bound = model.Limits[slot]
+
+                let options =
+                    [ raw - 2. * Math.PI; raw; raw + 2. * Math.PI ]
+                    |> List.filter (fun q -> q >= bound.Lower && q <= bound.Upper)
+
+                if options.IsEmpty then
+                    invalidOp "Held gripper attitude exceeds wrist limits"
+
+                result[slot] <- options |> List.minBy (fun q -> abs (q - initial[slot]))
+
+        Array.toList result
+
+    let private attitudeStages model start goal =
+        start
+        :: ([ 0.0001
+              0.0005
+              0.001
+              0.0025
+              0.005
+              0.01
+              0.02
+              0.04
+              0.08
+              0.16
+              0.3
+              0.5
+              0.75
+              1. ]
+            |> List.map (fun t -> wristAttitude model start (interpolate start goal t)))
+
+    let private coordinated model (current: float list) =
+        seq {
+            for back in [ -10.; -25.; -35.; -45. ] do
+                for outward in [ -5.; -10.; -20.; -30.; -45.; -55. ] do
+                    for fold in [ 5.; 10.; 20.; 40.; 60.; 90. ] do
+                        for plane in [ 0.; 0.25; 0.5; 1. ] do
+                            for wrist in [ Some 0.; Some 0.25; Some 0.5; Some 1.; None ] do
+                                let q = List.toArray current
+                                q[0] <- radians back
+                                q[7] <- radians -back
+                                q[1] <- radians outward
+                                q[8] <- radians -outward
+                                q[3] <- radians fold
+                                q[10] <- radians -fold
+                                q[2] <- current[2] + (radians -90. - current[2]) * plane
+                                q[9] <- current[9] + (radians 90. - current[9]) * plane
+
+                                match wrist with
+                                | Some fraction ->
+                                    for index in [ 4; 5; 6; 11; 12; 13 ] do
+                                        q[index] <- current[index] * (1. - fraction)
+
+                                    yield Array.toList q, false
+                                | None ->
+                                    let goal = Array.toList q
+                                    yield goal, true
+        }
+
+    let private cartesianLift (model: MotionModel) start height ratio (token: CancellationToken) =
+        let frames = MotionModel.frames model start
+        let points = ResizeArray<float list>()
+        let mutable current = start
+        points.Add current
+
+        let options =
+            { Solver.defaults with
+                PositionTolerance = 2e-7
+                OrientationTolerance = 1e-6
+                MaxIterations = 350
+                MaxStep = 0.08
+                OrientationWeight = 0.2 }
+
+        for z in
+            [ 1e-7
+              1e-6
+              1e-5
+              0.0001
+              0.0005
+              0.002
+              0.005
+              0.01
+              0.02
+              0.04
+              0.06
+              0.08
+              0.10
+              0.12 ] do
+            if z <= height + 1e-9 then
+                for side, offset, sign in [ "left", 0, 1.; "right", 7, -1. ] do
+                    token.ThrowIfCancellationRequested()
+                    let initial = frames[side + "_gripper"]
+
+                    let target =
+                        { initial with
+                            Position = Geometry.add initial.Position (Geometry.v 0. (sign * min z 0.04 * ratio) z) }
+
+                    let chain = if side = "left" then model.Left else model.Right
+
+                    let seed =
+                        current
+                        |> List.skip offset
+                        |> List.take 7
+                        |> List.mapi (fun index q -> if index = 3 && abs q < 0.001 then sign * 0.001 else q)
+
+                    match Solver.solveNear options 0.35 chain target seed with
+                    | Solved solution ->
+                        current <-
+                            if offset = 0 then
+                                solution.Angles @ (current |> List.skip 7)
+                            else
+                                (current |> List.take 7) @ solution.Angles
+                    | Failed failure -> invalidOp $"Measured upward lift IK failed: {failure}"
+
+                points.Add current
+
+        List.ofSeq points
+
+    let plan
+        (options: PlanningOptions)
+        (model: MotionModel)
+        request
+        (input: JsonElement)
+        (report: PlanningProgress -> unit)
+        (cancellation: CancellationToken)
+        =
+        async {
+            let model = MotionModel.withFrameCache model
+            let action = input.GetProperty "action"
+            let kind = MotionJson.text (action.GetProperty "kind")
+            let raising = kind = "preparation_raise"
+
+            if not raising && kind <> "preparation_unfold" then
+                invalidArg "kind" "Unknown preparation operation"
+
+            if MotionJson.text (action.GetProperty "model_id") <> model.Id then
+                invalidArg "model" "Preparation model identity mismatch"
+
+            let measured = MotionJson.numbers 14 (input.GetProperty "start")
+            let start, adjustments = MotionGeometry.normalize model "start" measured
+            let references = MotionGeometry.references model measured start
+
+            let goals =
+                if raising then
+                    carryTargets model
+                else
+                    [ model.TrainingReady ]
+
+            let startBounds = MotionGeometry.bounds model start
+
+            let floor =
+                MotionGeometry.boxesFromFrames model (MotionModel.frames model start)
+                |> List.find (fun (name, _) -> name = "base")
+                |> snd
+                |> List.minBy _.Z
+                |> _.Z
+
+            let reference =
+                if raising then
+                    references
+                else
+                    { Tips = []
+                      Grippers = references.Grippers |> Map.map (fun _ _ -> floor + 0.02) }
+
+            let table =
+                if raising then
+                    None
+                else
+                    Some(MotionGeometry.table (action.GetProperty "workspace"))
+
+            let side =
+                MotionJson.optional "side_limit" action
+                |> Option.map MotionJson.number
+                |> Option.defaultValue 1.
+                |> fun x -> x - 0.02
+
+            let rear =
+                MotionJson.optional "rear_limit" action
+                |> Option.map MotionJson.number
+                |> Option.defaultValue 0.9
+                |> fun x -> x - 0.02
+
+            if side < 0.1 || side > 0.98 || rear < 0.1 || rear > 0.88 then
+                invalidArg "corridor" "Preparation exceeds the confirmed corridor"
+
+            let limitsFor goal : SweepLimits =
+                { Forward = max startBounds.Forward (MotionGeometry.bounds model goal).Forward + 0.02
+                  Side = side
+                  Rear = rear
+                  Floor = floor }
+
+            let broad =
+                { Forward =
+                    max
+                        startBounds.Forward
+                        (goals
+                         |> List.map (fun goal -> (MotionGeometry.bounds model goal).Forward)
+                         |> List.max)
+                    + 0.02
+                  Side = side
+                  Rear = rear
+                  Floor = floor }
+
+            let requestId = MotionJson.text (action.GetProperty "request_id")
+
+            let emit stage completed total =
+                report
+                    { RequestId = requestId
+                      Stage = stage
+                      Completed = completed
+                      Total = total }
+
+            use budget = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            budget.CancelAfter(TimeSpan.FromSeconds options.MaxSearchSeconds)
+            let token = budget.Token
+            let workers = max 1 (min 16 options.Workers)
+
+            for index in 0..16 do
+                let q = interpolate measured start (float index / 16.)
+
+                MotionGeometry.checkFrames model (MotionModel.frames model q) (Some reference) (Some broad) table
+                |> ignore
+
+            let errors = ResizeArray<string>()
+            let mutable fullyChecked = 0
+
+            let mutable accepted: (SweepBounds * FsMotion.CoordinatedTrajectory * SweepLimits) list =
+                []
+
+            let tryCandidate (points, limits) =
+                try
+                    let bounds =
+                        MotionGeometry.checkPath model (sampled points) (Some reference) (Some limits) table token
+
+                    let score =
+                        bounds.Forward,
+                        bounds.Width,
+                        bounds.Rear,
+                        (List.pairwise points |> List.sumBy (fun (a, b) -> distance a b))
+
+                    Choice1Of2
+                        { Points = points
+                          Bounds = bounds
+                          Limits = limits
+                          Score = score }
+                with
+                | :? OperationCanceledException as error -> raise error
+                | MotionGeometryRejected reason -> Choice2Of2(MotionGeometry.describe reason)
+                | :? InvalidOperationException as error -> Choice2Of2 error.Message
+                | :? ArgumentException as error -> Choice2Of2 error.Message
+
+            let evaluate points =
+                async {
+                    let! results = mapCandidates workers token tryCandidate points
+
+                    let candidates =
+                        results
+                        |> List.choose (function
+                            | Choice1Of2 result -> Some result
+                            | Choice2Of2 error ->
+                                errors.Add error
+                                None)
+                        |> List.sortBy _.Score
+
+                    for candidate in candidates do
+                        if fullyChecked < 8 then
+                            token.ThrowIfCancellationRequested()
+
+                            let dominated =
+                                accepted
+                                |> List.exists (fun (bound, _, _) ->
+                                    candidate.Bounds.Forward > bound.Forward
+                                    || (candidate.Bounds.Forward = bound.Forward
+                                        && candidate.Bounds.Width > bound.Width))
+
+                            if not dominated then
+                                fullyChecked <- fullyChecked + 1
+                                emit "Retiming and checking complete trajectories" fullyChecked 8
+
+                                try
+                                    let trajectory =
+                                        BasicPlanner.timing
+                                            model
+                                            candidate.Points
+                                            (600. - 0.2 * float (max 0 (candidate.Points.Length - 2)))
+                                            token
+
+                                    let bounds =
+                                        MotionGeometry.checkPath
+                                            model
+                                            trajectory.Positions
+                                            (Some reference)
+                                            (Some candidate.Limits)
+                                            table
+                                            token
+                                        |> MotionGeometry.merge candidate.Bounds
+
+                                    accepted <- (bounds, trajectory, candidate.Limits) :: accepted
+                                with
+                                | :? OperationCanceledException as error -> raise error
+                                | error -> errors.Add error.Message
+
+                    return not accepted.IsEmpty
+                }
+
+            let tails prefixes =
+                [ for prefix in prefixes do
+                      for goal in goals do
+                          let limits = limitsFor goal
+                          yield prefix @ [ goal ], limits
+
+                          for order in permutations [ 0; 1; 2; 3 ] do
+                              let tail = jointStages (List.last prefix) goal order
+
+                              if tail.Length > 1 then
+                                  yield prefix @ List.tail tail, limits ]
+
+            try
+                emit "Checking direct preparation routes" 0 goals.Length
+                let! _ = evaluate (tails [ [ start ] ])
+
+                if accepted.IsEmpty && raising && fullyChecked < 8 then
+                    emit "Calculating measured upward and sideways lifts" 0 18
+
+                    let! adaptive =
+                        [ for ratio in [ 1.; 2.; 3.; 4.; 5.; 6. ] do
+                              for height in [ 0.04; 0.08; 0.12 ] do
+                                  yield height, ratio ]
+                        |> mapCandidates workers token (fun (height, ratio) ->
+                            try
+                                let points = cartesianLift model start height ratio token
+
+                                MotionGeometry.checkPath
+                                    model
+                                    (sampled points)
+                                    (Some reference)
+                                    (Some broad)
+                                    table
+                                    token
+                                |> ignore
+
+                                Ok points
+                            with
+                            | :? OperationCanceledException as error -> raise error
+                            | error -> Error error.Message)
+
+                    for result in adaptive do
+                        match result with
+                        | Error error -> errors.Add("Measured lift: " + error)
+                        | Ok _ -> ()
+
+                    let prefixes = adaptive |> List.choose Result.toOption
+
+                    if prefixes.IsEmpty then
+                        let reason =
+                            adaptive
+                            |> List.choose (function
+                                | Error error -> Some error
+                                | _ -> None)
+                            |> List.tryHead
+                            |> Option.defaultValue "No feasible lift"
+
+                        emit ("Measured lifts rejected: " + reason.Substring(0, min 150 reason.Length)) 18 18
+
+                    let! _ = evaluate (tails prefixes)
+                    ()
+
+                let mutable beam = [ [ start ] ]
+
+                for depth in 0..2 do
+                    if accepted.IsEmpty && fullyChecked < 8 && not beam.IsEmpty then
+                        emit "Searching coordinated shoulder and elbow stages" depth 3
+
+                        let nodes =
+                            [ for prefix in beam do
+                                  for goal, attitude in coordinated model (List.last prefix) do
+                                      yield prefix, goal, attitude ]
+
+                        let! results =
+                            nodes
+                            |> mapCandidates workers token (fun (prefix, goal, attitude) ->
+                                try
+                                    let edge =
+                                        if attitude then
+                                            attitudeStages model (List.last prefix) goal
+                                        else
+                                            [ List.last prefix; goal ]
+
+                                    let points = prefix @ List.tail edge
+
+                                    let bounds =
+                                        MotionGeometry.checkPath
+                                            model
+                                            (sampled points)
+                                            (Some reference)
+                                            (Some broad)
+                                            table
+                                            token
+
+                                    let height =
+                                        MotionGeometry.tips model (List.last points) |> List.map _.Z |> List.min
+
+                                    if height < 0.03 then
+                                        None
+                                    else
+                                        Some((bounds.Forward, -height, bounds.Rear, bounds.Width), points)
+                                with
+                                | :? OperationCanceledException as error -> raise error
+                                | MotionGeometryRejected reason -> None
+                                | :? InvalidOperationException -> None
+                                | :? ArgumentException -> None)
+
+                        beam <- results |> List.choose id |> List.sortBy fst |> List.truncate 8 |> List.map snd
+                        let! _ = evaluate (tails beam)
+                        ()
+            with
+            | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                errors.Add "Preparation search reached its bounded time budget"
+            | :? AggregateException as error when
+                error.Flatten().InnerExceptions
+                |> Seq.forall (fun inner -> inner :? OperationCanceledException)
+                ->
+                cancellation.ThrowIfCancellationRequested()
+                errors.Add "Preparation search reached its bounded time budget"
+
+
+            cancellation.ThrowIfCancellationRequested()
+
+            if accepted.IsEmpty then
+                let details =
+                    errors
+                    |> Seq.countBy id
+                    |> Seq.sortByDescending snd
+                    |> Seq.truncate 3
+                    |> Seq.map (fun (error, count) -> $"{count} × {error}")
+                    |> String.concat "; "
+
+                invalidOp ("No validated app-side preparation route. " + details)
+
+            let bounds, trajectory, limits =
+                accepted
+                |> List.minBy (fun (bounds, trajectory, _) ->
+                    bounds.Forward, bounds.Width, bounds.Rear, trajectory.Duration)
+
+            emit "Plan calculated; waiting for robot acceptance" 1 1
+            let samples = trajectory.Positions |> List.toArray
+
+            let links =
+                [ for index in 0..32 do
+                      yield
+                          MotionGeometry.links
+                              model
+                              samples[int (Math.Round(float index * float (samples.Length - 1) / 32.))] ]
+
+            let grippers =
+                references.Grippers
+                |> Map.toList
+                |> List.map (fun (name, height) -> name, MotionResult.value height)
+                |> MotionResult.objectOf
+
+            let normalization =
+                MotionResult.objectOf
+                    [ "measured_start", MotionResult.value measured
+                      "boundary_adjustments", MotionResult.value adjustments
+                      "tip_height_change_mm",
+                      MotionResult.value (
+                          List.map2
+                              (fun (a: FsIK.Vec3) (b: FsIK.Vec3) -> (a.Z - b.Z) * 1000.)
+                              (MotionGeometry.tips model start)
+                              (MotionGeometry.tips model measured)
+                      )
+                      "tip_height_reference", MotionResult.value references.Tips
+                      "gripper_height_reference", grippers ]
+
+            let preview =
+                MotionResult.objectOf
+                    [ "profile", MotionResult.value kind
+                      "model_id", MotionResult.value model.Id
+                      "start", MotionResult.value start
+                      "target", MotionResult.value (List.last trajectory.Positions)
+                      "duration", MotionResult.value trajectory.Duration
+                      "stages", MotionResult.value trajectory.Stages
+                      "bounds", MotionResult.value bounds
+                      "limits", MotionResult.value limits
+                      "links", MotionResult.value links
+                      "normalization", normalization
+                      "minimum_gripper_heights",
+                      (reference.Grippers
+                       |> Map.toList
+                       |> List.map (fun (name, height) -> name, MotionResult.value height)
+                       |> MotionResult.objectOf
+                       |> fun item -> item :> System.Text.Json.Nodes.JsonNode)
+                      "preparation_binding", MotionResult.raw (action.GetProperty "preparation_binding") ]
+
+            if not raising then
+                preview["workspace"] <- MotionResult.raw (action.GetProperty "workspace")
+
+            let extras =
+                [ "preparation_profile", MotionResult.value kind
+                  "request_id", MotionResult.value requestId
+                  "preparation_preview", preview
+                  "preparation_binding", MotionResult.raw (action.GetProperty "preparation_binding") ]
+
+            return MotionResult.create model request trajectory.Positions adjustments extras
+        }

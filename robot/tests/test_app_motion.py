@@ -1,0 +1,103 @@
+"""App planner transport and independent acceptance; no motor interfaces."""
+import copy
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+import unittest
+from unittest.mock import patch
+import numpy as np
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import app_motion_bridge as bridge
+from arm_planner import Model,plan
+from session import authorize_stdin
+
+
+class AppMotionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model=Model()
+
+    def proposal(self):
+        request=dict(start=[0.]*14,action=dict(kind='joint',side='left',joint='wrist_3',delta_rad=.005))
+        with patch.dict(os.environ,AXOL_APP_PLANNER_PORT=''):
+            result=plan(request,simulate=True)
+        text=json.dumps(request,separators=(',',':'))
+        result.update(planner='fsharp',collision_profile='fixture-profile')
+        result['digest']=bridge.digest(text,'fixture-profile',result)
+        return request,text,result
+
+    def accept(self,request,text,result):
+        return bridge.accept_plan(self.model,None,request,text,'fixture-profile',result,{})
+
+    def test_compressed_protocol_round_trip_and_finite_numbers(self):
+        left,right=socket.socketpair()
+        with left,right:
+            bridge.send_frame(left,dict(version=1,values=[-1.25,0.,2.5]))
+            self.assertEqual(bridge.receive_frame(right),dict(version=1,values=[-1.25,0.,2.5]))
+        left,right=socket.socketpair()
+        with left,right:
+            payload=gzip.compress(b'{"value":NaN}')
+            left.sendall(struct.pack('>I',len(payload))+payload)
+            with self.assertRaisesRegex(ValueError,'Non-finite'):bridge.receive_frame(right)
+
+    def test_compressed_and_decoded_resource_limits(self):
+        left,right=socket.socketpair()
+        with left,right:
+            left.sendall(struct.pack('>I',bridge.MAX_COMPRESSED+1))
+            with self.assertRaisesRegex(ValueError,'size bound'):bridge.receive_frame(right)
+        left,right=socket.socketpair()
+        with left,right,patch.object(bridge,'MAX_DECODED',64):
+            payload=gzip.compress(b' '*1000)
+            left.sendall(struct.pack('>I',len(payload))+payload)
+            with self.assertRaisesRegex(ValueError,'decoded size'):bridge.receive_frame(right)
+
+    def test_signed_zero_has_stable_dataset_digest(self):
+        a=dict(path=[[0.,-0.],[1.,2.]])
+        b=dict(path=[[-0.,0.],[1.,2.]])
+        self.assertEqual(bridge.digest('request','profile',a),bridge.digest('request','profile',b))
+        self.assertNotEqual(bridge.digest('other','profile',a),bridge.digest('request','profile',a))
+
+    def test_independent_joint_acceptance_and_stale_request_rejection(self):
+        request,text,result=self.proposal()
+        self.assertIs(self.accept(request,text,result),result)
+        with self.assertRaisesRegex(ValueError,'integrity'):self.accept(request,text+' ',result)
+        changed=copy.deepcopy(result)
+        changed['path'][len(changed['path'])//2][0]+=1e-7
+        changed['digest']=bridge.digest(text,'fixture-profile',changed)
+        with self.assertRaisesRegex(ValueError,'another joint'):self.accept(request,text,changed)
+
+    def test_changed_collision_profile_and_model_are_rejected(self):
+        request,text,result=self.proposal()
+        changed=dict(result,collision_profile='old-profile')
+        with self.assertRaisesRegex(ValueError,'profile'):self.accept(request,text,changed)
+        changed=dict(result,model_id='old-model')
+        with self.assertRaisesRegex(ValueError,'identity'):self.accept(request,text,changed)
+
+    def test_configured_transport_failure_never_falls_back_to_robot_planning(self):
+        import app_motion_model
+        request=dict(start=[0.]*14,action=dict(kind='hold'))
+        with patch.dict(os.environ,AXOL_APP_PLANNER_PORT='12345',AXOL_APP_PLANNER_TOKEN='a'*64), \
+             patch.object(app_motion_model,'collision_context',return_value=(self.model,None,None,None)), \
+             patch.object(app_motion_model,'model_bundle',return_value=dict(profile_id='profile')), \
+             patch.object(bridge.socket,'create_connection',side_effect=ConnectionRefusedError('fixture unavailable')):
+            with self.assertRaisesRegex(ConnectionRefusedError,'fixture unavailable'):plan(request,simulate=True)
+
+    def test_planning_configuration_is_authenticated_stdin_only(self):
+        config=dict(port=12345,token='a'*64)
+        stream=io.StringIO('AXOL_APP_PLANNER '+json.dumps(config)+'\nAXOL_START\n')
+        output=io.StringIO();received={}
+        self.assertTrue(authorize_stdin(stream,output,received))
+        self.assertEqual(received,config)
+        self.assertNotIn(config['token'],output.getvalue())
+        self.assertEqual(output.getvalue(),'SESSION_AUTHENTICATED\n')
+        for invalid in (dict(port=True,token='a'*64),dict(port=0,token='a'*64),dict(port=123,token='invalid'),dict(config,host='public')):
+            with self.assertRaises(ValueError):authorize_stdin(io.StringIO('AXOL_APP_PLANNER '+json.dumps(invalid)+'\nAXOL_START\n'),io.StringIO(),{})
+
+
+if __name__=='__main__':unittest.main()
