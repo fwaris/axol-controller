@@ -151,7 +151,7 @@ class Preparation:
             base=self.stationary()
             if self.stage!="parked" or self.park_frame!=(base["generation"],base["frame_epoch"]) or message.get("base_generation")!=base["generation"] or (type(message.get("base_epoch")) is not int or message["base_epoch"]>base["epoch"]) or message.get("confirmed") is not True:
                 raise ValueError("Confirm new table geometry only after acknowledged parking in this robot frame")
-            from policy_trial import workspace
+            from native_actions import workspace
             table=workspace(message.get("workspace"))
             self.park=(base["generation"],base["epoch"])
             self.geometry=dict(id=str(uuid.UUID(message["geometry_id"])),workspace=table,binding=self.park_frame)
@@ -167,7 +167,7 @@ class Preparation:
                 if self.stage not in ("parked","interrupted","review_unfold","complete") or self.park_frame is None:raise ValueError("Stop and park positioning before unfold")
                 if message.get("base_generation")!=base["generation"] or type(message.get("base_epoch")) is not int or message["base_epoch"]>base["epoch"] or self.park_frame!=(base["generation"],base["frame_epoch"]):
                     raise ValueError("Base moved after parking; park and reconfirm table geometry")
-                from policy_trial import workspace
+                from native_actions import workspace
                 table=workspace(message.get("workspace"))
                 if not self.geometry or message.get("geometry_id")!=self.geometry["id"] or table!=self.geometry["workspace"] or self.geometry["binding"]!=self.park_frame:
                     raise ValueError("Fresh table confirmation is missing or changed; confirm geometry again")

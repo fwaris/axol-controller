@@ -1,13 +1,15 @@
 import asyncio, copy, math, sys, tempfile, unittest, uuid
 from pathlib import Path
 from dataclasses import replace
+from unittest.mock import patch
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from arm_server import ArmController, SimulatedArms
 from arm_interlock import Interlock
-from arm_planner import Model, plan, RATE, MAX_VEL, MAX_ACCEL
-from policy_trial import native, ARM_SLOTS, GRIP_SLOTS
-from task_planner import sample, braking_samples, check_dynamics
+from app_planner_fixture import plan,numerical_plan
+from arm_model import Model, RATE, MAX_VEL, MAX_ACCEL
+from native_actions import native, ARM_SLOTS, GRIP_SLOTS
+from task_trajectory import sample, braking_samples, check_dynamics
 from adapter import Controller, Simulator
 
 TABLE=dict(height=.7,near=1.2,far=1.8,right=-.5,left=.5)
@@ -60,7 +62,9 @@ class TaskTrajectoryTests(unittest.TestCase):
         value=request()
         value["action"]["splice"]=dict(q=q.tolist(),v=v.tolist(),a=a.tolist(),start_at=100.,
             elapsed=1.,blend=1.)
-        result=plan(value,True)
+        result=numerical_plan(value,True)
+        # Numerical continuity and robot acceptance are distinct contracts.
+        with self.assertRaisesRegex(ValueError,"velocity/acceleration"):plan(value,True)
         for key,expected in zip(("path16","velocity16","acceleration16"),(q,v,a)):
             np.testing.assert_allclose(result[key][0],expected,atol=1e-12)
         check_dynamics(*(np.asarray(result[k]) for k in ("path16","velocity16","acceleration16")))
@@ -102,6 +106,15 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply["ok"],reply["error"])
         await self.controller.operation
         return self.controller.state.plan
+    async def numerical_replacement(self):
+        # Executor-only handoff fixture. Production bridge acceptance is tested
+        # separately and still rejects nonzero entry speed at its current gate.
+        async def response(request):
+            result=await asyncio.to_thread(numerical_plan,request,True)
+            return dict(ok=True,plan=result)
+        with patch.object(self.controller.planning_session,'request',side_effect=response):
+            return await self.predict()
+
     async def ticks(self,seconds):
         for _ in range(int(seconds*RATE)):
             self.now+=1/RATE;self.refresh()
@@ -193,7 +206,7 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_continuous_replacement_is_single_and_c2_at_handoff(self):
         await self.begin("continuous");first=await self.predict()
         await self.ticks(.25)
-        await self.predict()
+        await self.numerical_replacement()
         pending=self.controller.tasks.pending
         self.assertIsNotNone(pending)
         q,v,a=sample(first,pending["start_at"]-self.controller.state.started)
@@ -279,7 +292,7 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("task_started",reply["policy"]["kind"])
         self.assertEqual("moving",self.controller.state.phase)
         self.assertFalse(self.controller.tasks.run["preview_first"])
-        await self.ticks(.2);await self.predict()
+        await self.ticks(.2);await self.numerical_replacement()
         self.assertIsNotNone(self.controller.tasks.pending)
 
 

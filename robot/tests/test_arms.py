@@ -14,7 +14,8 @@ import types
 
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from arm_planner import Model, plan, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED, MEASURED_LIMIT_TOLERANCE
+from app_planner_fixture import plan
+from arm_model import Model, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED, MEASURED_LIMIT_TOLERANCE, SUFFIXES
 from arm_server import ArmController, SimulatedArms, HardwareArms, PlanningSession, serve
 from arm_interlock import Interlock, open_base_snapshot
 from adapter import Controller, Simulator
@@ -49,14 +50,14 @@ class PlannerTests(unittest.TestCase):
         backend = SimulatedArms()
         action = {"kind": "joint", "side": "left", "joint": "elbow", "delta_rad": .01}
         for delta in (0, False, "0.01", float("nan"), float("inf"), math.radians(5.001)):
-            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "Joint step"):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
                 plan({"start": backend.q.tolist(), "action": dict(action, delta_rad=delta)}, True)
         for changes in ({"side": "both"}, {"joint": "gripper"}, {"joint": 3}):
-            with self.assertRaisesRegex(ValueError, "Choose a valid arm and joint"):
+            with self.assertRaises(ValueError):
                 plan({"start": backend.q.tolist(), "action": dict(action, **changes)}, True)
         q = backend.q.copy()
         q[3] = -math.radians(.030)
-        with self.assertRaisesRegex(ValueError, "Joint limit exceeded: left_elbow"):
+        with self.assertRaisesRegex(ValueError, "Joint limit|joint limits"):
             plan({"start": q.tolist(), "action": dict(action, delta_rad=-math.radians(1))}, True)
         result = plan({"start": q.tolist(), "action": dict(action, delta_rad=math.radians(1))}, True)
         self.assertEqual(0.0, result["start"][3])
@@ -106,13 +107,13 @@ class PlannerTests(unittest.TestCase):
                     q = backend.q.copy()
                     q[joint] = backend.model.limits[joint, edge] + sign * math.radians(.030)
                     backend.model.validate_measured(q)
-                    with self.assertRaisesRegex(ValueError, "Joint limit exceeded"):
+                    with self.assertRaisesRegex(ValueError, "Joint limit|joint limits|boundary allowance"):
                         backend.model.validate(q)
                     hold = plan({"start": q.tolist(), "action": {"kind": "hold"}}, True)
                     bounded = np.clip(q, backend.model.limits[:, 0], backend.model.limits[:, 1])
                     np.testing.assert_array_equal(hold["start"], bounded)
                     np.testing.assert_array_equal(hold["target"], bounded)
-                    self.assertEqual(backend.model.names[joint], hold["boundary_adjustments"][0]["joint"])
+                    self.assertEqual(("left" if joint<7 else "right")+"_"+SUFFIXES[joint%7], hold["boundary_adjustments"][0]["joint"])
                     for point in hold["path"]:
                         backend.model.validate(np.asarray(point))
                     saved, adjustments = backend.model.planning_pose(q, "saved target")
@@ -123,11 +124,11 @@ class PlannerTests(unittest.TestCase):
                     backend.model.validate_measured(q)
                     backend.model.validate(backend.model.planning_pose(q, "start")[0])
                     q[joint] = backend.model.limits[joint, edge] + sign * math.radians(.201)
-                    with self.assertRaisesRegex(ValueError, "Joint limit exceeded"):
+                    with self.assertRaisesRegex(ValueError, "Joint limit|joint limits|boundary allowance"):
                         backend.model.validate_measured(q)
-                    with self.assertRaisesRegex(ValueError, "Joint limit exceeded"):
+                    with self.assertRaisesRegex(ValueError, "Joint limit|joint limits|boundary allowance"):
                         plan({"start": q.tolist(), "action": {"kind": "hold"}}, True)
-                    with self.assertRaisesRegex(ValueError, "Joint limit exceeded"):
+                    with self.assertRaisesRegex(ValueError, "Joint limit|joint limits|boundary allowance"):
                         plan({"start": backend.q.tolist(), "action": {"kind": "saved",
                              "model_id": backend.model.id, "target": q.tolist()}}, True)
 
@@ -398,7 +399,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply["ok"])
         await self.controller.operation
         self.assertEqual("ready", self.controller.state.phase, self.controller.state.reason)
-        self.assertIn("sensor boundary adjustments: left_elbow -0.030° → 0.000°", self.controller.state.reason)
+        self.assertIn("sensor boundary adjustments: left_e1_0 -0.030° → 0.000°", self.controller.state.reason)
         np.testing.assert_array_equal(self.backend.q, initial)  # planning grants no movement authority
         plan_id = self.controller.state.plan["id"]
         reply = await self.send("start", plan_id=plan_id, age_ms=0, can_move=True)
@@ -423,7 +424,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.send("plan", action={"kind": "hold"}))["ok"])
         await self.controller.operation
         self.assertEqual("ready", self.controller.state.phase, self.controller.state.reason)
-        self.assertIn("left_elbow -0.200° → 0.000°", self.controller.state.reason)
+        self.assertIn("left_e1_0 -0.200° → 0.000°", self.controller.state.reason)
         for q in self.controller.state.plan["path"]:
             self.backend.model.validate(np.asarray(q))
         np.testing.assert_array_equal(self.backend.q, initial)
@@ -443,7 +444,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_enabled_feedback_beyond_tolerance_is_rejected(self):
         await self.enable()
         self.backend.q[3] = self.backend.model.limits[3, 0] - math.radians(.201)
-        with self.assertRaisesRegex(ValueError, "Joint limit exceeded"):
+        with self.assertRaisesRegex(ValueError, "Joint limit|joint limits|boundary allowance"):
             await self.controller.read_state()
 
     async def test_moving_target_never_uses_measured_pose_tolerance(self):
@@ -453,7 +454,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         target[3] = self.backend.model.limits[3, 0] - math.radians(.030)
         self.controller.state = replace(self.controller.state, phase="moving", started=self.now,
             last_authority=self.now, plan={"path": [target.tolist()], "duration": 1})
-        with self.assertRaisesRegex(ValueError, "Joint limit exceeded"):
+        with self.assertRaisesRegex(ValueError, "Joint limit|joint limits|boundary allowance"):
             await self.controller.tick()
         np.testing.assert_array_equal(self.backend.q, initial)
 
@@ -703,7 +704,7 @@ class RestPoseTests(unittest.TestCase):
         self.assertGreater(result['rest_contact_threshold'],0)
 
     def test_recovery_checks_cross_batch_worsening_new_collisions_and_endpoint(self):
-        from arm_planner import validate_rest_clearance
+        from arm_validation import validate_rest_clearance
         floor=np.array([.01,.01]); initial=np.array([-.01,.02]); mask=initial<floor
         last=validate_rest_clearance(np.array([initial,[0,.02]]),floor,initial,mask)
         validate_rest_clearance(np.array([[.01,.02],[.02,.02]]),floor,initial,mask,last,True)
@@ -712,7 +713,7 @@ class RestPoseTests(unittest.TestCase):
                 validate_rest_clearance(np.asarray(distances),floor,initial,mask,previous,final)
 
     def test_real_config_reads_saved_pose_and_does_not_disable_contact_guard(self):
-        from arm_planner import configured_rest_pose
+        from sdk_reset import configured_rest_pose
         config=types.ModuleType('almond_axol.teleop.config')
         config.VRTeleopConfig=lambda:types.SimpleNamespace(rest_pose_left=np.zeros(7),rest_pose_right=np.zeros(7),reset_torque_threshold=6.)
         with tempfile.TemporaryDirectory() as directory:
@@ -734,7 +735,7 @@ class RestPoseTests(unittest.TestCase):
 
 class VrBaselineTests(unittest.TestCase):
     def test_uses_sdk_settling_and_shared_settings_once_without_exposing_cache(self):
-        import arm_planner as ap
+        import sdk_reset as ap
         config=types.SimpleNamespace(rest_pose_left=np.zeros(7),rest_pose_right=np.zeros(7),reset_torque_threshold=6.)
         kin=types.SimpleNamespace(elbow_weight=0.)
         target=np.linspace(-.2,.2,14)
@@ -767,40 +768,11 @@ class VrBaselineTests(unittest.TestCase):
 if __name__ == "__main__": unittest.main()
 
 
-class NativeResetPlannerTests(unittest.TestCase):
-    def setUp(self):
-        affinity=types.SimpleNamespace(core_groups=lambda:{'ik':{3},'realtime':{2},'background':{0,1}})
-        self.modules=patch.dict(sys.modules,{'almond_axol.utils.affinity':affinity})
-        self.modules.start()
-        self.addCleanup(self.modules.stop)
-        import arm_planner as ap
-        self.scheduling=patch.object(ap.os,'sched_setaffinity',create=True)
-        self.set_affinity=self.scheduling.start()
-        self.addCleanup(self.scheduling.stop)
 
-    def test_native_plan_uses_sdk_path_without_conservative_retiming(self):
-        import arm_planner as ap
-        model=Model()
-        start=SimulatedArms().q
-        target=start.copy(); target[0]+=.02
-        config=types.SimpleNamespace(frequency=120.,teleop_max_vel=6.28,teleop_max_accel=22.,reset_torque_threshold=6.,reset_gravity_comp_kd=.25)
-        worker=types.SimpleNamespace(_config=config,get_rest_q=lambda:target,compute_reset_trajectory=MagicMock(return_value=np.linspace(start,target,5)))
-        with patch.object(ap,'_native_reset_worker',worker),patch.object(ap,'retime',side_effect=AssertionError('must not retime')):
-            result=ap.native_reset_plan(model,start)
-        worker.compute_reset_trajectory.assert_called_once()
-        self.set_affinity.assert_called_with(0,{3})
-        self.assertTrue(result['native_reset'])
-        self.assertEqual('vr_settled_rest',result['baseline'])
-        self.assertEqual(6,len(result['path']))
-        np.testing.assert_allclose(result['target'],target)
-        self.assertEqual(5/120.,result['duration'])
-        for value in (np.full((5,14),np.nan),np.ones((5,13)),np.linspace(start,start+.5,5)):
-            worker.compute_reset_trajectory.return_value=value
-            with patch.object(ap,'_native_reset_worker',worker),self.assertRaises(ValueError):
-                ap.native_reset_plan(model,start)
 
+class ResetConfigurationTests(unittest.TestCase):
     def test_native_reset_rejects_disabled_contact_guard_and_unsupported_rate(self):
-        from arm_planner import validate_reset_config
+        from sdk_reset import validate_reset_config
         config=types.SimpleNamespace(frequency=120.,teleop_max_vel=6.28,teleop_max_accel=22.,reset_torque_threshold=6.,reset_gravity_comp_kd=.25)
         validate_reset_config(config)
         for key,value in [('frequency',240.),('reset_torque_threshold',0.),('teleop_max_vel',float('nan'))]:

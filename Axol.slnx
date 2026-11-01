@@ -6,6 +6,7 @@
     <Project Path="src/Axol.Motion/Axol.Motion.fsproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Axol.Motion.TestHost/Axol.Motion.TestHost.fsproj" />
     <Project Path="tests/Axol.Kinematics.Tests/Axol.Kinematics.Tests.fsproj" />
     <Project Path="tests/Axol.Client.Tests/Axol.Client.Tests.fsproj" />
     <Project Path="tests/Axol.Controller.Tests/Axol.Controller.Tests.fsproj" />

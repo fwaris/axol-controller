@@ -5,10 +5,11 @@ import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"policy"))
-from arm_planner import Model, plan, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED
+from app_planner_fixture import plan
+from arm_model import Model, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED
 from arm_server import ArmController, SimulatedArms
 from arm_interlock import Interlock
-from policy_trial import native, ARM_SLOTS
+from native_actions import native, ARM_SLOTS
 from preview import Preview
 from arm_server import HardwareArms
 from unittest.mock import AsyncMock,MagicMock,patch
@@ -52,7 +53,7 @@ class PolicyPlannerTests(unittest.TestCase):
 
     def test_table_and_changed_measured_state_reject_without_a_plan(self):
         q=request();q["action"]["workspace"]=dict(height=1.5,near=-.5,far=2.,right=-2.,left=2.)
-        with self.assertRaisesRegex(ValueError,"table clearance"):plan(q,True)
+        with self.assertRaisesRegex(ValueError,"table(?:top)? clearance"):plan(q,True)
         q=request();q["start"][0]+=.02
         with self.assertRaisesRegex(ValueError,"pose changed"):plan(q,True)
         for table in (None,{},dict(TABLE,height=float("nan")),dict(TABLE,near=2)):

@@ -14,7 +14,8 @@ import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import app_motion_bridge as bridge
-from arm_planner import Model,plan
+from app_planner_fixture import plan
+from arm_model import Model
 from session import authorize_stdin
 
 
@@ -25,8 +26,7 @@ class AppMotionTests(unittest.TestCase):
 
     def proposal(self):
         request=dict(start=[0.]*14,action=dict(kind='joint',side='left',joint='wrist_3',delta_rad=.005))
-        with patch.dict(os.environ,AXOL_APP_PLANNER_PORT=''):
-            result=plan(request,simulate=True)
+        result=plan(request,simulate=True)
         text=json.dumps(request,separators=(',',':'))
         result.update(planner='fsharp',collision_profile='fixture-profile')
         result['digest']=bridge.digest(text,'fixture-profile',result)
@@ -87,6 +87,12 @@ class AppMotionTests(unittest.TestCase):
              patch.object(app_motion_model,'model_bundle',return_value=dict(profile_id='profile')), \
              patch.object(bridge.socket,'create_connection',side_effect=ConnectionRefusedError('fixture unavailable')):
             with self.assertRaisesRegex(ConnectionRefusedError,'fixture unavailable'):plan(request,simulate=True)
+
+    def test_absent_optional_task_clock_retains_executor_contract(self):
+        import test_tasks
+        result=plan(test_tasks.request(True),True)
+        self.assertIn('start_at',result)
+        self.assertIsNone(result['start_at'])
 
     def test_planning_configuration_is_authenticated_stdin_only(self):
         config=dict(port=12345,token='a'*64)

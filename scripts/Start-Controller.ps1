@@ -18,12 +18,13 @@ $seedLocalPort = if ($PSBoundParameters.ContainsKey('LocalPort')) { [string]$Loc
 $seedRemotePort = if ($PSBoundParameters.ContainsKey('RemotePort')) { [string]$RemotePort } else { $null }
 
 function Start-Desktop {
-    $names = @('AXOL_MODE','AXOL_ENDPOINT','AXOL_HOST','AXOL_USERNAME','AXOL_LOCAL_PORT','AXOL_REMOTE_PORT','AXOL_SDK_PYTHON','AXOL_ALMOND_HOME')
+    $names = @('AXOL_MODE','AXOL_ENDPOINT','AXOL_HOST','AXOL_USERNAME','AXOL_LOCAL_PORT','AXOL_REMOTE_PORT','AXOL_SDK_PYTHON','AXOL_ALMOND_HOME','AXOL_SIMULATOR_PYTHON')
     $previous = @{}
     foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name) }
     try {
         $env:AXOL_MODE = if ($Simulation) { 'simulation' } else { 'real' }
-        $env:AXOL_ENDPOINT = "ws://127.0.0.1:$LocalPort/control"
+        $env:AXOL_ENDPOINT = if ($Simulation) { $null } else { "ws://127.0.0.1:$LocalPort/control" }
+        if ($Simulation) { $env:AXOL_SIMULATOR_PYTHON = $PythonPath }
         $env:AXOL_HOST = $RobotHost
         $env:AXOL_USERNAME = $Username
         $env:AXOL_LOCAL_PORT = $seedLocalPort
@@ -55,41 +56,5 @@ if (-not $Simulation) {
 }
 if (-not $PythonPath) { $PythonPath = Join-Path $repoRoot '.venv\Scripts\python.exe' }
 if (-not (Test-Path -LiteralPath $PythonPath)) { throw 'Simulator Python is missing; supply -PythonPath.' }
-$logDirectory = Join-Path $repoRoot 'temp'
-New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
-$log = Join-Path $logDirectory 'simulator.stdout.log'
-$errorLog = Join-Path $logDirectory 'simulator.stderr.log'
-$adapterPath = Join-Path $repoRoot 'robot\adapter.py'
-$interlock = Join-Path $logDirectory ('axol-controller-session-' + [Guid]::NewGuid().ToString('N'))
-$simEnvironment = @{ AXOL_CONTROLLER_INTERLOCK = $interlock }
-$adapter = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $adapterPath + '"'), '--simulate', '--port', $LocalPort) -Environment $simEnvironment -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errorLog
-$video = $null
-$arms = $null
-try {
-    if ($LocalPort -le 65533) {
-        $armPath = Join-Path $repoRoot 'robot\arm_server.py'
-        $arms = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $armPath + '"'), '--simulate', '--port', ($LocalPort + 2)) -Environment $simEnvironment -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDirectory 'arms.stdout.log') -RedirectStandardError (Join-Path $logDirectory 'arms.stderr.log')
-    }
-    if ($LocalPort -lt 65535) {
-        $videoPath = Join-Path $repoRoot 'robot\video_server.py'
-        $video = Start-Process -FilePath $PythonPath -ArgumentList @('-u', ('"' + $videoPath + '"'), '--simulate', '--port', ($LocalPort + 1)) -Environment $simEnvironment -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDirectory 'video.stdout.log') -RedirectStandardError (Join-Path $logDirectory 'video.stderr.log')
-    }
-    $deadline = [DateTime]::UtcNow.AddSeconds(8)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if ($adapter.HasExited) { throw "Simulator exited. Read $errorLog" }
-        if ($arms -and $arms.HasExited) { throw 'Arm simulator exited. Read temp/arms.stderr.log.' }
-        $baseReady = (Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue) -match '^READY'
-        $armsReady = (-not $arms) -or ((Get-Content -LiteralPath (Join-Path $logDirectory 'arms.stdout.log') -Raw -ErrorAction SilentlyContinue) -match '^ARM_READY')
-        if ($baseReady -and $armsReady) { break }
-        Start-Sleep -Milliseconds 100
-    }
-    if ([DateTime]::UtcNow -ge $deadline) { throw 'Simulator startup timed out.' }
-    $desktop = Start-Desktop
-    Write-Host 'SIMULATION: click Connect. Close the app to end the simulator.'
-    $desktop.WaitForExit()
-} finally {
-    if ($arms -and -not $arms.HasExited) { $arms.Kill($true); $arms.WaitForExit() }
-    if ($video -and -not $video.HasExited) { $video.Kill($true); $video.WaitForExit() }
-    if (-not $adapter.HasExited) { $adapter.Kill($true); $adapter.WaitForExit() }
-    foreach ($extension in @('.arms','.base','.base.new')) { Remove-Item -LiteralPath ($interlock + $extension) -ErrorAction SilentlyContinue }
-}
+$desktop = Start-Desktop
+Write-Host "SIMULATION: controller opened (PID $($desktop.Id)). Connect starts the app-owned planning host and simulator workers."

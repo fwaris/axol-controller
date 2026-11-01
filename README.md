@@ -57,6 +57,14 @@ Recovery does not require an E-Stop or power cycle. Fan noise is not a session i
 
 Control acknowledgements have separate transport deadlines: 3 s for stationary/disarmed commands, 1 s for armed base replies, and 750 ms for arm movement/Start replies. These reply deadlines do not renew motion authority. Manual wheels stop/disarm after 500 ms without fresh input (navigation retains 150 ms). Arms use a separate authenticated heartbeat channel with a 500 ms input-to-robot authority deadline; the local servo, feedback and SDK watchdogs remain unchanged. A bounded sender keeps fresh inputs flowing independently of reply latency. Shutdown sends the arm service one termination request and waits for verified cleanup; a failed arm exit or remaining core still blocks service restoration.
 
+## Python adapter responsibilities
+
+Python remains the robot-side SDK, execution and independent validation boundary.
+All numerical motion planning runs in the app. Obsolete Python route generators
+and the deployed legacy ARM64 planner binary have been removed; shared model,
+geometry, validation and playback helpers are separate modules. See
+[Robot Python adapter](docs/ROBOT_PYTHON.md) for the module map and testing contract.
+
 ## Remote arm authority
 
 Arm motion uses a **500 ms remote authority budget**, renewed every 20 ms on a
@@ -164,11 +172,13 @@ Client integration tests start isolated simulators and an SSH test server on eph
 
 Run both Debug and Release suites: VS Code Solution Explorer uses Debug by default, and its connection handshakes must work with unoptimized F# task continuations as well as Release code.
 
-Latest validation (2026-11-01): all 222 Release F# tests and 214 Python tests passed,
-along with five targeted Debug motion/latency tests, Fantomas, and the benchmark
-consumer build. The F# suite includes 103 Windows UI tests. Read-only deployment
-verified all 21 adapter assets by SHA-256, preparation support, and three live
-camera feeds. No physical movement was commissioned during these checks.
+Latest validation (2026-11-01): all 222 Release F# tests and 213 Python tests
+passed after the Python adapter cleanup. The F# suite includes 103 Windows UI
+tests. Fantomas, Python syntax checks, the benchmark consumer build, and the
+simulation launcher's syntax check passed. Execution-state-machine and retained
+validation logic were compared with the pre-cleanup baseline. See
+[Robot Python adapter](docs/ROBOT_PYTHON.md) for the module boundaries and retained
+acceptance restriction on moving-start task joins.
 
 ## Hardware acceptance and later work
 
@@ -202,7 +212,7 @@ dotnet restore Axol.slnx
 dotnet test Axol.slnx -c Release
 ```
 
-Package versions are immutable; do not overwrite an existing local package. For subsequent solver changes, bump `FsIKVersion` in the library, build and validate the new package, then update the controller's pinned `FsIKPackageVersion`. The Linux ARM64 planner bundle depends on the pinned package DLL and is rebuilt when that version changes. Package validation uses the frozen 1,100 known-reachable target corpus and independent NumPy oracle; see the FsIK README. `src/Axol.Kinematics` is no longer a controller source project. Robot JSON protocol, model identity, plan review and explicit Start remain controller responsibilities.
+Package versions are immutable; do not overwrite an existing local package. For subsequent solver changes, bump `FsIKVersion` in the library, build and validate the new package, then update the controller's pinned `FsIKPackageVersion`. The app and numerical integration host consume the pinned packages directly; no legacy Linux planner binary is deployed. Package validation uses the frozen 1,100 known-reachable target corpus and independent NumPy oracle; see the FsIK README. `src/Axol.Kinematics` is no longer a controller source project. Robot JSON protocol, model identity, plan review and explicit Start remain controller responsibilities.
 
 
 ## Offline collision planning and coordinated box demo

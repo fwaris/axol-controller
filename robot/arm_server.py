@@ -21,9 +21,10 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 from arm_interlock import Interlock
-from policy_trial import native, ARM_SLOTS, GRIP_SLOTS
+from native_actions import native, ARM_SLOTS, GRIP_SLOTS
 from task_executor import TaskExecutor
-from arm_planner import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE, reset_profile, validate_reset_config
+from arm_model import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE
+from sdk_reset import reset_profile, validate_reset_config
 
 
 class SimulatedArms:
@@ -271,7 +272,7 @@ class PlanningSession:
             try:
                 if self.process is None or self.process.returncode is not None:
                     await self.terminate()
-                    args = [sys.executable, "-u", str(Path(__file__).with_name("arm_planner.py")), "--server"]
+                    args = [sys.executable, "-u", str(Path(__file__).with_name("planning_worker.py")), "--server"]
                     if self.simulation:
                         args.append("--simulate")
                     launching = asyncio.create_task(asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,

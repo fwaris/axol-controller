@@ -9,8 +9,8 @@ from dataclasses import replace
 import math
 import uuid
 import numpy as np
-from policy_trial import native, ARM_SLOTS, GRIP_SLOTS, workspace
-from task_planner import sample, braking_samples, STOP_TIME
+from native_actions import native, ARM_SLOTS, GRIP_SLOTS, workspace
+from task_trajectory import sample, braking_samples, STOP_TIME
 
 class TaskExecutor:
     def __init__(self, owner):

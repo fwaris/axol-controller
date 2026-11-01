@@ -18,7 +18,7 @@ One retained `AppPlanningHost` belongs to each window. A separate pinned SSH con
 
 The protocol authenticates `AXOLMOTION1\n` followed by the 64-hex-character token. A one-byte success acknowledgement precedes frames containing a four-byte big-endian compressed length and gzip JSON. Compressed and decoded payload limits are 16 MiB and 32 MiB. A request binds its original JSON and model profile to all trajectory datasets by SHA-256. Socket closure cancels app work; preparation searches have a 120-second budget and fully retime at most eight shortlisted routes. Progress is generation/epoch-bound and throttled to 200 ms between updates to the same stage.
 
-The robot performs final independent NumPy/SDK checks before assigning its own plan identity. This is validation, not route search. Existing session, measured-pose, base-frame, review, focus, freshness, tracking, contact and explicit Start guards remain in the robot processes. Hiding or showing visualization grants no authority. The updated app always configures app planning; an unavailable configured tunnel fails the request. The previous Python algorithms remain offline/reference paths only when that environment is absent.
+The robot performs final independent NumPy/SDK checks before assigning its own plan identity. This is validation, not route search. Existing session, measured-pose, base-frame, review, focus, freshness, tracking, contact and explicit Start guards remain in the robot processes. Hiding or showing visualization grants no authority. The updated app always configures app planning; an unavailable configured tunnel fails the request. The worker requires that configuration; absent configuration also fails closed. Obsolete Python route generators have been removed. Shared robot-side geometry, validation, SDK inputs and runtime sampling live in dedicated modules; see [Robot Python adapter](ROBOT_PYTHON.md).
 
 ## Validation
 
@@ -38,7 +38,7 @@ their epoch-revocation behavior. Robot session, epoch and motion-frame validatio
 is unchanged; an actual base authority/frame change still requires a fresh plan.
 
 
-## Remote execution authority and current validation
+## Remote execution authority and validation history
 
 Numerical planning does not grant movement authority. Explicit arm/task Starts
 bind a fresh ID to the request epoch and arm generation. The separate authenticated
@@ -48,7 +48,8 @@ Stop is latched even if its revocation reaches the robot before Start. See the
 [authority protocol](ARM_CONTROLLER.md#independent-remote-arm-authority) for
 ownership, replay rejection and the unchanged robot-local checks.
 
-Validation on 2026-11-01 passed all 222 F# Release tests and 214 Python tests,
+Authority-channel validation on 2026-11-01, before the Python adapter cleanup,
+passed all 222 F# Release tests and 214 Python tests,
 including 18 motion-library and 103 Windows UI tests. Five targeted Debug wire
 tests also passed. Complete simulated motion survived 350 ms control-reply delay
 and 280 ms heartbeat round-trip delay; Stop remained effective during pending

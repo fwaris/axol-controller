@@ -15,7 +15,7 @@ _models = {}
 def collision_context(simulate):
     if simulate in _models:
         return _models[simulate]
-    from arm_planner import Model, SUFFIXES
+    from arm_model import Model, SUFFIXES
     names = [f'{side}_{suffix}' for side in ('left', 'right') for suffix in SUFFIXES]
     if simulate:
         result = (Model(), None, None, names)
@@ -56,7 +56,7 @@ _bundles = {}
 def model_bundle(simulate):
     if simulate in _bundles:
         return _bundles[simulate]
-    from preparation_planner import asset
+    from preparation_geometry import asset
     model, solver, sdk_xml, names = collision_context(simulate)
     shapes = []
     pairs = []

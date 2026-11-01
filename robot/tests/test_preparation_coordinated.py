@@ -9,8 +9,10 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from arm_planner import Model, plan, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED
-from preparation_planner import Envelope, normalization_reference, gripper_bottoms, sdk_validate
+from app_planner_fixture import plan
+from arm_model import Model, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED
+from preparation_geometry import Envelope, normalization_reference, gripper_bottoms
+from sdk_collision import sdk_validate
 from preparation_kinematics import ClearanceError, validate, all_tips, transforms
 
 MEASURED = np.array([
@@ -127,8 +129,8 @@ class SdkDiagnosticTests(unittest.TestCase):
         rows = np.zeros((2, 14))
         rows[1, 0] = .1
         modules = {"jax": jax, "jax.numpy": jnp, "almond_axol.kinematics.model": module}
-        with patch.dict(sys.modules, modules), patch("preparation_planner._sdk_checker", None), \
-                patch("preparation_planner._sdk_solver", None):
+        with patch.dict(sys.modules, modules), patch("sdk_collision._sdk_checker", None), \
+                patch("sdk_collision._sdk_solver", None):
             with self.assertRaises(ClearanceError) as failure:
                 sdk_validate(solver, rows)
         self.assertIn("right_e1/lift_plate at sample 1", str(failure.exception))

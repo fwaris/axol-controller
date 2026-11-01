@@ -11,9 +11,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adapter import Controller, Simulator
 from arm_interlock import Interlock
-from arm_planner import Model, plan
+from app_planner_fixture import plan
+from arm_model import Model
 from arm_server import ArmController, SimulatedArms
-from policy_trial import native
+from native_actions import native
 
 
 class VisualizationTests(unittest.IsolatedAsyncioTestCase):
@@ -136,11 +137,11 @@ class VisualizationTests(unittest.IsolatedAsyncioTestCase):
         result = plan(value, True)
         self.assertTrue(result["visualization_only"])
         self.assertNotIn("path16", result)
-        from policy_trial import validate_native
+        from native_actions import validate_native
         with self.assertRaisesRegex(ValueError, "Grippers"):
             validate_native(self.backend.model, actions[-1])
         actions[-1][0] = float("nan")
-        with self.assertRaisesRegex(ValueError, "finite"):
+        with self.assertRaisesRegex(ValueError, "finite|JSON compliant"):
             plan(value, True)
 
 

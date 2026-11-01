@@ -351,9 +351,16 @@ type SshRobotSession
                 let files =
                     [ "app_motion_model.py"
                       "app_motion_bridge.py"
+                      "arm_model.py"
+                      "arm_validation.py"
+                      "sdk_reset.py"
+                      "sdk_collision.py"
+                      "preparation_geometry.py"
+                      "native_actions.py"
+                      "task_trajectory.py"
+                      "planning_worker.py"
                       "preparation_kinematics.py"
                       "preparation.py"
-                      "preparation_planner.py"
                       "preparation_geometry.json"
                       "training_ready_pose.json"
                       "adapter.py"
@@ -362,19 +369,14 @@ type SshRobotSession
                       "arm_interlock.py"
                       "arm_server.py"
                       "arm_authority.py"
-                      "arm_planner.py"
-                      "policy_trial.py"
-                      "task_planner.py"
-                      "task_visualization.py"
                       "task_executor.py"
                       "axol_arms.urdf"
-                      "AXOL_SDK_LICENSE"
-                      "axol-mathnet-planner" ]
+                      "AXOL_SDK_LICENSE" ]
 
                 let artifacts =
                     files
                     |> List.map (fun file ->
-                        AdapterDeployment.artifact file (file = "axol-mathnet-planner") (fun () ->
+                        AdapterDeployment.artifact file false (fun () ->
                             Assembly
                                 .GetExecutingAssembly()
                                 .GetManifestResourceStream(

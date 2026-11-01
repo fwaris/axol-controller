@@ -197,7 +197,7 @@ To the extent feasible, use .fsx script file for scripting over powershell as th
 
 The geometry, bounded IK solver and trajectory implementation live in the standalone sibling FsIK repository. The controller planner, Kinematics integration tests and benchmarks reference the FsIK NuGet package; do not reintroduce a controller solver source project or linked FsIK sources.
 
-Keep the local feed in NuGet.Config and the pinned FsIKPackageVersion in Directory.Packages.props. Build the library's local package with its F# scripts/Build.fsx pack worker. Package versions are immutable: bump FsIKVersion for changed library code, validate that package against the frozen corpus and independent oracle, then bump the controller's pinned version. The BundleMathNetPlanner target tracks the pinned package DLL so the embedded Linux ARM64 worker stays current.
+Keep the local feed in NuGet.Config and the pinned FsIKPackageVersion in Directory.Packages.props. Build the library's local package with its F# scripts/Build.fsx pack worker. Package versions are immutable: bump FsIKVersion for changed library code, validate that package against the frozen corpus and independent oracle, then bump the controller's pinned version. The app consumes the pinned FsIK/FsMotion packages directly. Do not reintroduce a deployed legacy planner or a Python route-search fallback; robot Python retains independent validation and execution.
 
 After integration, run the complete F# controller and Python adapter suites, compile the benchmark consumer, and check Fantomas. Keep source extraction, offline validation and building separate from robot enabling or deployment. Preserve the existing JSON planner protocol, reviewed plans, model identity and explicit Start behavior.
 

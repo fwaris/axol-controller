@@ -180,21 +180,3 @@ def _validate_geometry(model, envelope, rows, limits, minimum_tips, table,
     return dict(forward=float(high[0]), rear=float(-low[0]),
                 left=float(high[1]), right=float(-low[1]),
                 width=float(high[1] - low[1]), minimum_z=float(low[2]))
-
-def retime(path,model):
-    from arm_planner import RATE,MAX_FRAMES,MAX_VEL,MAX_ACCEL,MAX_TIP_SPEED
-    path=np.asarray(path,dtype=float)
-    for _ in range(12):
-        if len(path)>MAX_FRAMES:raise ValueError("Preparation stage exceeds existing 150-second segment limit")
-        velocity=np.diff(path,axis=0)*RATE
-        acceleration=np.diff(np.vstack((np.zeros((1,14)),velocity,np.zeros((1,14)))),axis=0)*RATE
-        speed=np.linalg.norm(np.diff(all_tips(model,path),axis=0),axis=2).max(initial=0)*RATE
-        stretch=max(np.abs(velocity).max(initial=0)/MAX_VEL,np.sqrt(np.abs(acceleration).max(initial=0)/MAX_ACCEL),speed/MAX_TIP_SPEED)
-        if stretch<=1.00001:return path
-        count=int(np.ceil((len(path)-1)*stretch*1.1))+1
-        if count>MAX_FRAMES:raise ValueError("Preparation stage cannot meet existing conservative motion limits")
-        grid=np.linspace(0,len(path)-1,count)
-        path=np.column_stack([np.interp(grid,np.arange(len(path)),path[:,joint]) for joint in range(14)])
-    raise ValueError("Preparation stage could not be retimed within limits")
-
-

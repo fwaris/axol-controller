@@ -120,7 +120,7 @@ def session_workers():
     for path in Path("/proc").glob("[0-9]*/cmdline"):
         try:
             args = path.read_bytes().replace(b"\0", b" ").decode(errors="replace")
-            if directory in args and any(name in args for name in ("adapter.py", "arm_server.py", "arm_planner.py", "video_server.py")):
+            if directory in args and any(name in args for name in ("adapter.py", "arm_server.py", "arm_planner.py", "planning_worker.py", "video_server.py")):
                 workers.append(int(path.parent.name))
         except (OSError, ValueError):
             pass

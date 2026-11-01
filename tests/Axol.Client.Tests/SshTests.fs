@@ -282,14 +282,14 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(21, first)
+            Assert.Equal(23, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 
             let directory =
                 Path.Combine(fixture.Directory, "home/operator/.local/share/axol-controller")
 
-            let planner = Path.Combine(directory, "axol-mathnet-planner")
+            let planner = Path.Combine(directory, "planning_worker.py")
             let original = File.ReadAllBytes planner
             File.WriteAllBytes(planner, original[..31])
             do! connect ()

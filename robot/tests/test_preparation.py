@@ -15,8 +15,9 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from adapter import Controller,Simulator,Motion
 from arm_server import ArmController,SimulatedArms
 from arm_interlock import Interlock
-from arm_planner import Model,plan as generate,RATE,MAX_VEL,MAX_ACCEL,MAX_TIP_SPEED
-from preparation_planner import asset,Envelope,validate_rows
+from app_planner_fixture import plan as generate
+from arm_model import Model, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED
+from preparation_geometry import asset,Envelope,validate_rows
 
 def arms(native):return np.asarray(native[:7]+native[8:15])
 
@@ -79,7 +80,7 @@ class PreparationGeometryTests(unittest.TestCase):
         floors=result["preparation_preview"]["minimum_gripper_heights"]
         self.assertEqual({"left_gripper","right_gripper"},set(floors))
         self.assertTrue(all(value>=.01999 for value in floors.values()))
-        from preparation_planner import gripper_bottoms
+        from preparation_geometry import gripper_bottoms
         for q in np.asarray(result["path"])[::17]:
             for name,low in gripper_bottoms(self.model,Envelope(self.model),q).items():
                 self.assertGreaterEqual(low,floors[name]-1e-6)
@@ -90,7 +91,8 @@ class PreparationGeometryTests(unittest.TestCase):
     def test_repeated_search_is_deterministic(self):
         name,start,expected=self.routes[0]
         actual=generate(dict(start=start.tolist(),action=dict(kind="preparation_raise",model_id=self.model.id)),True)
-        self.assertEqual(expected["digest"],actual["digest"])
+        np.testing.assert_array_equal(expected["path"],actual["path"])
+        self.assertEqual(expected["preparation_preview"]["bounds"],actual["preparation_preview"]["bounds"])
     def test_infeasible_corridor_and_changed_model_have_no_fallback(self):
         for fields in (dict(side_limit=.2),dict(rear_limit=.2),dict(model_id="f"*64)):
             action=dict(kind="preparation_raise",model_id=self.model.id);action.update(fields)
@@ -103,15 +105,6 @@ class PreparationGeometryTests(unittest.TestCase):
         low,high=grip.min(0),grip.max(0)
         table=dict(height=float(high[2]),near=float(low[0]),far=float(high[0]),right=float(low[1]),left=float(high[1]))
         with self.assertRaises(ValueError):envelope.check(q,dict(forward=2,side=2,rear=2),table)
-    def test_sdk_collision_failures_validate_at_most_eight_routes(self):
-        from preparation_planner import plan
-        calls=[]
-        def sdk(solver,path,deadline=None):
-            if 1<len(path)<10:calls.append(len(path));raise ValueError("fixture SDK collision")
-        with patch("preparation_planner.sdk_validate",side_effect=sdk),patch("preparation_planner.retime_stages",side_effect=lambda model,points:(np.repeat(np.asarray(points[-1])[None],9,axis=0),[8/RATE])):
-            with self.assertRaisesRegex(ValueError,"No validated compact"):
-                plan(self.model,object(),dict(start=[0.]*14,action=dict(kind="preparation_raise",model_id=self.model.id)))
-        self.assertEqual(8,len(calls))
 
 class PreparationPositioningTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

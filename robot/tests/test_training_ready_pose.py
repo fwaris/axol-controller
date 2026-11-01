@@ -5,8 +5,9 @@ import unittest
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from arm_planner import Model, plan as plan_pose
-from policy_trial import LINKS
+from app_planner_fixture import plan as plan_pose
+from arm_model import Model
+from native_actions import LINKS
 
 ASSET = Path(__file__).resolve().parents[2] / "src/Axol.Client/Assets/training-ready-pose.json"
 

@@ -60,42 +60,21 @@ def digest(request,profile,plan):
 
 
 def _rows(value,columns,maximum):
-    from arm_planner import vector
+    from arm_model import vector
     if not isinstance(value,list) or not 2<=len(value)<=maximum:raise ValueError('Invalid app trajectory sample count')
     return np.asarray([vector(row,columns) for row in value])
 
 
-_rest_checker=None
+from sdk_collision import sdk_validate_rest
 
-def sdk_validate_rest(solver,path):
-    if solver is None:return
-    global _rest_checker
-    import jax
-    import jax.numpy as jnp
-    from almond_axol.kinematics.model import collision_cost_params
-    from arm_planner import validate_rest_clearance
-    if _rest_checker is None or _rest_checker[0] is not solver:
-        floors,_=collision_cost_params(solver.robot,solver.robot_coll,.025)
-        floors=np.minimum(np.asarray(floors),np.asarray(solver.robot_coll.compute_self_collision_distance(solver.robot,jnp.zeros(14))))-.001
-        check=jax.jit(jax.vmap(lambda q:solver.robot_coll.compute_self_collision_distance(solver.robot,q)))
-        _rest_checker=(solver,floors,check)
-    _,floors,check=_rest_checker
-    initial=None;recovering=None
-    for offset in range(0,len(path),128):
-        rows=np.asarray([solver.to_pyroki_order(q) for q in path[offset:offset+128]])
-        count=len(rows)
-        rows=np.pad(rows,((0,128-count),(0,0)),mode='edge')
-        distances=np.asarray(check(jnp.asarray(rows)))[:count]
-        if initial is None:
-            initial=distances[0].copy();recovering=initial<floors
-        validate_rest_clearance(distances,floors,initial,recovering,final=offset+count==len(path))
 
 
 def accept_plan(model,solver,request,request_text,profile,plan,context):
-    from arm_planner import RATE,MAX_VEL,MAX_ACCEL,MAX_TIP_SPEED,vector
-    from preparation_planner import Envelope,normalization_reference,sdk_validate,carry_targets
+    from arm_model import RATE,MAX_VEL,MAX_ACCEL,MAX_TIP_SPEED,vector
+    from preparation_geometry import Envelope,normalization_reference,carry_targets
+    from sdk_collision import sdk_validate
     from preparation_kinematics import validate,validate_measurement_span,all_tips
-    from policy_trial import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table
+    from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table
     action=request['action'];kind=action['kind']
     if not isinstance(plan,dict) or plan.get('model_id')!=model.id:
         raise ValueError('App planning model identity mismatch')
@@ -141,7 +120,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             if not any(np.allclose(goal,target,atol=1e-10,rtol=0.) for target in carry_targets(model)):
                 raise ValueError('App preparation target is not a validated carry candidate')
         else:
-            from preparation_planner import asset
+            from preparation_geometry import asset
             state=asset('training_ready_pose.json')['native_state']
             if not np.allclose(goal,state[:7]+state[8:15],atol=1e-10,rtol=0.):raise ValueError('Recorded training target changed')
             minimum=None
@@ -193,7 +172,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                 raise ValueError('Prediction must leave the right arm and gripper parked')
             expected_end=predictions[-1]
         if kind.startswith('task_'):
-            from task_planner import check_dynamics
+            from task_trajectory import check_dynamics
             splice=action.get('splice')
             if splice is not None:
                 expected_start=vector(splice['q'],16)
@@ -210,6 +189,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                     raise ValueError('App task join derivatives mismatch')
             if np.linalg.norm(np.diff(tips,axis=0),axis=2).max(initial=0)*RATE>MAX_TIP_SPEED*.5+1e-6:raise ValueError('Task stopping reserve exceeded')
             if plan.get('run_id')!=action.get('run_id') or plan.get('returning')!=(kind=='task_return') or plan.get('task') is not True:raise ValueError('App task session binding mismatch')
+            # F# omits an absent optional clock; retain the executor's explicit-null contract.
+            plan.setdefault('start_at',None)
         else:
             if plan.get('policy') is not True or plan.get('observation_id')!=action.get('observation_id') or plan.get('task')!=action.get('task'):
                 raise ValueError('App policy observation binding mismatch')
@@ -226,7 +207,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         for q in path:model.cross_arm_clearance(q)
         goal=path[-1]
         if kind=='joint':
-            from arm_planner import JOINTS
+            from arm_model import JOINTS
             side=action['side'];joint=action['joint'];delta=action['delta_rad']
             if side not in ('left','right') or joint not in JOINTS or type(delta) not in (int,float) or not math.isfinite(delta) or not 0<abs(delta)<=math.radians(5):raise ValueError('Invalid app joint step')
             index=(0 if side=='left' else 7)+JOINTS.index(joint)
@@ -241,8 +222,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             if plan.get('rest_contact_threshold')!=context['rest_contact_threshold'] or plan.get('native_reset')!=context.get('native_reset',False):raise ValueError('App reset contact guard mismatch')
             if context.get('native_reset') and (plan.get('reset_profile')!=context['reset_profile'] or plan['duration']>30.):raise ValueError('App reset configuration/playback limit mismatch')
         elif kind=='translate':
-            from arm_planner import validate_mathnet_path
-            validate_mathnet_path(plan['path'],model,start,action,request.get('extra_checks',True))
+            from arm_validation import validate_translation_path
+            validate_translation_path(plan['path'],model,start,action,request.get('extra_checks',True))
     if kind=='rest':sdk_validate_rest(solver,path)
     else:sdk_validate(solver,path)
     return plan
@@ -250,7 +231,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
 
 def plan_on_app(request,simulate=False):
     from app_motion_model import collision_context,model_bundle
-    port=int(os.environ.get('AXOL_APP_PLANNER_PORT','0'))
+    port=int(os.environ.get('AXOL_APP_PLANNER_PORT','0') or '0')
     token=os.environ.get('AXOL_APP_PLANNER_TOKEN','')
     if not 1<=port<=65535 or not re.fullmatch('[0-9a-f]{64}',token):
         raise ValueError('Authenticated app-side arm planner is unavailable; reconnect the updated app')
@@ -258,13 +239,13 @@ def plan_on_app(request,simulate=False):
     bundle=model_bundle(simulate)
     context={}
     if request.get('action',{}).get('kind')=='rest':
-        from arm_planner import vr_rest_baseline
+        from sdk_reset import vr_rest_baseline
         target,threshold=vr_rest_baseline(simulate)
         context=dict(rest_target=target.tolist(),rest_contact_threshold=threshold,native_reset=not simulate)
         if not simulate:
             from almond_axol.settings import load_store,shared_config
             from almond_axol.teleop.config import VRTeleopConfig
-            from arm_planner import validate_reset_config,reset_profile
+            from sdk_reset import validate_reset_config,reset_profile
             config=shared_config(VRTeleopConfig,'teleop','teleop',store=load_store())
             validate_reset_config(config)
             context['reset_profile']=reset_profile(config)

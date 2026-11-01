@@ -113,6 +113,7 @@ module MathNetProtocolTests =
         Assert.Equal(0.01, actualDelta[2].GetDouble())
 
 type ArmSimulator() =
+    let planningHost = new Axol.Motion.AppPlanningHost()
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
     let prefix =
@@ -125,6 +126,8 @@ type ArmSimulator() =
         info.RedirectStandardOutput <- true
         info.RedirectStandardError <- true
         info.Environment["AXOL_CONTROLLER_INTERLOCK"] <- prefix
+        info.Environment["AXOL_APP_PLANNER_PORT"] <- string planningHost.Port
+        info.Environment["AXOL_APP_PLANNER_TOKEN"] <- planningHost.Token
 
         for arg in [ Path.Combine(root, "robot", file); "--simulate"; "--port"; string port ] do
             info.ArgumentList.Add arg
@@ -160,6 +163,8 @@ type ArmSimulator() =
 
                 child.WaitForExit()
                 child.Dispose()
+
+            (planningHost :> IDisposable).Dispose()
 
             for suffix in [ ".arms"; ".base"; ".base.new" ] do
                 if File.Exists(prefix + suffix) then
@@ -627,7 +632,7 @@ module ArmTests =
                 do! until runtime false (phase ReadyArmPlan)
                 let ready = runtime.Snapshot.Telemetry.Value
                 let plan = ready.Plan.Value
-                Assert.Equal(MathNetPlanner, plan.Planner)
+                Assert.Equal(AppFSharpPlanner, plan.Planner)
                 Assert.Equal(initial.Measured, ready.Measured)
                 Assert.Equal(initial.Measured, ready.Target)
                 Assert.Equal(initial.Measured, plan.Start)
@@ -667,7 +672,7 @@ module ArmTests =
         }
 
     [<Fact>]
-    let ``MathNet runtime produces a labeled preview without moving and Stop invalidates it`` () =
+    let ``App F# runtime produces a labeled preview without moving and Stop invalidates it`` () =
         task {
             use simulator = new ArmSimulator()
             let runtime = ArmRuntime()
@@ -681,7 +686,7 @@ module ArmTests =
                 runtime.Submit(PlanMathNetTranslation(LeftArm, { Forward = 0.; Left = 0.; Up = 0.01 }))
                 do! until runtime false (phase ReadyArmPlan)
                 let ready = runtime.Snapshot.Telemetry.Value
-                Assert.Equal(MathNetPlanner, ready.Plan.Value.Planner)
+                Assert.Equal(AppFSharpPlanner, ready.Plan.Value.Planner)
                 Assert.Equal(initial.Measured, ready.Measured)
                 runtime.Stop()
                 do! until runtime false (phase HoldingArms)

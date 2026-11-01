@@ -7,9 +7,9 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from arm_planner import Model, plan, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED
-from preparation_planner import (Envelope, normalization_reference, cartesian_lift,
-                                  gripper_jacobian, sampled_stages)
+from app_planner_fixture import plan
+from arm_model import Model, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED
+from preparation_geometry import Envelope, normalization_reference
 from preparation_kinematics import validate, all_tips, transforms
 
 MEASURED = np.array([
@@ -25,52 +25,8 @@ HELD = np.array([
 
 
 class AdaptiveLiftTests(unittest.TestCase):
-    def test_both_diagnostic_poses_and_nearby_variations_lift_without_lowering(self):
-        model = Model()
-        envelope = Envelope(model)
-        rng = np.random.default_rng(173)
-        cases = [MEASURED, HELD, np.zeros(14)]
-        for index in range(24):
-            amplitude = math.radians(.2 if index < 12 else 1.)
-            seed = MEASURED if index % 2 else HELD
-            cases.append(np.clip(seed+rng.uniform(-amplitude, amplitude, 14),
-                                 model.limits[:, 0], model.limits[:, 1]))
-        for index, measured in enumerate(cases):
-            with self.subTest(index=index):
-                start, _, minimum, bottoms, _ = normalization_reference(model, envelope, measured)
-                points = cartesian_lift(model, start, .04, 4., time.monotonic()+15.)
-                rows = sampled_stages(points)
-                validate(model, envelope, rows,
-                         dict(forward=envelope.bounds(start)[3]+.02, side=.98, rear=.88, floor=-1.5e-8),
-                         minimum_tips=minimum, minimum_grippers=bottoms)
-                initial = model.transforms(start)
-                for side in ("left", "right"):
-                    frames = transforms(model, np.array(points))[side+"_gripper"]
-                    np.testing.assert_allclose(frames[:, :3, :3],
-                                               np.broadcast_to(initial[side+"_gripper"][:3, :3], frames[:, :3, :3].shape),
-                                               atol=1e-9, rtol=0.)
-                    np.testing.assert_allclose(frames[:, 0, 3], initial[side+"_gripper"][0, 3], atol=1e-9, rtol=0.)
-                    self.assertAlmostEqual(.04, frames[-1, 2, 3]-frames[0, 2, 3], places=9)
-                # Continuously sampled segments, not only the Cartesian knots.
-                self.assertTrue(np.all(all_tips(model, rows)[:, :, 2] >= minimum-1e-6))
 
-    def test_world_jacobian_matches_fk_in_native_order_for_both_arms(self):
-        model = Model()
-        start, _ = model.planning_pose(MEASURED, "start")
-        for side, offset in (("left", 0), ("right", 7)):
-            pose, jacobian = gripper_jacobian(model, start, side)
-            for local in range(7):
-                perturbed = start.copy()
-                perturbed[offset+local] += 1e-6
-                after = model.transforms(perturbed)[side+"_gripper"]
-                angular = sum(np.cross(pose[:3, k], after[:3, k]) for k in range(3))/(2e-6)
-                numerical = np.r_[(after[:3, 3]-pose[:3, 3])/1e-6, angular*.2]
-                np.testing.assert_allclose(jacobian[:, local], numerical, atol=5e-7, rtol=0.)
 
-    def test_adaptive_solver_obeys_the_existing_search_deadline(self):
-        model = Model()
-        with self.assertRaisesRegex(TimeoutError, "120-second numerical budget"):
-            cartesian_lift(model, np.zeros(14), .04, 4., time.monotonic()-1.)
 
     def test_reported_rejected_hold_has_a_complete_retimed_raise(self):
         model = Model()

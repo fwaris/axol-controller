@@ -1,0 +1,109 @@
+"""Conservative preparation envelopes and measurement references; no route search."""
+import itertools
+import json
+import time
+from pathlib import Path
+import numpy as np
+from arm_model import RATE
+MAX_TOTAL_SECONDS = 600.
+
+def asset(name):
+    path = Path(__file__).with_name(name)
+    if not path.exists() and name == "training_ready_pose.json":
+        path = Path(__file__).parents[1] / "src/Axol.Client/Assets/training-ready-pose.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+class Envelope:
+    def __init__(self, model):
+        data = asset("preparation_geometry.json")
+        if data["model_id"] != model.id:
+            raise ValueError("Preparation geometry/model mismatch; calibrate this robot profile")
+        self.model = model
+        self.boxes = [(name, np.array(list(itertools.product(*zip(box["min"], box["max"])))) )
+                      for name, box in data["links"].items()]
+    def boxes_at(self, q):
+        frames = self.model.transforms(q)
+        return [corners @ frames[name][:3,:3].T + frames[name][:3,3] for name,corners in self.boxes]
+    def bounds(self, q):
+        points = np.concatenate(self.boxes_at(q))
+        return np.r_[points.min(axis=0),points.max(axis=0)]
+    def check(self, q, limits, table=None):
+        boxes = self.boxes_at(q)
+        names=[name for name,_ in self.boxes]
+        extents=[(b.min(axis=0),b.max(axis=0)) for b in boxes]
+        for i,name in enumerate(names):
+            if name not in ("left_gripper","right_gripper"):continue
+            own=name.split("_")[0]
+            adjacent={own+"_"+suffix for suffix in ("w0","w1","w2","w3","gripper")}
+            low,high=extents[i]
+            for j,other in enumerate(names):
+                # The SDK validates torso and same-arm geometry. This extra
+                # conservative open-jaw check covers the opposite arm as well.
+                if not other.startswith(("right_" if own=="left" else "left_")):continue
+                other_low,other_high=extents[j]
+                if np.all(high+.005>=other_low) and np.all(other_high+.005>=low):
+                    raise ValueError("Conservative open-gripper geometry intersects a nonadjacent link")
+        points = np.concatenate(boxes)
+        lo,hi = points.min(axis=0),points.max(axis=0)
+        if "floor" in limits:
+            for name, (lower, _) in zip(names, extents):
+                if name.startswith(("left_", "right_")) and not name.endswith("_gripper") and lower[2] < limits["floor"]-1e-6:
+                    raise ValueError("Arm floor clearance: " + name)
+        if hi[0] > limits["forward"]+1e-7 or max(abs(lo[1]),abs(hi[1])) > limits["side"]+1e-7 or -lo[0] > limits["rear"]+1e-7:
+            raise ValueError("Full-link preparation sweep exceeds the confirmed clearance envelope")
+        if table is not None:
+            for box in boxes:
+                low,high = box.min(axis=0),box.max(axis=0)
+                if high[0]>=table["near"]-.035 and low[0]<=table["far"]+.035 and high[1]>=table["right"]-.035 and low[1]<=table["left"]+.035 and low[2]<=table["height"]+.035:
+                    raise ValueError("Preparation unfold intersects the measured tabletop clearance")
+        return np.r_[lo,hi]
+
+def validate_rows(model, envelope, rows, limits, minimum_tips=None, table=None, deadline=None):
+    low = np.full(3,np.inf); high = np.full(3,-np.inf)
+    for index,q in enumerate(rows):
+        if index%128==0 and deadline is not None and time.monotonic()>deadline:
+            raise TimeoutError("Preparation search reached its 120-second numerical budget")
+        model.validate(q)
+        model.cross_arm_clearance(q)
+        bounds = envelope.check(q,limits,table)
+        low = np.minimum(low,bounds[:3]); high = np.maximum(high,bounds[3:])
+        if minimum_tips is not None and np.any(np.array(model.tips(q))[:,2]<minimum_tips-1e-6):
+            raise ValueError("Raise would lower a gripper below its measured starting height")
+    return dict(forward=float(high[0]),rear=float(max(0,-low[0])),left=float(high[1]),right=float(-low[1]),
+                width=float(high[1]-low[1]),minimum_z=float(low[2]))
+
+def gripper_bottoms(model, envelope, q):
+    frames = model.transforms(q)
+    return {name: float((corners @ frames[name][:3, :3].T + frames[name][:3, 3])[:, 2].min())
+            for name, corners in envelope.boxes
+            if name in ("left_gripper", "right_gripper")}
+
+def normalization_reference(model, envelope, measured):
+    # A near-boundary reading and its SDK-normalized value represent the same
+    # measured pose under the existing 0.2-degree encoder allowance. Use their
+    # explicit geometric interval, not an unrelated extra height tolerance.
+    start, adjustments = model.planning_pose(measured, "start")
+    measured_tips = np.array(model.tips(measured))[:, 2]
+    start_tips = np.array(model.tips(start))[:, 2]
+    measured_bottoms = gripper_bottoms(model, envelope, measured)
+    start_bottoms = gripper_bottoms(model, envelope, start)
+    minimum = np.minimum(measured_tips, start_tips)
+    bottoms = {name: min(measured_bottoms[name], start_bottoms[name]) for name in start_bottoms}
+    span = measured + (start-measured)*np.linspace(0, 1, 17)[:, None]
+    metadata = dict(
+        measured_start=measured.tolist(), boundary_adjustments=adjustments,
+        tip_height_change_mm=((start_tips-measured_tips)*1000).tolist(),
+        tip_height_reference=minimum.tolist(), gripper_height_reference=bottoms)
+    return start, span, minimum, bottoms, metadata
+
+
+def carry_targets(model):
+    result = []
+    for angles in itertools.product((-75, -60, -45), (-70, -55), (-120, -90), (100, 120, 140)):
+        left = np.radians([*angles, 0, 0, 0])
+        goal = np.r_[left, -left]
+        frames = model.transforms(goal)
+        if (min(tip[2] for tip in model.tips(goal)) >= .67
+                and min(frames[s+"_e2"][2, 3] for s in ("left", "right")) >= .65):
+            result.append(goal)
+    return result
