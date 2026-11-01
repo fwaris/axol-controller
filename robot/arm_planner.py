@@ -414,6 +414,27 @@ def validate_reset_config(config):
 
 def plan(request, simulate=False):
     global _planning_context, _collision_check
+    if request.get("action", {}).get("kind") in ("preparation_raise", "preparation_unfold"):
+        from preparation_planner import plan as prepare_plan
+        if _planning_context is not None and _planning_context[0] == simulate:
+            _, model, solver = _planning_context
+        elif simulate:
+            model, solver = Model(), None
+            _planning_context = (True, model, solver)
+        else:
+            from almond_axol.constants import URDF_PATH
+            from almond_axol.kinematics import KinematicsSolver
+            model, solver = Model(URDF_PATH), KinematicsSolver()
+            _planning_context = (False, model, solver)
+        return prepare_plan(model, solver, request)
+    if request.get("action", {}).get("kind") == "task_visualization":
+        from task_visualization import make_visualization
+        if simulate:
+            model = Model()
+        else:
+            from almond_axol.constants import URDF_PATH
+            model = Model(URDF_PATH)
+        return make_visualization(model, request, simulate)
     if request.get("action", {}).get("kind") in ("policy", "task_policy", "task_return"):
         if request["action"]["kind"] == "policy":
             from policy_trial import make_plan

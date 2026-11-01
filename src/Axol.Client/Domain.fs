@@ -111,11 +111,22 @@ type NavigationStep =
       ObservedAt: int64
       Direction: NavigationDirection }
 
+type PositioningBinding =
+    { PlanId: Guid
+      Token: Guid
+      ArmGeneration: Guid
+      ArmEpoch: int64
+      ModelId: string
+      PoseDigest: string }
+
 [<RequireQualifiedAccess>]
 type ControlCommand =
     | Arm
     | Stop
     | Sample of InputSnapshot
+    | PositioningPrepare of PositioningBinding
+    | PositioningArm of PositioningBinding
+    | PositioningSample of PositioningBinding * InputSnapshot
     | NavigationStart of NavigationStep * InputSnapshot
     | NavigationPulse of Guid * InputSnapshot
     | NavigationFinish of Guid

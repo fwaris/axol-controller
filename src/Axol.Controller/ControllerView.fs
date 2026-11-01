@@ -59,9 +59,12 @@ module ControllerView =
                         [ TextBox.text value
                           TextBox.isEnabled enabled
                           TextBox.passwordChar (if password then '●' else Char.MinValue)
-                          TextBox.onTextChanged (fun text ->
-                              if text <> value then
-                                  changed text) ] ] ]
+                          TextBox.onTextChanged (
+                              (fun text ->
+                                  if text <> value then
+                                      changed text),
+                              subPatchOptions = SubPatchOptions.OnChangeOf value
+                          ) ] ] ]
 
     let view model dispatch (cameras: Control) =
         let robot = model.Runtime.Robot

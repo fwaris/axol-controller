@@ -341,7 +341,12 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                         sftp.CreateDirectory directory
 
                 let files =
-                    [ "adapter.py"
+                    [ "preparation_kinematics.py"
+                      "preparation.py"
+                      "preparation_planner.py"
+                      "preparation_geometry.json"
+                      "training_ready_pose.json"
+                      "adapter.py"
                       "session.py"
                       "video_server.py"
                       "arm_interlock.py"
@@ -349,6 +354,7 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                       "arm_planner.py"
                       "policy_trial.py"
                       "task_planner.py"
+                      "task_visualization.py"
                       "task_executor.py"
                       "axol_arms.urdf"
                       "AXOL_SDK_LICENSE"
@@ -358,7 +364,14 @@ type SshRobotSession(settings: ConnectionSettings, secrets: LoginSecrets, progre
                     files
                     |> List.map (fun file ->
                         AdapterDeployment.artifact file (file = "axol-mathnet-planner") (fun () ->
-                            Assembly.GetExecutingAssembly().GetManifestResourceStream("Axol.Robot." + file)
+                            Assembly
+                                .GetExecutingAssembly()
+                                .GetManifestResourceStream(
+                                    if file = "training_ready_pose.json" then
+                                        "Axol.Client.TrainingReadyPose.json"
+                                    else
+                                        "Axol.Robot." + file
+                                )
                             |> Option.ofObj
                             |> Option.defaultWith (fun () -> raise (IOException "Bundled robot adapter is missing."))))
 

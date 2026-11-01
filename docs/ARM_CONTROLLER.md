@@ -38,6 +38,28 @@ Rust controller. No VR is required.
    energized after disconnect; Stop is not a torque-off or power-isolation action.
 
 
+## Raised training ready pose
+
+Under Manual controls, **Preview training ready pose** shows a static, display-only
+reference without enabling or moving hardware. **Plan training ready pose** uses
+the existing saved-pose planner; first enable/hold explicitly, then review both
+arms and press **Start reviewed plan**. Gripper channels are excluded.
+
+The preset is a recorded, open-gripper working state from
+[almond-bot/axol_pre_training](https://huggingface.co/datasets/almond-bot/axol_pre_training/tree/1c4ee3601114cf8e7ffd3ecf1e35ebb56f02ca56),
+episode 0, frame 352 (5.867 seconds), rather than the episode's low initial state.
+Its exact native arm angles and source revision are embedded with the matching
+URDF identity. Compared with the initial state, model hand tips rise about
+0.54/0.59 m and elbow joints rise about 0.075/0.105 m. Model tip heights are
+0.560/0.614 m; these are robot-root coordinates, not measured table clearance.
+Verify the actual tabletop and camera view on this setup before task operation.
+
+Setup also offers **Training ready pose** as a start/return target for the matching
+model. Selecting it never moves the robot. It remains separate from the SDK VR
+baseline and captured measured poses; simulation and real host identities remain
+separate. The existing trajectory, collision, stationary-base, freshness and
+explicit Start checks apply. No automatic move occurs on Connect or Enable.
+
 ## Reset to the configured rest pose
 
 After **Enable Arms / Hold**, click **Set VR baseline / Plan only**. This reads the
@@ -270,8 +292,8 @@ A base reply timeout ends the managed session, including its arm and camera
 channels. Previously every non-Arm base reply had a 1 s deadline, even while
 the wheels were disarmed and the operator was enabling arms. Disarmed base
 replies now have a bounded 3 s deadline. Armed base replies retain 1 s, explicit
-wheel Arm retains 10 s, and the independent 150 ms movement lease remains
-unchanged. No command is retried, queued as a backlog, or automatically resumed.
+wheel Arm retains 10 s. Manual wheel input now has a 500 ms lease; navigation
+retains 150 ms, and the arm controller's own movement watchdog is unchanged. No command is retried, queued as a backlog, or automatically resumed.
 
 Timeout errors now identify the base command, armed state and deadline. Copied
 arm diagnostics include the session message, session error and base transport
@@ -374,3 +396,5 @@ arms. Clear-workspace confirmation remains required for enable/start controls.
 
 Native reset planning now leaves the inherited realtime CPU before JAX work,
 using the SDK IK core (or a background core when IK and realtime overlap).
+
+The operator-controlled compact carry and table-aware training-ready preparation workflow is documented in [Task preparation](TASK_PREPARATION.md). It uses separate positioning authority; ordinary wheel arming remains locked in arm manipulation.

@@ -12,6 +12,10 @@ import time
 import uuid
 
 
+MANUAL_INPUT_TIMEOUT = 0.500
+NAVIGATION_INPUT_TIMEOUT = 0.150
+
+
 @dataclass(frozen=True)
 class Motion:
     forward: float = 0.0
@@ -106,13 +110,25 @@ class Controller:
         self.generation = None
         self.sequence = 0
         self.epoch = 0
+        self.frame_epoch = 0
         self.armed = False
         self.last_input = None
+        self.input_deadline = None
         self.navigation = None
+        self.positioning = None
+        self.positioning_prepared = None
         self.used_proposals = set()
         self.motion = Motion()
         self.reason = "Waiting for a controller"
         self.fault = None
+
+    @staticmethod
+    def positioning_binding(message):
+        binding={key:message.get(key) for key in ("token","arm_generation","arm_epoch","model_id","pose_digest","plan_id")}
+        for key in ("token","arm_generation","plan_id"): binding[key]=str(uuid.UUID(binding[key] or ""))
+        if type(binding["arm_epoch"]) is not int or any(not isinstance(binding[key],str) or len(binding[key])!=64 for key in ("model_id","pose_digest")):
+            raise ValueError("Invalid positioning binding")
+        return binding
 
     def claim(self):
         if self.generation is not None:
@@ -130,9 +146,12 @@ class Controller:
 
     def stop(self, reason):
         self.navigation = None
+        self.positioning = None
+        self.positioning_prepared = None
         self.armed = False
         self.motion = Motion()
         self.last_input = None
+        self.input_deadline = None
         self.epoch += 1
         self.reason = reason
         if self.driver.enabled:
@@ -148,6 +167,9 @@ class Controller:
                 self.stop(issue)
             elif self.clock() >= self.navigation['deadline']:
                 self.stop('Navigation step completed; new observation and review required')
+        elif self.positioning is not None and self.armed:
+            issue = self.interlock.positioning_error(self.positioning)
+            if issue: self.stop(issue)
         elif self.interlock.locked and self.armed:
             self.stop("Arm mode locks out wheel driving")
         fault = self.driver.fault
@@ -155,21 +177,30 @@ class Controller:
             self.fault = fault
             if self.armed:
                 self.stop("Motor fault; intervention required")
-        if self.armed and (self.last_input is None or self.clock() - self.last_input >= 0.150):
+        input_timeout = NAVIGATION_INPUT_TIMEOUT if self.navigation is not None else MANUAL_INPUT_TIMEOUT
+        if self.armed and (self.last_input is None or self.clock() - self.last_input >= input_timeout
+                           or (self.input_deadline is not None and self.clock() >= self.input_deadline)):
             self.stop("Input expired; explicit rearming required")
         if self.driver.enabled:
-            self.driver.command(self.motion if self.armed else Motion())
+            if self.armed and self.motion != Motion():self.frame_epoch += 1
+        self.driver.command(self.motion if self.armed else Motion())
         self.interlock.publish_base(self.status())
 
     def status(self):
         return {"generation": self.generation, "epoch": self.epoch, "armed": self.armed,
                 "enabled": self.driver.enabled, "requested": self.motion.__dict__,
                 "parked": self.driver.parked, "fault": self.fault or self.driver.fault,
-                "simulation": self.driver.simulation, "reason": self.reason}
+                "simulation": self.driver.simulation, "reason": self.reason, "positioning_version": 1, "frame_epoch": self.frame_epoch}
 
     def reply(self, kind, sequence, error=None):
+        # Advertise a conservative clock lower bound. Windows Python 3.12 uses
+        # coarse GetTickCount64; extrapolating its rounded tick without this
+        # allowance could make a valid client deadline appear in the future.
+        lower_bound = max(0., self.clock()-time.get_clock_info('monotonic').resolution)
+        status=self.status()
+        self.interlock.publish_base(status) # Publish the exact acknowledged parking/epoch before its reply.
         return {"version": 1, "kind": kind, "sequence": sequence, "ok": error is None,
-                "error": error, "status": self.status()}
+                "error": error, "server_time": lower_bound, "status": status}
 
     async def handle(self, message):
         sequence = message.get("sequence", 0) if isinstance(message, dict) else 0
@@ -189,6 +220,32 @@ class Controller:
                 pass  # Status queries never renew a movement lease.
             elif type(message.get("epoch")) is not int or message.get("epoch") != self.epoch:
                 raise ValueError("Expired arm epoch; explicitly rearm")
+            elif kind == "positioning_prepare":
+                if self.armed or self.navigation is not None or self.fault or self.driver.fault:
+                    raise ValueError("Stop fault-free base before positioning preparation")
+                binding = self.positioning_binding(message)
+                issue = self.interlock.positioning_error(binding)
+                if issue: raise ValueError(issue)
+                if not self.driver.enabled: await self.driver.enable()
+                self.driver.command(Motion())
+                issue = self.interlock.positioning_error(binding)
+                if issue: raise ValueError(issue)
+                self.positioning_prepared = binding
+                self.reason = "Positioning wheels prepared stationary; explicit neutral Arm required"
+            elif kind == "positioning_arm":
+                binding = self.positioning_binding(message)
+                if self.armed or self.navigation is not None or self.fault or self.driver.fault or message.get("neutral") is not True:
+                    raise ValueError("Positioning Arm requires fault-free disarmed base and released keys")
+                if not self.driver.enabled or not self.driver.parked or self.positioning_prepared != binding:
+                    raise ValueError("Prepare positioning wheels stationary first")
+                issue = self.interlock.positioning_error(binding)
+                if issue: raise ValueError(issue)
+                self.positioning = binding
+                self.positioning_deadman = False
+                self.armed = True
+                self.motion = Motion()
+                self.last_input = self.clock()
+                self.reason = "Positioning armed; Shift + drive keys at 25% manual demand"
             elif kind == 'navigation_prepare':
                 if self.armed or self.fault or self.driver.fault:
                     raise ValueError('Stop fault-free base before navigation preparation')
@@ -265,21 +322,42 @@ class Controller:
                 self.motion = Motion()
                 self.last_input = self.clock()
                 self.reason = "Armed; hold Shift to drive"
-            elif kind == "sample":
+            elif kind in ("sample", "positioning_sample"):
+                if self.positioning is not None:
+                    if kind != "positioning_sample" or self.positioning_binding(message) != self.positioning:
+                        raise ValueError("Ordinary samples cannot override positioning authority")
+                    issue = self.interlock.positioning_error(self.positioning)
+                    if issue: raise ValueError(issue)
+                elif kind == "positioning_sample":
+                    raise ValueError("Explicit positioning arming required")
                 if self.navigation is not None:
                     raise ValueError('Keyboard samples cannot override a navigation step')
+                deadline = message.get('input_deadline')
+                if deadline is not None:
+                    now = self.clock()
+                    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+                        raise ValueError('Input deadline expired or invalid; explicitly rearm')
+                    if not now < deadline <= now + MANUAL_INPUT_TIMEOUT:
+                        raise ValueError(f'Input deadline expired or invalid; explicitly rearm ({(deadline-now)*1000:.1f} ms remaining)')
                 values = [message.get(field) for field in ("forward", "left", "counterclockwise")]
                 if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
                     raise ValueError("Motion must contain finite numbers")
                 forward, left, yaw = values
-                if math.hypot(forward, left) > 0.200001 or abs(yaw) > 0.200001:
+                cap = .050001 if self.positioning is not None else .200001
+                if math.hypot(forward, left) > cap or abs(yaw) > cap:
                     raise ValueError("Motion exceeds session limits")
+                if kind == "positioning_sample" and deadline is None:
+                    raise ValueError("Positioning input requires the absolute 500 ms deadline")
                 deadman = message.get("deadman")
                 if type(deadman) is not bool or (not deadman and any(values)):
                     raise ValueError("Nonzero motion requires the deadman")
+                if self.positioning is not None and getattr(self,"positioning_deadman",False) and not deadman:
+                    self.stop("Positioning deadman released; explicitly rearm")
+                if self.positioning is not None: self.positioning_deadman = deadman
                 if self.armed:
                     self.motion = Motion(*values)
                     self.last_input = self.clock()
+                    self.input_deadline = deadline
                 elif any(values):
                     raise ValueError("Explicit arming required")
             else:
@@ -311,24 +389,43 @@ async def serve_controller(controller, stop_event, port=8766, reply_delay=0.0):
         if generation is None:
             await socket.close(1008, "Another controller owns this session")
             return
+        tasks = []
         try:
             await socket.send(json.dumps(controller.reply("hello", 0), allow_nan=False))
-            async for raw in socket:
-                try:
-                    if not isinstance(raw, str):
-                        raise ValueError("Text JSON required")
-                    message = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
-                except ValueError as error:
-                    controller.stop("Malformed command")
-                    await socket.close(1008, str(error)[:100])
-                    break
-                reply = await controller.handle(message)
-                if reply_delay:
-                    await asyncio.sleep(reply_delay)
-                await socket.send(json.dumps(reply, allow_nan=False))
+            replies = asyncio.Queue(maxsize=32)
+
+            async def receive_commands():
+                async for raw in socket:
+                    try:
+                        if not isinstance(raw, str):
+                            raise ValueError("Text JSON required")
+                        message = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+                    except ValueError as error:
+                        controller.stop("Malformed command")
+                        await socket.close(1008, str(error)[:100])
+                        return
+                    reply = await controller.handle(message)
+                    delay = reply_delay(reply['sequence']) if callable(reply_delay) else reply_delay
+                    await replies.put((asyncio.get_running_loop().time() + delay, reply))
+
+            async def send_replies():
+                while True:
+                    due, reply = await replies.get()
+                    await asyncio.sleep(max(0., due-asyncio.get_running_loop().time()))
+                    await socket.send(json.dumps(reply, allow_nan=False))
+
+            # A delayed acknowledgement must not stop receipt of fresh inputs.
+            # Both queues are bounded; expired input deadlines cannot renew motion.
+            tasks = [asyncio.create_task(receive_commands()), asyncio.create_task(send_replies())]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done:
+                await finished
         except ConnectionClosed:
             pass
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             controller.release(generation)
 
     async def ticker():
@@ -345,13 +442,12 @@ async def serve_controller(controller, stop_event, port=8766, reply_delay=0.0):
         try:
             done, _ = await asyncio.wait((tick_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
             if tick_task in done:
-                await tick_task  # Never leave a failed watchdog running silently.
+                await tick_task
         finally:
             controller.stop("Session ending")
             tick_task.cancel()
             stop_task.cancel()
             await asyncio.gather(tick_task, stop_task, return_exceptions=True)
-
 
 async def main_async(args):
     if not args.simulate:
@@ -374,7 +470,11 @@ async def main_async(args):
         except NotImplementedError:
             signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stopped.set))
     try:
-        await serve_controller(controller, stopped, args.port, args.simulation_reply_delay)
+        def reply_delay(sequence):
+            if args.simulation_reply_spike_every and sequence % args.simulation_reply_spike_every == 0:
+                return args.simulation_reply_spike_delay
+            return args.simulation_reply_delay
+        await serve_controller(controller, stopped, args.port, reply_delay)
     finally:
         controller.stop("Adapter shutdown")
         await driver.disable()
@@ -386,12 +486,16 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--simulation-reply-delay", type=float, default=0.0, help="Simulator-only response delay for transport tests")
     parser.add_argument("--simulation-enable-delay", type=float, default=0.0, help="Simulator-only arming delay for lifecycle tests")
+    parser.add_argument("--simulation-reply-spike-every", type=int, default=0)
+    parser.add_argument("--simulation-reply-spike-delay", type=float, default=0.0)
     arguments = parser.parse_args()
     if not 1 <= arguments.port <= 65535:
         parser.error("Port must be 1..65535")
     if any(not math.isfinite(value) or value < 0 for value in (arguments.simulation_reply_delay, arguments.simulation_enable_delay)):
         parser.error("Simulation delays must be finite and nonnegative")
-    if not arguments.simulate and (arguments.simulation_reply_delay or arguments.simulation_enable_delay):
+    if arguments.simulation_reply_spike_every < 0 or not math.isfinite(arguments.simulation_reply_spike_delay) or arguments.simulation_reply_spike_delay < 0:
+        parser.error("Simulation reply spikes must be finite and nonnegative")
+    if not arguments.simulate and (arguments.simulation_reply_delay or arguments.simulation_enable_delay or arguments.simulation_reply_spike_every or arguments.simulation_reply_spike_delay):
         parser.error("Test delays are simulation-only")
     logging.basicConfig(level=logging.INFO)
     asyncio.run(main_async(arguments))

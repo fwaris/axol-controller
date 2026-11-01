@@ -33,6 +33,16 @@ type private ArmMessage =
     | CloseArms of AsyncReplyChannel<unit>
 
 module private ArmWire =
+    // As with the base handshake, validate outside the resumable continuation
+    // to avoid the pinned compiler's invalid Debug IL for an inline raise.
+    let requireHello simulation (reply: ArmReply) =
+        if reply.Kind <> "hello" || not reply.Accepted then
+            let message = reply.Error |> Option.defaultValue "Arm connection refused."
+            raise (IOException message)
+
+        if reply.Status.Simulation <> simulation then
+            raise (IOException "Arm adapter mode does not match this app session.")
+
     let receive (socket: ClientWebSocket) token =
         task {
             use stream = new MemoryStream()
@@ -72,7 +82,7 @@ type ArmRuntime() =
 
     let agent =
         MailboxProcessor.Start(fun inbox ->
-            let run job access simulation =
+            let run job (access: ArmAccess) simulation =
                 Task.Run(
                     Func<Task>(fun () ->
                         (task {
@@ -101,14 +111,7 @@ type ArmRuntime() =
 
                                 let! response = ArmWire.receive job.Socket handshake.Token
 
-                                if response.Kind <> "hello" || not response.Accepted then
-                                    raise (
-                                        IOException(response.Error |> Option.defaultValue "Arm connection refused.")
-                                    )
-
-                                if response.Status.Simulation <> simulation then
-                                    raise (IOException "Arm adapter mode does not match this app session.")
-
+                                ArmWire.requireHello simulation response
                                 let generation = response.Status.Generation
                                 inbox.Post(ArmFeedback(job.Id, response.Status, None))
                                 let mutable sequence = 0L

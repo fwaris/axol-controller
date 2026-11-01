@@ -115,6 +115,13 @@ module private ConnectionLifecycle =
 
         SessionSnapshot.feedback message error None
 
+    // Keep this guard out of the resumable task continuation: the pinned F#
+    // toolchain emits invalid IL for the inline conditional/raise in Debug builds.
+    let requireConnected (snapshot: RuntimeSnapshot) =
+        if snapshot.Connection <> ConnectionState.Connected then
+            let message = snapshot.Error |> Option.defaultValue "Robot handshake failed."
+            raise (InvalidOperationException message)
+
     let cleanup (runtime: ControllerRuntime) operation =
         task {
             runtime.Stop()
@@ -180,14 +187,7 @@ type ManagedConnection
                                     while runtime.Snapshot.Connection = ConnectionState.Connecting do
                                         do! Task.Delay(20, budget.Token)
 
-                                    if runtime.Snapshot.Connection <> ConnectionState.Connected then
-                                        raise (
-                                            InvalidOperationException(
-                                                runtime.Snapshot.Error
-                                                |> Option.defaultValue "Robot handshake failed."
-                                            )
-                                        )
-
+                                    ConnectionLifecycle.requireConnected runtime.Snapshot
                                     operation.Cancellation.Token.ThrowIfCancellationRequested()
                                     return Ok()
                                 with error ->

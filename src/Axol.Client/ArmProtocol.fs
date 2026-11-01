@@ -59,7 +59,16 @@ module ArmProtocol =
     let private preview (value: JsonElement) =
         let duration = number (value.GetProperty "duration")
 
-        if duration < 0.0 || duration > 150.0 then
+        let maximum =
+            match value.TryGetProperty "preparation_profile" with
+            | true, item when
+                item.GetString() = "preparation_raise"
+                || item.GetString() = "preparation_unfold"
+                ->
+                600.
+            | _ -> 150.
+
+        if duration < 0.0 || duration > maximum then
             raise (InvalidDataException "Invalid arm plan duration.")
 
         { Id = Guid.Parse(text "id" value)
@@ -98,6 +107,7 @@ module ArmProtocol =
                 | "enabling" -> EnablingArms
                 | "holding" -> HoldingArms
                 | "navigation" -> NavigationHoldingArms
+                | "positioning" -> PositioningHoldingArms
                 | "planning" -> PlanningArms
                 | "ready" -> ReadyArmPlan
                 | "moving" -> MovingArms

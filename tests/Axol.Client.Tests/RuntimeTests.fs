@@ -9,7 +9,7 @@ open System.Threading.Tasks
 open Axol.Client
 open Xunit
 
-type SimulatorFixture(?replyDelay: float, ?enableDelay: float) =
+type SimulatorFixture(?replyDelay: float, ?enableDelay: float, ?replySpikeEvery: int, ?replySpikeDelay: float) =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
     let python =
@@ -32,6 +32,10 @@ type SimulatorFixture(?replyDelay: float, ?enableDelay: float) =
         start.ArgumentList.Add(string (defaultArg replyDelay 0.0))
         start.ArgumentList.Add "--simulation-enable-delay"
         start.ArgumentList.Add(string (defaultArg enableDelay 0.0))
+        start.ArgumentList.Add "--simulation-reply-spike-every"
+        start.ArgumentList.Add(string (defaultArg replySpikeEvery 0))
+        start.ArgumentList.Add "--simulation-reply-spike-delay"
+        start.ArgumentList.Add(string (defaultArg replySpikeDelay 0.0))
         start.UseShellExecute <- false
         start.CreateNoWindow <- true
         start.RedirectStandardOutput <- true
@@ -109,6 +113,80 @@ module RuntimeTests =
 
             Assert.True(runtime.Arm() |> Result.isOk)
             do! feedUntil runtime [] armed
+        }
+
+    [<Fact>]
+    let ``acknowledgement latency preserves stationary arming without extra delay`` () =
+        task {
+            use simulator = new SimulatorFixture(replyDelay = 0.135)
+            use runtime = new ControllerRuntime()
+            Assert.True(runtime.Connect simulator.Endpoint |> Result.isOk)
+            do! feedUntil runtime [] connected
+            Assert.True runtime.Snapshot.Robot.Value.Simulation
+
+            let renew () =
+                runtime.SubmitInput
+                    { Keys = Set.empty
+                      CanDrive = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+            renew ()
+            Assert.Equal(Ok(), runtime.Arm())
+            do! feedUntil runtime [] armed
+
+            try
+                let duration = Stopwatch.StartNew()
+
+                while duration.Elapsed < TimeSpan.FromSeconds 1. do
+                    renew ()
+                    do! Task.Delay 10
+                    Assert.True(armed runtime.Snapshot, $"Wheel authority expired: {runtime.Snapshot}")
+                    Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+
+                // The existing stop deadline still applies when UI input ends.
+                do! Task.Delay 500
+                Assert.True(connected runtime.Snapshot)
+                Assert.False(armed runtime.Snapshot)
+
+                // Fresh input alone must never rearm an expired session.
+                for _ in 1..20 do
+                    renew ()
+                    do! Task.Delay 20
+
+                Assert.False(armed runtime.Snapshot)
+                Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            finally
+                runtime.Stop()
+
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``fresh wheel input continues through a delayed acknowledgement`` () =
+        task {
+            use simulator =
+                new SimulatorFixture(replyDelay = 0.02, replySpikeEvery = 8, replySpikeDelay = 0.45)
+
+            use runtime = new ControllerRuntime()
+            do! connectAndArm runtime simulator.Endpoint
+            Assert.True runtime.Snapshot.Robot.Value.Simulation
+            let duration = Stopwatch.StartNew()
+
+            while duration.Elapsed < TimeSpan.FromSeconds 2. do
+                runtime.SubmitInput
+                    { Keys = Set.empty
+                      CanDrive = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                do! Task.Delay 10
+                Assert.True(armed runtime.Snapshot, $"Wheel authority expired during a reply delay: {runtime.Snapshot}")
+                Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+
+            // The sender living through an ack delay cannot renew stale UI input.
+            do! Task.Delay 500
+            Assert.False(armed runtime.Snapshot)
+            Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
         }
 
     [<Fact>]
@@ -351,4 +429,30 @@ module RuntimeTests =
             Assert.Contains("Base acknowledgement timed out after 1000 ms", runtime.Snapshot.Error.Value)
             Assert.Contains("armed=True", runtime.Snapshot.Error.Value)
             do! runtime.DisconnectAsync()
+        }
+
+
+    [<Fact>]
+    let parkingReturnsOnlyAcknowledgedStoppedStatus () =
+        task {
+            use fixture = new SimulatorFixture()
+            use runtime = new ControllerRuntime()
+
+            try
+                do! connectAndArm runtime fixture.Endpoint
+                do! feedUntil runtime [ DriveKey.Deadman; DriveKey.Forward ] moving
+                let before = runtime.Snapshot.Robot.Value
+                let! result = runtime.ParkPositioningAsync()
+
+                match result with
+                | Ok status ->
+                    Assert.False status.Armed
+                    Assert.True status.Parked
+                    Assert.True(JellyMotion.isZero status.Requested)
+                    Assert.Equal(before.Generation, status.Generation)
+                    Assert.True(status.Epoch > before.Epoch)
+                | Error error -> failwith error
+            finally
+                runtime.Stop()
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
         }

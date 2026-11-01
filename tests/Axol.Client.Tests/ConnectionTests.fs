@@ -2,6 +2,7 @@ namespace Axol.Client.Tests
 
 open System
 open System.Diagnostics
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Axol.Client
@@ -16,6 +17,107 @@ module ConnectionTests =
                 do! Task.Delay 20
 
             Assert.True(predicate (), "Connection lifecycle condition timed out")
+        }
+
+    [<Fact>]
+    let ``visualization transport returns display geometry with arms and wheels disabled`` () =
+        task {
+            use runtime = new ControllerRuntime()
+
+            let connection =
+                ManagedConnection(
+                    runtime,
+                    (fun _ _ _ -> failwith "No SSH in this test"),
+                    None,
+                    simulationFactory = (fun () -> LocalSimulationSession() :> IRobotSession)
+                )
+
+            let arms = ArmRuntime()
+            let video = VideoRuntime()
+            let messages = System.Collections.Concurrent.ConcurrentQueue<string>()
+            arms.PolicyReceived.Add(fun (_, raw) -> messages.Enqueue raw)
+
+            let received kind =
+                messages.ToArray()
+                |> Array.tryFind (fun raw ->
+                    use doc = JsonDocument.Parse raw
+                    doc.RootElement.GetProperty("kind").GetString() = kind)
+
+            let send kind payload =
+                task {
+                    let! queued =
+                        arms.TrySubmitAsync(TaskCommand(kind, JsonSerializer.Serialize payload))
+                        |> Async.StartAsTask
+
+                    Assert.Equal(Ok(), queued)
+                }
+
+            try
+                Assert.Equal(
+                    Ok(),
+                    connection.Connect(ConnectionSettings.defaults, LoginSecrets("", ""), mode = SimulatedRobot)
+                )
+
+                do! waitFor (fun () -> connection.Snapshot.Stage = Ready)
+
+                let access =
+                    match connection.Snapshot with
+                    | Connected(Some access) -> access
+                    | _ -> failwith "Missing video"
+
+                video.Start access
+                arms.Connect(connection.ArmAccess.Value, true)
+                do! waitFor (fun () -> arms.Snapshot.Telemetry.IsSome && video.PeekFrames().Count = 3)
+                let! captured = PolicyClient.capture (Some access) true
+
+                let cameras =
+                    match captured with
+                    | Ok value -> value
+                    | Error error -> failwith error
+
+                use metadata = JsonDocument.Parse(PolicyClient.cameraMetadata cameras)
+                let id = Guid.NewGuid()
+
+                do!
+                    send
+                        "task_visualize_observe"
+                        {| request_id = string id
+                           cameras = metadata.RootElement.Clone() |}
+
+                do! waitFor (fun () -> (received "task_visualization_observation").IsSome)
+                use observed = JsonDocument.Parse((received "task_visualization_observation").Value)
+                let observation = observed.RootElement.GetProperty("observation")
+
+                let state =
+                    observation.GetProperty("state").EnumerateArray()
+                    |> Seq.map _.GetDouble()
+                    |> Seq.toList
+
+                let actions =
+                    [ for frame in 1..32 ->
+                          state
+                          |> List.mapi (fun joint value -> if joint = 0 then value + float frame * 0.0001 else value) ]
+
+                do!
+                    send
+                        "task_visualize_predict"
+                        {| request_id = string id
+                           observation_id = observation.GetProperty("id").GetString()
+                           actions = actions |}
+
+                do! waitFor (fun () -> (received "task_visualization_ready").IsSome)
+                use result = JsonDocument.Parse((received "task_visualization_ready").Value)
+                let preview = result.RootElement.GetProperty("preview")
+                Assert.True(preview.GetProperty("visualization_only").GetBoolean())
+                Assert.Equal(33, preview.GetProperty("links").GetArrayLength())
+                Assert.False(arms.Snapshot.Telemetry.Value.Enabled)
+                Assert.Equal(ReadOnlyArms, arms.Snapshot.Telemetry.Value.Phase)
+                Assert.False(runtime.Snapshot.Robot.Value.Armed)
+                Assert.False(runtime.Snapshot.Robot.Value.Enabled)
+            finally
+                arms.DisconnectAsync().GetAwaiter().GetResult()
+                video.StopAsync().GetAwaiter().GetResult()
+                connection.DisconnectAsync().GetAwaiter().GetResult()
         }
 
     [<Fact>]

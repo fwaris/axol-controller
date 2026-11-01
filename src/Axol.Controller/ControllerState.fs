@@ -130,6 +130,7 @@ type Msg =
     | SelectHandPlanner of ArmPlanner
     | SelectFsIKChecks of FsIKChecks
     | PlanSdkRestPose
+    | PlanTrainingReadyPose
     | PlanJointStep of ArmSide * ArmJoint * JointStepDirection
     | WorkspaceClearChanged of bool
     | CapturePose
@@ -447,16 +448,33 @@ module ControllerState =
         else
             model.Settings.Host
 
-    let init settings (secrets: LoginSecrets) simulation error =
+    let availableStartPoses (model: Model) : SavedArmPose list =
+        let modelId =
+            model.Arms.Telemetry
+            |> Option.map _.ModelId
+            |> Option.defaultValue TrainingReadyPose.reference.ModelId
+
+        match TrainingReadyPose.forRobot (robotIdentity model) modelId with
+        | Ok pose when model.ArmWorkspace.Poses |> List.forall (fun saved -> saved.Id <> pose.Id) ->
+            model.ArmWorkspace.Poses @ [ pose ]
+        | _ -> model.ArmWorkspace.Poses
+
+    let init settings (secrets: LoginSecrets) simulation (error: string option) =
+        let needsSetup =
+            not simulation
+            && (error.IsSome || (ConnectionSettings.validate settings secrets |> Result.isError))
+
         { Settings = settings
           Secrets = secrets
-          SettingsOpen = not simulation && secrets.Password = ""
+          SettingsOpen = needsSetup
           Mode = if simulation then SimulatedRobot else RealRobot
           Session = SessionSnapshot.offline
           Runtime = RuntimeSnapshot.offline
           Video = VideoStopped
           Policy = PolicyTrial.empty
-          Workspace = TaskWorkspace.empty
+          Workspace =
+            { TaskWorkspace.empty with
+                Page = if needsSetup then SetupPage else TasksPage }
           Arms = ArmsOffline "Connect to read measured arm positions"
           ArmWorkspace =
             { Chat = ArmChatSettings.defaults
@@ -1081,6 +1099,37 @@ module ControllerState =
             []
         | PoseNameChanged value -> { model with PoseName = value }, []
         | JointStepDegreesChanged value -> { model with JointStepDegrees = value }, []
+        | PlanTrainingReadyPose when model.Policy.Stage = PolicyDisconnected && model.Workspace.Run.IsNone ->
+            let result =
+                model.Arms.Telemetry
+                |> Option.map (fun arms -> TrainingReadyPose.forRobot (robotIdentity model) arms.ModelId)
+                |> Option.defaultValue (Error "Connect to read the arm model before planning the training ready pose.")
+
+            match result with
+            | Error error -> { model with Error = Some error }, []
+            | Ok pose ->
+                let proposed =
+                    { model with
+                        ArmProposal =
+                            ProposedArmAction(
+                                MoveToSavedPose pose,
+                                "Recorded raised working posture: episode 0, frame 352. Grippers remain unchanged."
+                            ) }
+
+                match proposalForPlanning proposed with
+                | Ok action ->
+                    { proposed with
+                        Error = None
+                        ArmHistory =
+                            model.ArmHistory
+                            @ [ "controller",
+                                "Training ready pose requested; review both arms and the tabletop before explicit Start." ] },
+                    [ SendArmCommand(PlanArmAction action) ]
+                | Error error -> { model with Error = Some error }, []
+        | PlanTrainingReadyPose ->
+            { model with
+                Error = Some "Finish the active task or policy operation before planning the ready pose." },
+            []
         | PlanSdkRestPose ->
             let proposed =
                 { model with

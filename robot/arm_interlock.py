@@ -156,6 +156,21 @@ class Interlock:
         except (OSError, KeyError, ValueError, TypeError) as error:
             return f'Navigation health unavailable: {type(error).__name__}: {error}'
 
+    def positioning_error(self, binding):
+        try:
+            state = self.read_snapshot(".positioning")
+            if not self.locked or state.get("phase") != "positioning" or not state.get("enabled"):
+                return "Positioning hold is not active"
+            if not 0 <= self.clock()-state["seen"] <= .100 or not 0 <= self.clock()-state["feedback_seen"] <= .100:
+                return "Positioning arm feedback is stale"
+            if state.get("fault") or not 0 <= state["error_rad"] <= 2*3.141592653589793/180:
+                return "Positioning arm fault or tracking error above 2 degrees"
+            if any(state.get(key) != binding.get(key) for key in ("token","arm_generation","arm_epoch","model_id","pose_digest","plan_id")):
+                return "Positioning session/pose binding expired"
+            return None
+        except (OSError,KeyError,ValueError,TypeError):
+            return "Positioning health unavailable"
+
     def stationary(self):
         return self.stationary_error() is None
 

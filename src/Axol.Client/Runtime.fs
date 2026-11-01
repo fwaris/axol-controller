@@ -6,6 +6,7 @@ open System.IO
 open System.Net.WebSockets
 open System.Threading
 open System.Threading.Tasks
+open System.Threading.Channels
 
 module private Wire =
     let receive (socket: ClientWebSocket) token =
@@ -38,13 +39,102 @@ type private NavigationTransport =
     | QueuedNavigation of NavigationStep
     | RunningNavigation of NavigationStep * int64
 
-/// Owns one transport worker. Only fresh UI snapshots can renew a motion lease.
-type ControllerRuntime() =
+type private PendingControlRequest =
+    { Command: ControlCommand
+      Sequence: int64
+      Revision: int64
+      SentAt: int64
+      Timeout: TimeSpan
+      WasArmed: bool
+      Completion: TaskCompletionSource<unit> }
+
+type private RobotClockObservation = { RobotTime: float; ReceivedAt: int64 }
+
+module private WheelInputClock =
+    let private manualInputTimeoutSeconds = 0.500
+
+    let observe now robotTime previous =
+        { RobotTime = robotTime
+          ReceivedAt = now }
+        :: (previous
+            |> List.filter (fun value -> Stopwatch.GetElapsedTime(value.ReceivedAt, now).TotalSeconds < 5.)
+            |> List.truncate 255)
+
+    let deadline now capturedAt observations =
+        // A reply's timestamp is a lower bound on robot time at local receipt.
+        // Retain recent observations so a delayed reply cannot move that bound back.
+        // The 5 ms reserve covers clock-rate error within the five-second window.
+        observations
+        |> List.filter (fun value -> Stopwatch.GetElapsedTime(value.ReceivedAt, now).TotalSeconds < 5.)
+        |> List.map (fun value ->
+            value.RobotTime
+            + Stopwatch.GetElapsedTime(value.ReceivedAt, capturedAt).TotalSeconds
+            + manualInputTimeoutSeconds
+            - 0.005)
+        |> function
+            | [] -> raise (IOException "Robot clock feedback expired; wheel input stopped.")
+            | values -> List.max values
+
+type private WheelTimingEvent =
+    | CapturedInput of observed: int64 * captured: int64 * active: bool * neutral: bool
+    | SentCommand of observed: int64 * sequence: int64 * command: ControlCommand * captured: int64
+    | ReceivedReply of observed: int64 * reply: RobotReply
+
+/// Owns a bounded input sender and one correlated acknowledgement reader.
+type ControllerRuntime(?diagnosticPath: string) =
     let gate = obj ()
     let changed = Event<RuntimeSnapshot>()
+    let timing = Collections.Generic.Queue<WheelTimingEvent>(512)
+    let mutable failureRecorded = false
+
+    let recordTiming value =
+        if diagnosticPath.IsSome then
+            lock gate (fun () ->
+                if timing.Count = 512 then
+                    timing.Dequeue() |> ignore
+
+                timing.Enqueue value)
+
+    let recordFailure message =
+        let entries =
+            lock gate (fun () ->
+                if diagnosticPath.IsSome && not failureRecorded then
+                    failureRecorded <- true
+                    Some(timing.ToArray())
+                else
+                    None)
+
+        match diagnosticPath, entries with
+        | Some path, Some values ->
+            let format =
+                function
+                | CapturedInput(observed, captured, active, neutral) ->
+                    $"INPUT local={observed} captured={captured} active={active} neutral={neutral}"
+                | SentCommand(observed, sequence, command, captured) ->
+                    $"SEND local={observed} sequence={sequence} captured={captured} command={command}"
+                | ReceivedReply(observed, reply) ->
+                    $"REPLY local={observed} sequence={reply.Sequence} robotTime={reply.ServerTime} epoch={reply.Status.Epoch} armed={reply.Status.Armed} reason={reply.Status.Reason} error={reply.Error}"
+
+            try
+                Path.GetDirectoryName path
+                |> Option.ofObj
+                |> Option.iter (fun directory -> Directory.CreateDirectory directory |> ignore)
+
+                File.WriteAllLines(
+                    path,
+                    Array.append [| $"StopwatchFrequency={Stopwatch.Frequency}"; message |] (values |> Array.map format)
+                )
+            with _ ->
+                () // Diagnostics cannot affect control or fault handling.
+        | _ -> ()
+
     let mutable snapshot = RuntimeSnapshot.offline
     let mutable input = InputSnapshot.empty
     let mutable navigation = NoNavigation
+    let mutable positioning: PositioningBinding option = None
+    let mutable pendingPositioning: PositioningBinding option = None
+    let mutable parking: TaskCompletionSource<Result<RobotStatus, string>> option = None
+    let mutable parkingEpoch: int64 option = None
     let mutable pendingStop = false
     let mutable pendingArm = false
     let mutable locallyStopped = true
@@ -59,6 +149,8 @@ type ControllerRuntime() =
         let value =
             lock gate (fun () ->
                 navigation <- NoNavigation
+                positioning <- None
+                pendingPositioning <- None
                 pendingStop <- true
                 pendingArm <- false
                 locallyStopped <- true
@@ -85,6 +177,16 @@ type ControllerRuntime() =
     let run identity (socket: ClientWebSocket) (cancellation: CancellationTokenSource) endpoint expectedSimulation =
         task {
             let mutable lastError = None
+            let mutable receiving: Task option = None
+
+            use receiveCancellation =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token)
+
+            let requests = Channel.CreateBounded<PendingControlRequest>(32)
+
+            let timedOut request =
+                TimeoutException
+                    $"Base acknowledgement timed out after {request.Timeout.TotalMilliseconds:F0} ms for {request.Command} (armed={request.WasArmed})."
 
             try
                 use connectBudget =
@@ -106,10 +208,16 @@ type ControllerRuntime() =
                             "The adapter mode does not match this app session. Real robot mode cannot connect to a simulator."
                     )
 
+                let robotTime =
+                    hello.ServerTime
+                    |> Option.defaultWith (fun () ->
+                        raise (IOException "Robot adapter lacks timed wheel input. Reconnect to update it."))
+
+                let mutable clock = WheelInputClock.observe (Stopwatch.GetTimestamp()) robotTime []
                 let mutable server = hello.Status
                 let mutable sequence = 0L
 
-                let update reply capturedRevision =
+                let update reply capturedRevision stopped =
                     let value =
                         lock gate (fun () ->
                             match active with
@@ -125,6 +233,31 @@ type ControllerRuntime() =
                                     else
                                         reply.Status
 
+                                if stopped && parking.IsSome then
+                                    parkingEpoch <- Some reply.Status.Epoch
+
+                                match parking, parkingEpoch with
+                                | Some waiter, Some epoch when reply.Status.Epoch >= epoch ->
+                                    if reply.Error.IsSome || reply.Status.Fault.IsSome then
+                                        waiter.TrySetResult(
+                                            Error(
+                                                reply.Error
+                                                |> Option.orElse reply.Status.Fault
+                                                |> Option.defaultValue "Parking failed"
+                                            )
+                                        )
+                                        |> ignore
+
+                                        parking <- None
+                                    elif
+                                        not reply.Status.Armed
+                                        && JellyMotion.isZero reply.Status.Requested
+                                        && (not reply.Status.Enabled || reply.Status.Parked)
+                                    then
+                                        waiter.TrySetResult(Ok reply.Status) |> ignore
+                                        parking <- None
+                                | _ -> ()
+
                                 snapshot <-
                                     { Connection = ConnectionState.Connected
                                       Robot = Some robot
@@ -135,10 +268,123 @@ type ControllerRuntime() =
 
                     value |> Option.iter publish
 
-                update hello revision
+                update hello revision false
+
+                let receiveReplies =
+                    task {
+                        let mutable currentRequest = None
+
+                        try
+                            while not receiveCancellation.IsCancellationRequested do
+                                let! request = requests.Reader.ReadAsync(receiveCancellation.Token)
+                                currentRequest <- Some request
+
+                                use budget =
+                                    CancellationTokenSource.CreateLinkedTokenSource(receiveCancellation.Token)
+
+                                let remaining = request.Timeout - Stopwatch.GetElapsedTime request.SentAt
+
+                                if remaining <= TimeSpan.Zero then
+                                    raise (timedOut request)
+
+                                budget.CancelAfter remaining
+
+                                let! reply =
+                                    task {
+                                        try
+                                            return! Wire.receive socket budget.Token
+                                        with :? OperationCanceledException when
+                                            not receiveCancellation.IsCancellationRequested ->
+                                            return raise (timedOut request)
+                                    }
+
+                                if
+                                    reply.Kind <> "ack"
+                                    || reply.Sequence <> request.Sequence
+                                    || reply.Status.Generation <> hello.Status.Generation
+                                then
+                                    raise (IOException "Uncorrelated robot acknowledgement")
+
+                                let observedAt = Stopwatch.GetTimestamp()
+                                recordTiming (ReceivedReply(observedAt, reply))
+
+                                let observedTime =
+                                    reply.ServerTime
+                                    |> Option.defaultWith (fun () ->
+                                        raise (IOException "Robot clock feedback missing; wheel input stopped."))
+
+                                lock gate (fun () ->
+                                    server <- reply.Status
+                                    clock <- WheelInputClock.observe observedAt observedTime clock
+
+                                    if not reply.Accepted || not server.Armed then
+                                        locallyStopped <- true)
+
+                                if not reply.Accepted then
+                                    recordFailure (defaultArg reply.Error "Command rejected")
+
+                                update reply request.Revision (request.Command = ControlCommand.Stop)
+                                request.Completion.TrySetResult() |> ignore
+                                currentRequest <- None
+                        with error ->
+                            currentRequest
+                            |> Option.iter (fun request -> request.Completion.TrySetException error |> ignore)
+
+                            requests.Writer.TryComplete error |> ignore
+                            let mutable abandoned = Unchecked.defaultof<PendingControlRequest>
+
+                            while requests.Reader.TryRead(&abandoned) do
+                                abandoned.Completion.TrySetException error |> ignore
+
+                            return raise error
+                    }
+
+                receiving <- Some receiveReplies
+
+                let mutable outstanding: Task<unit> list = []
+
+                let discardCompleted () =
+                    outstanding <-
+                        outstanding
+                        |> List.filter (fun completion ->
+                            if completion.IsCompleted then
+                                completion.GetAwaiter().GetResult()
+                                false
+                            else
+                                true)
 
                 while not cancellation.IsCancellationRequested do
-                    let command, capturedRevision =
+                    let cycleStarted = Stopwatch.GetTimestamp()
+                    discardCompleted ()
+
+                    let mutable waitingForSlot = true
+
+                    while waitingForSlot do
+                        discardCompleted ()
+                        let stopPending = lock gate (fun () -> pendingStop)
+                        // Reserve the final slot for Stop, including while an
+                        // acknowledgement stall keeps the input window full.
+                        if outstanding.Length >= 31 && not stopPending then
+                            let! _ = Task.WhenAny(outstanding.Head :> Task, Task.Delay(20, cancellation.Token))
+                            ()
+                        else
+                            waitingForSlot <- false
+
+                    let pipeline, stopPending =
+                        lock gate (fun () ->
+                            server.Armed
+                            && not locallyStopped
+                            && navigation = NoNavigation
+                            && not pendingArm,
+                            pendingStop)
+
+                    // Arm/navigation transactions wait for prior acknowledgements.
+                    // Stop can be sent immediately behind bounded input already in flight.
+                    if not pipeline && not stopPending && not outstanding.IsEmpty then
+                        let! _ = Task.WhenAll outstanding
+                        discardCompleted ()
+
+                    let command, capturedRevision, status, observations =
                         lock gate (fun () ->
                             let fresh = InputSnapshot.isFresh (Stopwatch.GetTimestamp()) input
 
@@ -147,8 +393,14 @@ type ControllerRuntime() =
                                     pendingStop <- false
                                     pendingArm <- false
                                     navigation <- NoNavigation
+                                    positioning <- None
+                                    pendingPositioning <- None
                                     locallyStopped <- true
                                     ControlCommand.Stop
+                                elif pendingPositioning.IsSome then
+                                    let binding = pendingPositioning.Value
+                                    pendingPositioning <- None
+                                    ControlCommand.PositioningPrepare binding
                                 elif navigation <> NoNavigation then
                                     match navigation with
                                     | PrepareNavigationTransport(generation, pose) ->
@@ -188,84 +440,93 @@ type ControllerRuntime() =
 
                                     if fresh && input.CanDrive && InputSnapshot.isNeutral input then
                                         locallyStopped <- false
-                                        ControlCommand.Arm
+
+                                        match positioning with
+                                        | Some binding -> ControlCommand.PositioningArm binding
+                                        | None -> ControlCommand.Arm
                                     else
                                         locallyStopped <- true
                                         ControlCommand.Stop
-                                elif fresh && input.CanDrive then
-                                    ControlCommand.Sample(
-                                        if locallyStopped then
-                                            { input with Keys = Set.empty }
-                                        else
-                                            input
-                                    )
+                                elif fresh && input.CanDrive && not locallyStopped then
+                                    match positioning with
+                                    | Some binding -> ControlCommand.PositioningSample(binding, input)
+                                    | None -> ControlCommand.Sample input
                                 else
                                     ControlCommand.Status
 
-                            command, revision)
+                            command, revision, server, clock)
 
                     sequence <- sequence + 1L
-                    let payload = Protocol.encode server sequence command
-                    use budget = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token)
+
+                    let payload =
+                        match command with
+                        | ControlCommand.Sample value ->
+                            let deadline =
+                                WheelInputClock.deadline (Stopwatch.GetTimestamp()) value.CapturedAt observations
+
+                            Protocol.encodeTimedSample deadline status sequence value
+                        | ControlCommand.PositioningSample(binding, value) ->
+                            let deadline =
+                                WheelInputClock.deadline (Stopwatch.GetTimestamp()) value.CapturedAt observations
+
+                            Protocol.encodeTimedPositioningSample deadline status sequence binding value
+                        | _ -> Protocol.encode status sequence command
 
                     let timeout =
-                        if
-                            command = ControlCommand.Arm
-                            || (match command with
-                                | ControlCommand.NavigationPrepare _ -> true
-                                | _ -> false)
-                        then
-                            TimeSpan.FromSeconds 10.0
-                        elif not server.Armed then
-                            // A stationary reply can be delayed by SDK startup or arm enable.
-                            // This transport deadline never renews the robot's 150 ms motion lease.
-                            TimeSpan.FromSeconds 3.0
-                        else
-                            TimeSpan.FromSeconds 1.0
+                        match command with
+                        | ControlCommand.Arm
+                        | ControlCommand.NavigationPrepare _
+                        | ControlCommand.PositioningPrepare _
+                        | ControlCommand.PositioningArm _ -> TimeSpan.FromSeconds 10.
+                        | _ when not status.Armed -> TimeSpan.FromSeconds 3.
+                        | _ -> TimeSpan.FromSeconds 1.
 
-                    budget.CancelAfter timeout
+                    let request =
+                        { Command = command
+                          Sequence = sequence
+                          Revision = capturedRevision
+                          SentAt = Stopwatch.GetTimestamp()
+                          Timeout = timeout
+                          WasArmed = status.Armed
+                          Completion = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously) }
 
-                    let! reply =
-                        task {
-                            try
-                                do!
-                                    socket.SendAsync(
-                                        ArraySegment payload,
-                                        WebSocketMessageType.Text,
-                                        true,
-                                        budget.Token
-                                    )
+                    do! requests.Writer.WriteAsync(request, cancellation.Token)
+                    outstanding <- outstanding @ [ request.Completion.Task ]
+                    use sendBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token)
+                    sendBudget.CancelAfter timeout
+                    do! socket.SendAsync(ArraySegment payload, WebSocketMessageType.Text, true, sendBudget.Token)
 
-                                return! Wire.receive socket budget.Token
-                            with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                                return
-                                    raise (
-                                        TimeoutException
-                                            $"Base acknowledgement timed out after {timeout.TotalMilliseconds:F0} ms for {command} (armed={server.Armed})."
-                                    )
-                        }
+                    recordTiming (SentCommand(Stopwatch.GetTimestamp(), sequence, command, input.CapturedAt))
 
-                    if
-                        reply.Kind <> "ack"
-                        || reply.Sequence <> sequence
-                        || reply.Status.Generation <> server.Generation
-                    then
-                        raise (IOException "Uncorrelated robot acknowledgement")
+                    match command with
+                    | ControlCommand.Sample _
+                    | ControlCommand.PositioningSample _ -> ()
+                    | _ -> do! request.Completion.Task
 
-                    server <- reply.Status
+                    let remaining =
+                        TimeSpan.FromMilliseconds 20. - Stopwatch.GetElapsedTime cycleStarted
 
-                    if not reply.Accepted || not server.Armed then
-                        lock gate (fun () -> locallyStopped <- true)
-
-                    update reply capturedRevision
-                    do! Task.Delay(20, cancellation.Token)
+                    if remaining > TimeSpan.Zero then
+                        do! Task.Delay(remaining, cancellation.Token)
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
             | :? OperationCanceledException ->
                 lastError <- Some "Connection ended: the robot connection or reply timed out. Rearm after reconnecting."
             | error -> lastError <- Some $"Connection ended: {error.Message}. Rearm after reconnecting."
 
+            lastError |> Option.iter recordFailure
+            receiveCancellation.Cancel()
             socket.Abort()
+            requests.Writer.TryComplete() |> ignore
+
+            match receiving with
+            | Some work ->
+                try
+                    do! work
+                with _ ->
+                    ()
+            | None -> ()
+
             socket.Dispose()
 
             let value =
@@ -279,6 +540,14 @@ type ControllerRuntime() =
                         locallyStopped <- true
                         input <- InputSnapshot.empty
                         navigation <- NoNavigation
+                        positioning <- None
+                        pendingPositioning <- None
+
+                        parking
+                        |> Option.iter (fun waiter ->
+                            waiter.TrySetResult(Error "Connection lost while parking") |> ignore)
+
+                        parking <- None
 
                         snapshot <-
                             { RuntimeSnapshot.offline with
@@ -294,6 +563,10 @@ type ControllerRuntime() =
     member _.Snapshot = current ()
 
     member _.SubmitInput(value: InputSnapshot) =
+        recordTiming (
+            CapturedInput(Stopwatch.GetTimestamp(), value.CapturedAt, value.CanDrive, InputSnapshot.isNeutral value)
+        )
+
         let mustStop =
             lock gate (fun () ->
                 let wasAllowed = input.CanDrive
@@ -316,11 +589,58 @@ type ControllerRuntime() =
                 then
                     pendingStop <- false
                     pendingArm <- true
+                    failureRecorded <- false
                     revision <- revision + 1L
                     Ok()
                 else
                     Error "Release all keys and focus the controller before arming."
             | _ -> Error "Connect to a fault-free, disarmed robot first.")
+
+    member _.PreparePositioning(binding: PositioningBinding) =
+        lock gate (fun () ->
+            match snapshot.Connection, snapshot.Robot with
+            | ConnectionState.Connected, Some robot when
+                not robot.Armed
+                && robot.Fault.IsNone
+                && navigation = NoNavigation
+                && not pendingStop
+                && not pendingArm
+                ->
+                pendingPositioning <- Some binding
+                Ok()
+            | _ -> Error "Stop the base and wait before preparing positioning wheels.")
+
+    member this.ArmPositioning(binding: PositioningBinding) =
+        lock gate (fun () ->
+            match this.Arm() with
+            | Ok() ->
+                positioning <- Some binding
+                Ok()
+            | Error message -> Error message)
+
+    member _.ParkPositioningAsync() =
+        task {
+            let waiter =
+                TaskCompletionSource<Result<RobotStatus, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            lock gate (fun () ->
+                stop ()
+
+                parking
+                |> Option.iter (fun old -> old.TrySetResult(Error "Parking superseded") |> ignore)
+
+                parking <- Some waiter
+                parkingEpoch <- None)
+
+            try
+                return! waiter.Task.WaitAsync(TimeSpan.FromSeconds 10.)
+            with error ->
+                lock gate (fun () ->
+                    if parking = Some waiter then
+                        parking <- None)
+
+                return Error("Parking was not acknowledged: " + error.Message)
+        }
 
     member _.PrepareNavigation(armGeneration, poseId) =
         lock gate (fun () ->

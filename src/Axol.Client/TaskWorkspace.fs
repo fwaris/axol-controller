@@ -42,6 +42,43 @@ type MotionPreview =
       Links: float list list list
       Workspace: PolicyWorkspace }
 
+/// Display geometry has no trajectory digest, execution plan, or measured table.
+type VisualizationPreview =
+    { Generation: Guid
+      ModelId: string
+      Duration: float
+      Links: float list list list
+      GrippersMeasured: bool }
+
+type VisualizationRequest =
+    { Id: Guid
+      TaskId: Guid
+      Generation: Guid
+      Epoch: int64
+      ModelId: string
+      Instruction: string
+      Endpoint: string
+      Started: int64 }
+
+/// Native model output retained only for inspection, never an execution plan.
+type TaskActionChunk =
+    { RequestId: Guid
+      ObservationId: Guid
+      TaskId: Guid
+      Generation: Guid
+      InputState: float list
+      Actions: float list list
+      GrippersMeasured: bool option }
+
+type TaskVisualization =
+    | NoVisualization
+    | CapturingVisualization of VisualizationRequest
+    | ObservingVisualization of VisualizationRequest * cameras: string
+    | PredictingVisualization of VisualizationRequest * observationId: Guid
+    | RenderingVisualization of VisualizationRequest
+    | VisualizationReady of VisualizationPreview
+    | VisualizationError of string
+
 type TaskPipeline =
     | PipelineIdle
     | CapturingTask of Guid
@@ -106,6 +143,7 @@ type ServiceReadiness =
 
 type TaskWorkspace =
     { Page: WorkspacePage
+      Preparation: PreparationState
       Draft: string
       DoneWhen: string
       LimitText: string
@@ -122,6 +160,7 @@ type TaskWorkspace =
       VerifierReady: ServiceReadiness
       VerifierSeconds: float
       Preview: MotionPreview option
+      Visualization: TaskVisualization
       MeasuredLinks: float list list
       MeasuredAt: int64
       PreviewPosition: float
@@ -131,9 +170,13 @@ type TaskWorkspace =
       PreviewCompleted: bool
       Compact: bool
       ShowSimulation: bool
+      ShowVisualization: bool
+      ShowRawActions: bool
+      ActionChunk: TaskActionChunk option
       Notice: string }
 
 type WorkspaceMessage =
+    | Preparation of PreparationMessage
     | SelectWorkspacePage of WorkspacePage
     | TaskDraftChanged of string
     | TaskConditionChanged of string
@@ -146,6 +189,10 @@ type WorkspaceMessage =
     | StartTaskFlow
     | StartSingleTask of Guid
     | PreviewContinuousTask of Guid
+    | VisualizeTask of Guid
+    | PreviewTrainingReadyPose
+    | VisualizationCaptured of Guid * Result<string, string>
+    | VisualizationPredicted of Guid * Result<float list * float list list, string>
     | PauseTask
     | ResumeTask
     | FreezeRobot
@@ -163,25 +210,91 @@ type WorkspaceMessage =
     | TaskVerificationReady of Guid * Guid * bool * float * Result<CompletionEvidence, string>
     | TaskStorageFailed of string
     | PlayTaskPreview
+    | PauseTaskPreviewAt of float
     | ScrubTaskPreview of float
     | SetTaskPreviewSpeed of float
     | ExecuteTaskPreview
     | WorkspaceWidthChanged of bool
     | ShowSimulationChanged of bool
+    | ShowVisualizationChanged of bool
+    | ShowRawActionsChanged of bool
 
 type WorkspaceEffect =
+    | PreparePositioningBase of PositioningBinding
+    | ArmPositioningBase of PositioningBinding
+    | ParkPositioningBase
+    | StopPositioningBase
     | SendTaskCommand of Guid * string * string
     | CaptureTaskObservation of Guid * Guid
     | InferTask of Guid * Guid * string * string * string * string
     | VerifyTask of Guid * Guid * bool * string * string * string
     | ProbeTaskServices of string * string * string
     | CancelTaskRequests
+    | CaptureVisualization of Guid
+    | InferVisualization of Guid * string * string * string * string
     | FreezeTaskTransports
     | SaveTaskWorkspace
 
 module TaskWorkspace =
+    let visualizationRequest =
+        function
+        | CapturingVisualization request
+        | ObservingVisualization(request, _)
+        | PredictingVisualization(request, _)
+        | RenderingVisualization request -> Some request
+        | _ -> None
+
+    let hasPreview (workspace: TaskWorkspace) =
+        workspace.Preview.IsSome
+        || (match workspace.Visualization with
+            | VisualizationReady _ -> true
+            | _ -> false)
+
+    let visualizationWarning =
+        "Visualization only: table clearance, collisions, actuator limits and motion timing are not validated. Execution is disabled."
+
+    let visualizationPreview generation (value: JsonElement) grippersMeasured : VisualizationPreview =
+        let links =
+            value.GetProperty("links").EnumerateArray()
+            |> Seq.map (fun frame ->
+                frame.EnumerateArray()
+                |> Seq.map (fun point -> point.EnumerateArray() |> Seq.map _.GetDouble() |> Seq.toList)
+                |> Seq.toList)
+            |> Seq.toList
+
+        let modelId =
+            value.GetProperty("model_id").GetString()
+            |> Option.ofObj
+            |> Option.defaultValue ""
+
+        let duration = value.GetProperty("duration").GetDouble()
+
+        if
+            not (value.GetProperty("visualization_only").GetBoolean())
+            || modelId.Length <> 64
+            || not (Double.IsFinite duration)
+            || duration <= 0.
+            || duration > 24.
+            || links.Length <> 33
+            || links
+               |> List.exists (fun frame ->
+                   frame.Length <> 18
+                   || frame
+                      |> List.exists (fun point ->
+                          point.Length <> 3
+                          || point |> List.exists (fun x -> not (Double.IsFinite x) || abs x > 3.)))
+        then
+            invalidArg "value" "Invalid display-only visualization"
+
+        { Generation = generation
+          ModelId = modelId
+          Duration = duration
+          Links = links
+          GrippersMeasured = grippersMeasured }
+
     let empty =
         { Page = TasksPage
+          Preparation = Preparation.empty
           Draft = ""
           DoneWhen = ""
           LimitText = "120"
@@ -198,6 +311,7 @@ module TaskWorkspace =
           VerifierReady = NotChecked
           VerifierSeconds = 0.
           Preview = None
+          Visualization = NoVisualization
           MeasuredLinks = []
           MeasuredAt = 0L
           PreviewPosition = 0.
@@ -207,6 +321,9 @@ module TaskWorkspace =
           PreviewCompleted = false
           Compact = false
           ShowSimulation = true
+          ShowVisualization = true
+          ShowRawActions = false
+          ActionChunk = None
           Notice = "Describe a task, then preview it or start a continuous flow." }
 
     let modeName =
@@ -333,6 +450,8 @@ module TaskWorkspaceStore =
             JsonSerializer.Serialize(
                 {| version = 1
                    cards = cards
+                   show_visualization = workspace.ShowVisualization
+                   show_raw_actions = workspace.ShowRawActions
                    start_pose = workspace.StartPose |> Option.map string |> Option.defaultValue ""
                    start_simulation = workspace.StartPoseSimulation |> Option.toNullable
                    verifier_url = workspace.VerifierUrl
@@ -399,7 +518,15 @@ module TaskWorkspaceStore =
                 | JsonValueKind.False -> Some false
                 | _ -> None
 
+            let preference name fallback =
+                match root.TryGetProperty(name: string) with
+                | true, value when value.ValueKind = JsonValueKind.True -> true
+                | true, value when value.ValueKind = JsonValueKind.False -> false
+                | _ -> fallback
+
             { TaskWorkspace.empty with
+                ShowVisualization = preference "show_visualization" true
+                ShowRawActions = preference "show_raw_actions" false
                 Cards = cards
                 StartPose = selected
                 StartPoseSimulation = sim

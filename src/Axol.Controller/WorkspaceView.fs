@@ -81,7 +81,8 @@ module WorkspaceView =
         let running = work.Status = WorkspaceActive
 
         let cards =
-            [ if work.Cards.IsEmpty then
+            [ PreparationView.view model dispatch
+              if work.Cards.IsEmpty then
                   card
                       [ label "What would you like Axol to do?" 24. false
                         label
@@ -111,6 +112,12 @@ module WorkspaceView =
                             label item.Evidence 13. false
                         row
                             [ action
+                                  ("VisualizeTask-" + string item.Id)
+                                  "Visualize only"
+                                  (not running && work.Run.IsNone && model.Session.Stage = Ready)
+                                  (VisualizeTask item.Id)
+                                  dispatch
+                              action
                                   ("StartTask-" + string item.Id)
                                   (if item.Mode = ContinuousTask then
                                        "Start task"
@@ -207,7 +214,9 @@ module WorkspaceView =
                                   [ action
                                         "StartFlow"
                                         "Start queued flow"
-                                        (not running && work.Cards |> List.exists (fun c -> c.Status = PendingTask))
+                                        (not running
+                                         && not (Preparation.blocksTasks work.Preparation)
+                                         && work.Cards |> List.exists (fun c -> c.Status = PendingTask))
                                         StartTaskFlow
                                         dispatch ]
                           ) ]
@@ -316,12 +325,12 @@ module WorkspaceView =
                             dispatch
                         label model.Policy.Message 12. true ]
                   card
-                      [ label "Saved start pose" 18. false
+                      [ label "Start pose" 18. false
                         label
                             "Return moves both arms to this pose and preserves the current gripper positions."
                             12.
                             true
-                        for pose in model.ArmWorkspace.Poses do
+                        for pose in ControllerState.availableStartPoses model do
                             let selected = work.StartPose = Some pose.Id
 
                             action
@@ -330,7 +339,7 @@ module WorkspaceView =
                                 editable
                                 (ChooseStartPose(Some pose.Id, model.Simulation))
                                 dispatch
-                        if model.ArmWorkspace.Poses.IsEmpty then
+                        if (ControllerState.availableStartPoses model).IsEmpty then
                             label "No saved poses. Capture the current measured arm pose below." 12. true
                         field "StartPoseName" "Name for captured pose" model.PoseName editable PoseNameChanged dispatch
                         button
@@ -395,6 +404,24 @@ module WorkspaceView =
         )
 
     let private manual (model: Model) dispatch =
+        let wheelStatus =
+            if model.Workspace.Status = WorkspaceActive then
+                "Manual wheels locked by the active task. Freeze it before driving."
+            elif model.Session.Stage <> Ready then
+                "Wheels disconnected."
+            elif model.Arms.ModeActive then
+                "Wheel arming locked while arm control is active."
+            elif model.Runtime.Connection <> ConnectionState.Connected then
+                "Waiting for the wheel connection."
+            else
+                match model.Runtime.Robot with
+                | Some robot ->
+                    match robot.Fault with
+                    | Some fault -> "Wheel fault: " + fault
+                    | None when robot.Armed -> "Wheels armed."
+                    | None -> "Wheels disarmed · " + robot.Reason
+                | None -> "Waiting for wheel feedback."
+
         scroll (
             stack
                 [ label "Freeze the active task before using manual controls." 13. true
@@ -404,8 +431,14 @@ module WorkspaceView =
                             stack
                                 [ card
                                       [ label "Base driving" 18. false
+                                        TextBlock.create
+                                            [ TextBlock.name "ManualWheelStatus"
+                                              TextBlock.text wheelStatus
+                                              TextBlock.fontSize 13.
+                                              TextBlock.textWrapping TextWrapping.Wrap
+                                              TextBlock.foreground (color "#92A3BA") ]
                                         label
-                                            "Hold Shift + W/S, A/D or Q/E. Release keys to stop; Space disarms."
+                                            "Release all keys before arming. Hold Shift + W/S, A/D or Q/E to drive; release to stop. Space disarms."
                                             13.
                                             true
                                         button
@@ -422,7 +455,7 @@ module WorkspaceView =
                         ) ] ]
         )
 
-    let view (model: Model) dispatch (cameras: Control) (canvas: Control) =
+    let view (model: Model) dispatch (observation: Control) =
         let work = model.Workspace
         let connected = model.Session.Stage = Ready
 
@@ -495,107 +528,6 @@ module WorkspaceView =
                                                  Disconnect)
                                             dispatch ]
                               ) ] ] ]
-
-        let preview =
-            Grid.create
-                [ Grid.rowDefinitions "Auto,*,Auto"
-                  Grid.children
-                      [ ContentControl.create
-                            [ Grid.row 0
-                              ContentControl.content (
-                                  stack
-                                      [ label "MOTION PREVIEW" 12. true
-                                        label
-                                            (if work.Preview.IsSome then
-                                                 "Predicted arms · teal / gold    Measured · blue"
-                                             else
-                                                 "Your next validated motion will appear here.")
-                                            12.
-                                            true ]
-                              ) ]
-                        ContentControl.create [ Grid.row 1; ContentControl.content canvas ]
-                        ContentControl.create
-                            [ Grid.row 2
-                              ContentControl.content (
-                                  stack
-                                      [ Slider.create
-                                            [ Slider.name "TaskPreviewScrubber"
-                                              Slider.minimum 0.
-                                              Slider.maximum 1.
-                                              Slider.value work.PreviewPosition
-                                              Slider.isEnabled work.Preview.IsSome
-                                              Slider.onValueChanged (fun value ->
-                                                  if abs (value - work.PreviewPosition) > 0.001 then
-                                                      dispatch (Work(ScrubTaskPreview value))) ]
-                                        row
-                                            [ action
-                                                  "PlayTaskPreview"
-                                                  "▶ Play / replay"
-                                                  (work.Preview.IsSome && not work.PreviewPlaying)
-                                                  PlayTaskPreview
-                                                  dispatch
-                                              action "NormalPreviewSpeed" "1×" true (SetTaskPreviewSpeed 1.) dispatch
-                                              action "SlowPreviewSpeed" "¼×" true (SetTaskPreviewSpeed 0.25) dispatch
-                                              button
-                                                  "ExecuteTaskPreview"
-                                                  "Execute this motion"
-                                                  (work.PreviewCompleted
-                                                   && (work.Run
-                                                       |> Option.exists (fun run ->
-                                                           match run.Motion with
-                                                           | ReviewingMotion(_, true) -> true
-                                                           | _ -> false)))
-                                                  "#286B60"
-                                                  (Work ExecuteTaskPreview)
-                                                  dispatch ]
-                                        label
-                                            "Kinematic motion preview · contact and grasp success are not simulated"
-                                            11.
-                                            true ]
-                              ) ] ] ]
-
-        let observation =
-            Grid.create
-                [ Grid.rowDefinitions (
-                      if work.Preview.IsNone then "Auto,*,0"
-                      elif not work.Compact then "Auto,*,*"
-                      elif work.ShowSimulation then "Auto,0,*"
-                      else "Auto,*,0"
-                  )
-                  Grid.children
-                      [ ContentControl.create
-                            [ Grid.row 0
-                              ContentControl.isVisible work.Compact
-                              ContentControl.content (
-                                  row
-                                      [ action
-                                            "ShowLiveCameras"
-                                            "Live cameras"
-                                            true
-                                            (ShowSimulationChanged false)
-                                            dispatch
-                                        action
-                                            "ShowMotionPreview"
-                                            "Motion preview"
-                                            work.Preview.IsSome
-                                            (ShowSimulationChanged true)
-                                            dispatch ]
-                              ) ]
-                        // Native video/preview controls retain their visual parents.
-                        // Compact layout changes visibility, never their lifetime.
-                        ContentControl.create
-                            [ Grid.row 1
-                              ContentControl.isVisible (
-                                  work.Preview.IsNone || not work.Compact || not work.ShowSimulation
-                              )
-                              ContentControl.content cameras ]
-                        ContentControl.create
-                            [ Grid.row 2
-                              ContentControl.isVisible (
-                                  work.Preview.IsSome && (not work.Compact || work.ShowSimulation)
-                              )
-                              ContentControl.margin (Thickness(0., 12., 0., 0.))
-                              ContentControl.content preview ] ] ]
 
         let body =
             Grid.create

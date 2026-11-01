@@ -1,36 +1,126 @@
 namespace Axol.Controller
 
 open System
+open System.Globalization
+open System.Diagnostics
+open Avalonia.Threading
 open Avalonia
 open Avalonia.Controls
+open Avalonia.Input
 open Avalonia.Media
 open Axol.Client
+
+type private MotionScene =
+    | ValidatedScene of MotionPreview
+    | VisualizationScene of VisualizationPreview
+    | PreparationScene of PreparationPlan
 
 /// Read-only rendering boundary. This control has no runtime or motor endpoint.
 type MotionCanvas() as this =
     inherit Control(MinHeight = 180.)
-    let mutable preview: MotionPreview option = None
+    let mutable preview: MotionScene option = None
     let mutable position = 0.
     let mutable yaw = 0.8
     let mutable measured: float list list = []
+    let mutable playback: (int64 * float * float) option = None
+
+    let playbackTimer =
+        DispatcherTimer(Interval = TimeSpan.FromMilliseconds(1000. / 60.))
 
     let brush (color: string) =
         SolidColorBrush(Color.Parse color) :> IBrush
 
+    let setView angle =
+        yaw <- angle
+        this.InvalidateVisual()
+
+    let frontAngle () =
+        let frames =
+            match preview with
+            | Some(ValidatedScene plan) -> plan.Links
+            | Some(VisualizationScene plan) -> plan.Links
+            | Some(PreparationScene plan) -> plan.Links
+            | None -> []
+
+        match frames with
+        | points :: _ ->
+            let left, right = points[0], points[9]
+            Math.Atan2(-(left[1] - right[1]), left[0] - right[0])
+        | [] -> Math.PI
+
     do
+        playbackTimer.Tick.Add(fun _ ->
+            match playback with
+            | Some(started, speed, duration) ->
+                position <- Math.Clamp(Stopwatch.GetElapsedTime(started).TotalSeconds * speed / duration, 0., 1.)
+                this.InvalidateVisual()
+
+                if position >= 1. then
+                    playbackTimer.Stop()
+            | None -> playbackTimer.Stop())
+
+        this.DetachedFromVisualTree.Add(fun _ ->
+            playbackTimer.Stop()
+            playback <- None)
+
         this.ClipToBounds <- true
+        ToolTip.SetTip(this, "Shift + scroll to rotate. Right-click for front/rear views. L/R are the robot's sides.")
+        let menu = ContextMenu()
+        let front = MenuItem(Header = "Front view")
+        let rear = MenuItem(Header = "Rear view")
+        front.Click.Add(fun _ -> setView (frontAngle ()))
+        rear.Click.Add(fun _ -> setView (frontAngle () + Math.PI))
+        menu.Items.Add front |> ignore
+        menu.Items.Add rear |> ignore
+        this.ContextMenu <- menu
 
         this.PointerWheelChanged.Add(fun e ->
-            yaw <- yaw + e.Delta.Y * 0.12
-            e.Handled <- true
-            this.InvalidateVisual())
+            if e.KeyModifiers.HasFlag KeyModifiers.Shift then
+                let delta = if e.Delta.Y <> 0. then e.Delta.Y else e.Delta.X
+                setView (yaw + delta * 0.12)
+                e.Handled <- true)
 
-    member _.Update(value, progress, actual) =
-        if preview <> value || position <> progress || measured <> actual then
+    let update value progress actual =
+        if preview <> value then
+            playbackTimer.Stop()
+            playback <- None
+
+        let nextPosition = if playback.IsSome then position else progress
+
+        if preview <> value || position <> nextPosition || measured <> actual then
             preview <- value
-            position <- progress
+            position <- nextPosition
             measured <- actual
             this.InvalidateVisual()
+
+    member _.PlaybackPosition = position
+    member _.IsPlaying = playback.IsSome
+
+    member _.SetPlayback(playing, started, speed, duration, progress) =
+        let next =
+            if playing && duration > 0. then
+                Some(started, speed, duration)
+            else
+                None
+
+        if playback <> next then
+            playback <- next
+
+            match next with
+            | Some _ -> playbackTimer.Start()
+            | None ->
+                playbackTimer.Stop()
+                position <- progress
+                this.InvalidateVisual()
+
+    member _.Update(value: MotionPreview option, progress, actual) =
+        update (value |> Option.map ValidatedScene) progress actual
+
+    member _.UpdateVisualization(value: VisualizationPreview, progress, actual) =
+        update (Some(VisualizationScene value)) progress actual
+
+    member _.UpdatePreparation(value: PreparationPlan, progress, actual) =
+        update (Some(PreparationScene value)) progress actual
 
     override _.Render context =
         base.Render context
@@ -38,15 +128,40 @@ type MotionCanvas() as this =
 
         match preview with
         | None -> ()
-        | Some plan ->
-            let table = plan.Workspace
+        | Some scene ->
+            let links, workspace =
+                match scene with
+                | VisualizationScene value -> value.Links, None
+                | ValidatedScene plan -> plan.Links, Some plan.Workspace
+                | PreparationScene plan -> plan.Links, plan.Workspace
 
             let corners =
-                [ [ table.Near; table.Right; table.Height ]
-                  [ table.Far; table.Right; table.Height ]
-                  [ table.Far; table.Left; table.Height ]
-                  [ table.Near; table.Left; table.Height ]
-                  [ table.Near; table.Right; table.Height ] ]
+                match workspace with
+                | None -> []
+                | Some table ->
+                    [ [ table.Near; table.Right; table.Height ]
+                      [ table.Far; table.Right; table.Height ]
+                      [ table.Far; table.Left; table.Height ]
+                      [ table.Near; table.Left; table.Height ]
+                      [ table.Near; table.Right; table.Height ] ]
+
+            // Named shoulders define the robot reference independently of hand pose.
+            let leftShoulder, rightShoulder = links.Head[0], links.Head[9]
+
+            let center =
+                List.map2 (fun left right -> (left + right) / 2.) leftShoulder rightShoulder
+
+            let sideX, sideY =
+                leftShoulder[0] - rightShoulder[0], leftShoulder[1] - rightShoulder[1]
+
+            let shoulderWidth = max 0.001 (Math.Sqrt(sideX * sideX + sideY * sideY))
+
+            let front =
+                [ center[0] + 0.18 * sideY / shoulderWidth
+                  center[1] - 0.18 * sideX / shoulderWidth
+                  center[2] ]
+
+            let torso = [ center[0]; center[1]; center[2] - 0.22 ]
 
             let raw =
                 function
@@ -54,7 +169,9 @@ type MotionCanvas() as this =
                     Math.Cos(yaw) * x - Math.Sin(yaw) * y, -(z + 0.28 * (Math.Sin(yaw) * x + Math.Cos(yaw) * y))
                 | _ -> 0., 0.
 
-            let points = corners @ List.head plan.Links @ List.last plan.Links @ measured
+            // Fit the complete planned motion, independently of live feedback.
+            // Playback and expiring measured poses must not move the camera.
+            let points = [ center; front; torso ] @ corners @ List.concat links
             let projected = points |> List.map raw
             let xs, ys = projected |> List.unzip
             let xmin, xmax, ymin, ymax = List.min xs, List.max xs, List.min ys, List.max ys
@@ -78,12 +195,40 @@ type MotionCanvas() as this =
                 for a, b in List.pairwise points do
                     context.DrawLine(pen, project a, project b)
 
+            let caption content color origin =
+                let text =
+                    FormattedText(
+                        content,
+                        CultureInfo.InvariantCulture,
+                        FlowDirection.LeftToRight,
+                        Typeface.Default,
+                        12.,
+                        brush color
+                    )
+
+                context.DrawText(text, origin)
+
             line "#42556B" 1.5 corners
+            line "#4B627C" 3. [ torso; center ]
+            line "#9BB8CB" 2. [ center; front ]
+            let origin, tip = project center, project front
+            let length = max 1. (Math.Sqrt((tip.X - origin.X) ** 2. + (tip.Y - origin.Y) ** 2.))
+            let dx, dy = (tip.X - origin.X) / length, (tip.Y - origin.Y) / length
+            let arrow = Pen(brush "#9BB8CB", 2.)
+            context.DrawLine(arrow, tip, Point(tip.X - 7. * dx + 3. * dy, tip.Y - 7. * dy - 3. * dx))
+            context.DrawLine(arrow, tip, Point(tip.X - 7. * dx - 3. * dy, tip.Y - 7. * dy + 3. * dx))
+            caption "Front" "#9BB8CB" (Point(tip.X + 5., tip.Y + 4.))
 
-            let index =
-                min (plan.Links.Length - 1) (int (position * float (plan.Links.Length - 1)))
+            let cursor = Math.Clamp(position, 0., 1.) * float (links.Length - 1)
+            let index = min (links.Length - 1) (int cursor)
+            let blend = cursor - float index
 
-            let joints = plan.Links[index]
+            let joints =
+                if index = links.Length - 1 then
+                    links[index]
+                else
+                    List.map2 (List.map2 (fun a b -> a + (b - a) * blend)) links[index] links[index + 1]
+
             line "#4B627C" 3. [ joints[0]; joints[9] ]
             line "#60D9C7" 4. (joints |> List.take 9)
             line "#DBB77D" 4. (joints |> List.skip 9)
@@ -94,3 +239,9 @@ type MotionCanvas() as this =
             if measured.Length = 18 then
                 line "#8FA9CB" 2. (measured |> List.take 9)
                 line "#8FA9CB" 2. (measured |> List.skip 9)
+
+            for side, color, shoulder in [ "L", "#60D9C7", leftShoulder; "R", "#DBB77D", rightShoulder ] do
+                let point = project shoulder
+                let offset = if point.X <= origin.X then -22. else 10.
+                context.DrawEllipse(brush color, null, point, 5., 5.)
+                caption side color (Point(point.X + offset, point.Y - 22.))

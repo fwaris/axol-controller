@@ -14,6 +14,46 @@ module TaskState =
 
     let private json value = JsonSerializer.Serialize value
 
+    let private visualization state notice (model: Model) =
+        { model with
+            Workspace =
+                { model.Workspace with
+                    Visualization = state
+                    Notice = notice } }
+
+    let private visualizationFailure error (model: Model) =
+        visualization (VisualizationError error) error model,
+        [ CancelTaskRequests
+          SendTaskCommand(Guid.Empty, "task_visualize_cancel", "{}") ]
+
+    let private visualizationCurrent (request: VisualizationRequest) (model: Model) =
+        model.Session.Stage = Ready
+        && model.Workspace.Run.IsNone
+        && not (Preparation.blocksTasks model.Workspace.Preparation)
+        && (model.Workspace.Cards
+            |> List.exists (fun card -> card.Id = request.TaskId && card.Instruction = request.Instruction))
+        && (model.Arms.Telemetry
+            |> Option.exists (fun arms ->
+                arms.Generation = request.Generation
+                && arms.ModelId = request.ModelId
+                && arms.Epoch = request.Epoch))
+
+    let private visualizationUnavailable (model: Model) =
+        match model.Arms with
+        | ArmsOffline reason -> "Arm connection unavailable: " + reason
+        | ArmsConnecting -> "Wait for the read-only arm connection to finish."
+        | ArmsConnected arms when arms.Fault.IsSome -> "Arm feedback fault: " + arms.Fault.Value
+        | ArmsConnected arms when Stopwatch.GetElapsedTime(arms.CapturedAt).TotalMilliseconds >= 500. ->
+            "Wait for fresh measured arm feedback before visualization."
+        | ArmsConnected arms when
+            arms.Phase <> ReadOnlyArms
+            && arms.Phase <> HoldingArms
+            && arms.Phase <> ReadyArmPlan
+            ->
+            "Wait for stationary arms before visualization. Current state: "
+            + string arms.Phase
+        | _ -> "Disarm and stop the base before visualization; enabled wheels must have parking hold."
+
     let private text name (value: JsonElement) =
         value.GetProperty(name: string).GetString()
         |> Option.ofObj
@@ -74,7 +114,7 @@ module TaskState =
 
     let selectedStart (model: Model) =
         model.Workspace.StartPose
-        |> Option.bind (fun id -> model.ArmWorkspace.Poses |> List.tryFind (fun p -> p.Id = id))
+        |> Option.bind (fun id -> ControllerState.availableStartPoses model |> List.tryFind (fun p -> p.Id = id))
 
     let canReturn (model: Model) =
         match selectedStart model, model.Arms.Telemetry, table model with
@@ -121,9 +161,11 @@ module TaskState =
             { model with
                 Workspace =
                     { work with
+                        Visualization = NoVisualization
                         Run = Some run
                         Status = WorkspaceActive
                         Preview = None
+                        ActionChunk = None
                         PreviewPlaying = false
                         PreviewCompleted = false
                         Notice = "Starting the authorized task." } },
@@ -171,7 +213,9 @@ module TaskState =
                     { model.Workspace with
                         Run = Some run
                         Status = WorkspaceActive
+                        Visualization = NoVisualization
                         Preview = None
+                        ActionChunk = None
                         PreviewPlaying = false
                         Notice = "Returning to “" + pose.Name + "”; grippers remain unchanged." } },
             [ command
@@ -204,6 +248,7 @@ module TaskState =
                 { work with
                     Run = None
                     Status = status
+                    Visualization = NoVisualization
                     PreviewPlaying = false
                     PreviewCompleted = false
                     Notice =
@@ -225,12 +270,79 @@ module TaskState =
             model,
         [ VerifyTask(run.Id, id, stationary, model.Workspace.VerifierUrl, model.Workspace.VerifierModel, card.DoneWhen) ]
 
+    let private visualizationWire (value: JsonElement) (model: Model) =
+        match TaskWorkspace.visualizationRequest model.Workspace.Visualization with
+        | Some request when
+            text "request_id" value = string request.Id
+            && visualizationCurrent request model
+            ->
+            match text "kind" value, model.Workspace.Visualization with
+            | "task_visualization_observation", ObservingVisualization(_, cameras) ->
+                let observation = value.GetProperty("observation")
+                use expected = JsonDocument.Parse(PolicyClient.cameraMetadata cameras)
+
+                if
+                    text "generation" observation <> string request.Generation
+                    || text "model_id" observation <> request.ModelId
+                    || not (JsonElement.DeepEquals(expected.RootElement, observation.GetProperty("cameras")))
+                then
+                    visualizationFailure
+                        "Visualization observation does not match the captured robot and cameras."
+                        model
+                else
+                    let id = Guid.Parse(text "id" observation)
+
+                    visualization (PredictingVisualization(request, id)) "Predicting display-only motion…" model,
+                    [ InferVisualization(
+                          request.Id,
+                          request.Endpoint,
+                          request.Instruction,
+                          observation.GetRawText(),
+                          cameras
+                      ) ]
+            | "task_visualization_ready", RenderingVisualization _ ->
+                if
+                    text "generation" value <> string request.Generation
+                    || value.GetProperty("epoch").GetInt64() <> request.Epoch
+                then
+                    visualizationFailure "Visualization belongs to an expired robot state." model
+                else
+                    let preview =
+                        TaskWorkspace.visualizationPreview
+                            request.Generation
+                            (value.GetProperty("preview"))
+                            (value.GetProperty("grippers_measured").GetBoolean())
+
+                    if preview.ModelId <> request.ModelId then
+                        visualizationFailure "Visualization belongs to another robot model." model
+                    else
+                        let updated =
+                            visualization (VisualizationReady preview) TaskWorkspace.visualizationWarning model
+
+                        { updated with
+                            Workspace =
+                                { updated.Workspace with
+                                    PreviewPosition = 0.
+                                    PreviewPlaying = false
+                                    PreviewCompleted = false
+                                    ActionChunk =
+                                        updated.Workspace.ActionChunk
+                                        |> Option.map (fun chunk ->
+                                            { chunk with
+                                                GrippersMeasured = Some preview.GrippersMeasured }) } },
+                        []
+            | "task_visualization_failed", _ -> visualizationFailure (text "reason" value) model
+            | _ -> model, []
+        | _ -> model, []
+
     let private wire raw (model: Model) =
         try
             use doc = JsonDocument.Parse(raw: string)
             let value = doc.RootElement
 
             match model.Workspace.Run with
+            | _ when (text "kind" value).StartsWith("task_visualization_", StringComparison.Ordinal) ->
+                visualizationWire value model
             | _ when text "kind" value = "task_capabilities" ->
                 let supported =
                     value.GetProperty("version").GetInt32() = 1
@@ -396,24 +508,72 @@ module TaskState =
                 | _ -> model, []
             | _ -> model, []
         with error ->
-            fail ("Invalid task response: " + error.Message) model
+            if (TaskWorkspace.visualizationRequest model.Workspace.Visualization).IsSome then
+                visualizationFailure ("Invalid visualization response: " + error.Message) model
+            else
+                fail ("Invalid task response: " + error.Message) model
 
     let update message (model: Model) =
         let work = model.Workspace
 
         match message with
+        | Preparation action -> PreparationState.update action model
+        | (StartTaskFlow | StartSingleTask _ | PreviewContinuousTask _ | VisualizeTask _ | PreviewTrainingReadyPose | ResumeTask | ExecuteTaskPreview | ReturnToStart) when
+            Preparation.blocksTasks work.Preparation
+            ->
+            { model with
+                Workspace =
+                    { work with
+                        Notice = "Complete or cancel arm preparation before task inference or execution." } },
+            []
         | SelectWorkspacePage page ->
             { model with
                 Workspace = { work with Page = page } },
             []
+        | PreviewTrainingReadyPose when not (active model) && work.Run.IsNone ->
+            let generation =
+                model.Arms.Telemetry
+                |> Option.map _.Generation
+                |> Option.defaultValue Guid.Empty
+
+            { model with
+                Workspace =
+                    { work with
+                        Visualization = VisualizationReady(TrainingReadyPose.visualization generation)
+                        Preview = None
+                        ActionChunk = None
+                        PreviewPosition = 0.
+                        PreviewPlaying = false
+                        PreviewCompleted = false
+                        ShowVisualization = true
+                        ShowSimulation = true
+                        Notice =
+                            "Training ready target · recorded episode 0, frame 352. Static illustration; use Plan training ready pose for a checked motion plan. Table clearance and camera visibility need checking on this setup." } },
+            [ CancelTaskRequests
+              SaveTaskWorkspace
+              if TaskWorkspace.visualizationRequest work.Visualization |> Option.isSome then
+                  SendTaskCommand(Guid.Empty, "task_visualize_cancel", "{}") ]
         | WorkspaceWidthChanged compact ->
             { model with
-                Workspace = { work with Compact = compact } },
+                Workspace =
+                    { work with
+                        Compact = compact
+                        PreviewPlaying = work.PreviewPlaying && (not compact || work.ShowSimulation) } },
             []
         | ShowSimulationChanged show ->
             { model with
-                Workspace = { work with ShowSimulation = show } },
+                Workspace =
+                    { work with
+                        ShowSimulation = show
+                        PreviewPlaying = work.PreviewPlaying && (not work.Compact || show) } },
             []
+        | ShowVisualizationChanged show ->
+            save
+                { work with
+                    ShowVisualization = show
+                    PreviewPlaying = work.PreviewPlaying && show }
+                model
+        | ShowRawActionsChanged show -> save { work with ShowRawActions = show } model
         | TaskDraftChanged value ->
             { model with
                 Workspace = { work with Draft = value } },
@@ -476,7 +636,8 @@ module TaskState =
             ->
             save
                 { work with
-                    Cards = work.Cards |> List.filter (fun c -> c.Id <> id) }
+                    Cards = work.Cards |> List.filter (fun c -> c.Id <> id)
+                    ActionChunk = work.ActionChunk |> Option.filter (fun chunk -> chunk.TaskId <> id) }
                 model
         | MoveTask(id, direction) when not (active model) ->
             let cards = work.Cards |> List.toArray
@@ -497,6 +658,9 @@ module TaskState =
                         DoneWhen = card.DoneWhen
                         LimitText = string card.LimitSeconds
                         DraftMode = card.Mode
+                        Visualization = NoVisualization
+                        Preview = None
+                        ActionChunk = None
                         Cards = work.Cards |> List.filter (fun c -> c.Id <> id)
                         Run = None
                         Status = WorkspaceIdle }
@@ -504,6 +668,89 @@ module TaskState =
             | None -> model, []
         | StartTaskFlow when not (active model) ->
             beginTask false (work.Cards |> List.filter (fun c -> c.Status = PendingTask) |> List.map _.Id) model
+        | VisualizeTask id when not (active model) && work.Run.IsNone ->
+            match work.Cards |> List.tryFind (fun card -> card.Id = id), model.Arms.Telemetry, model.Runtime.Robot with
+            | Some card, Some arms, Some robot when
+                model.Session.Stage = Ready
+                && arms.Fault.IsNone
+                && (arms.Phase = ReadOnlyArms
+                    || arms.Phase = HoldingArms
+                    || arms.Phase = ReadyArmPlan)
+                && Stopwatch.GetElapsedTime(arms.CapturedAt).TotalMilliseconds < 500.
+                && (not robot.Enabled || robot.Parked)
+                && not robot.Armed
+                && robot.Fault.IsNone
+                && JellyMotion.isZero robot.Requested
+                ->
+                let request =
+                    { Id = Guid.NewGuid()
+                      TaskId = id
+                      Generation = arms.Generation
+                      Epoch = arms.Epoch
+                      ModelId = arms.ModelId
+                      Instruction = card.Instruction
+                      Endpoint = model.Policy.Endpoint
+                      Started = now () }
+
+                let updated =
+                    visualization (CapturingVisualization request) "Capturing views for visualization only…" model
+
+                { updated with
+                    Workspace =
+                        { updated.Workspace with
+                            Status = WorkspaceIdle
+                            Preview = None
+                            ActionChunk = None
+                            PreviewPlaying = false
+                            PreviewCompleted = false } },
+                [ CancelTaskRequests; CaptureVisualization request.Id ]
+            | _ -> visualizationFailure (visualizationUnavailable model) model
+        | VisualizationCaptured(id, result) ->
+            match work.Visualization with
+            | CapturingVisualization request when request.Id = id && visualizationCurrent request model ->
+                match result with
+                | Error error -> visualizationFailure error model
+                | Ok cameras ->
+                    use metadata = JsonDocument.Parse(PolicyClient.cameraMetadata cameras)
+
+                    visualization (ObservingVisualization(request, cameras)) "Reading the captured arm pose…" model,
+                    [ command
+                          request.Id
+                          "task_visualize_observe"
+                          {| request_id = string id
+                             cameras = metadata.RootElement.Clone() |} ]
+            | _ -> model, []
+        | VisualizationPredicted(id, result) ->
+            match work.Visualization with
+            | PredictingVisualization(request, observation) when request.Id = id && visualizationCurrent request model ->
+                match result with
+                | Error error ->
+                    visualizationFailure
+                        ("Motion inference failed. Check the fine-tuned model in Setup. " + error)
+                        model
+                | Ok(state, actions) ->
+                    let changed =
+                        { model with
+                            Workspace =
+                                { work with
+                                    ActionChunk =
+                                        Some
+                                            { RequestId = request.Id
+                                              ObservationId = observation
+                                              TaskId = request.TaskId
+                                              Generation = request.Generation
+                                              InputState = state
+                                              Actions = actions
+                                              GrippersMeasured = None } } }
+
+                    visualization (RenderingVisualization request) "Building display-only geometry…" changed,
+                    [ command
+                          request.Id
+                          "task_visualize_predict"
+                          {| request_id = string id
+                             observation_id = string observation
+                             actions = actions |} ]
+            | _ -> model, []
         | StartSingleTask id when not (active model) && work.Cards |> List.exists (fun c -> c.Id = id) ->
             beginTask false [ id ] model
         | PreviewContinuousTask id when
@@ -600,7 +847,24 @@ module TaskState =
                 | PredictingTask(id, _, _) when id = observationId ->
                     match result with
                     | Error error -> fail error model
-                    | Ok(_, actions) ->
+                    | Ok(state, actions) ->
+                        let model =
+                            { model with
+                                Workspace =
+                                    { work with
+                                        Preview = None
+                                        PreviewPlaying = false
+                                        PreviewCompleted = false
+                                        ActionChunk =
+                                            Some
+                                                { RequestId = run.Id
+                                                  ObservationId = observationId
+                                                  TaskId = run.TaskId
+                                                  Generation = run.Generation
+                                                  InputState = state
+                                                  Actions = actions
+                                                  GrippersMeasured = Some true } } }
+
                         let samples = seconds :: run.Latency |> List.truncate 20
                         let budget = max 1. (List.max samples * 1.25 + 1.)
 
@@ -670,8 +934,9 @@ module TaskState =
             | _ -> model, []
         | TaskWireReceived raw -> wire raw model
         | TaskCommandQueued(runId, operation, Error error) ->
-            match work.Run with
-            | Some run when run.Id = runId && operation <> "task_pulse" -> fail error model
+            match TaskWorkspace.visualizationRequest work.Visualization, work.Run with
+            | Some request, _ when request.Id = runId -> visualizationFailure error model
+            | _, Some run when run.Id = runId && operation <> "task_pulse" -> fail error model
             | _ -> model, []
         | TaskStorageFailed error ->
             { model with
@@ -679,9 +944,19 @@ module TaskState =
                     { work with
                         Notice = "History could not be saved: " + error } },
             []
+        | PlayTaskPreview when not work.ShowVisualization || (work.Compact && not work.ShowSimulation) -> model, []
         | PlayTaskPreview ->
-            match work.Run, work.Preview with
-            | Some run, Some plan when not work.PreviewPlaying ->
+            match work.Visualization, work.Run, work.Preview with
+            | VisualizationReady _, _, _ when not work.PreviewPlaying ->
+                { model with
+                    Workspace =
+                        { work with
+                            PreviewPlaying = true
+                            PreviewStarted = now ()
+                            PreviewPosition = 0.
+                            PreviewCompleted = false } },
+                []
+            | _, Some run, Some plan when not work.PreviewPlaying ->
                 let changed =
                     { model with
                         Workspace =
@@ -702,7 +977,17 @@ module TaskState =
                              digest = plan.Digest |} ]
                 | _ -> changed, []
             | _ -> model, []
-        | ScrubTaskPreview position ->
+        | PauseTaskPreviewAt position when Double.IsFinite position ->
+            { model with
+                Workspace =
+                    { work with
+                        PreviewPosition = Math.Clamp(position, 0., 1.)
+                        PreviewPlaying = false } },
+            []
+        | ScrubTaskPreview position when
+            Double.IsFinite position
+            && abs (Math.Clamp(position, 0., 1.) - work.PreviewPosition) > 0.000001
+            ->
             { model with
                 Workspace =
                     { work with
@@ -719,8 +1004,9 @@ module TaskState =
                         PreviewCompleted = false } },
             []
         | ExecuteTaskPreview ->
-            match work.Run with
-            | Some run ->
+            match work.Visualization, work.Run with
+            | VisualizationReady _, _ -> model, []
+            | _, Some run ->
                 match run.Motion with
                 | ReviewingMotion(plan, true) when work.PreviewCompleted ->
                     updateRun { run with Motion = RunningMotion plan } model,
@@ -733,19 +1019,55 @@ module TaskState =
                 | _ -> model, []
             | _ -> model, []
         | TaskClock timestamp ->
+            let model, visualizationEffects =
+                match TaskWorkspace.visualizationRequest work.Visualization with
+                | Some request when
+                    not (visualizationCurrent request model)
+                    || Stopwatch.GetElapsedTime(request.Started, timestamp).TotalSeconds > 70.
+                    ->
+                    visualizationFailure
+                        "Visualization expired or the robot state changed. Request a new preview."
+                        model
+                | _ -> model, []
+
             let model =
                 if
                     work.MeasuredAt > 0L
                     && Stopwatch.GetElapsedTime(work.MeasuredAt, timestamp).TotalMilliseconds > 500.
                 then
                     { model with
-                        Workspace = { work with MeasuredLinks = [] } }
+                        Workspace =
+                            { model.Workspace with
+                                MeasuredLinks = [] } }
                 else
                     model
 
             let model, previewEffects =
-                match work.Preview, work.Run with
-                | Some plan, Some run when work.PreviewPlaying ->
+                match model.Workspace.Visualization, work.Preview, work.Run with
+                | VisualizationReady preview, _, _ when
+                    work.PreviewPlaying
+                    && work.ShowVisualization
+                    && (not work.Compact || work.ShowSimulation)
+                    ->
+                    let position =
+                        min
+                            1.
+                            (Stopwatch.GetElapsedTime(work.PreviewStarted, timestamp).TotalSeconds
+                             * work.PreviewSpeed
+                             / preview.Duration)
+
+                    { model with
+                        Workspace =
+                            { model.Workspace with
+                                PreviewPosition = position
+                                PreviewPlaying = position < 1.
+                                PreviewCompleted = false } },
+                    []
+                | _, Some plan, Some run when
+                    work.PreviewPlaying
+                    && work.ShowVisualization
+                    && (not work.Compact || work.ShowSimulation)
+                    ->
                     let position =
                         min
                             1.
@@ -800,16 +1122,63 @@ module TaskState =
                     changed, previewEffects @ pulses @ effects
                 else
                     model, previewEffects @ pulses
-            | _ -> model, previewEffects
+            | _ -> model, visualizationEffects @ previewEffects
         | _ -> model, []
 
     let observeLegacy message (before: Model) (model: Model) =
+        let model =
+            { model with
+                Workspace =
+                    { model.Workspace with
+                        ActionChunk =
+                            model.Workspace.ActionChunk
+                            |> Option.filter (fun chunk ->
+                                model.Workspace.Cards |> List.exists (fun card -> card.Id = chunk.TaskId)
+                                && (model.Arms.Telemetry
+                                    |> Option.exists (fun arms -> arms.Generation = chunk.Generation))) } }
+
+        let model =
+            match message with
+            | Disconnect
+            | SelectRobotMode _
+            | ControlStopObserved WindowClosing
+            | SessionChanged(Disconnected _) ->
+                { model with
+                    Workspace =
+                        { model.Workspace with
+                            Visualization = NoVisualization
+                            ActionChunk = None
+                            PreviewPlaying = false } }
+            | _ -> model
+
+        let needsConnectionSetup =
+            match message with
+            | Connect -> model.Session.Stage = Offline && model.Error.IsSome
+            | ConnectRequestFinished(mode, Error _) ->
+                mode = model.Mode
+                && before.Session.Stage = Starting
+                && model.Session.Stage = Offline
+            | SessionChanged(Disconnected feedback) -> feedback.Error.IsSome || feedback.HostKey.IsSome
+            | _ -> false
+
+        let model =
+            if needsConnectionSetup then
+                { model with
+                    SettingsOpen = true
+                    Workspace =
+                        { model.Workspace with
+                            Page = SetupPage } }
+            else
+                model
+
         match message with
         | PolicyDataReceived raw ->
             use doc = JsonDocument.Parse raw
             let kind = text "kind" doc.RootElement
 
-            if kind.StartsWith("task_", StringComparison.Ordinal) then
+            if kind = "task_preparation" then
+                PreparationState.feedback raw model
+            elif kind.StartsWith("task_", StringComparison.Ordinal) then
                 update (TaskWireReceived raw) model
             else
                 model, []
@@ -933,8 +1302,21 @@ module TaskEffects =
             | Work action -> TaskState.update action updated
             | _ -> TaskState.observeLegacy message model updated
 
+        let next, preparationEffects = PreparationState.synchronize next
+        let effects = effects @ preparationEffects
+
         let perform =
             function
+            | PreparePositioningBase binding ->
+                Cmd.ofMsg (Work(Preparation(PreparationTransportFinished(runtime.PreparePositioning binding))))
+            | ArmPositioningBase binding ->
+                Cmd.ofMsg (Work(Preparation(PreparationTransportFinished(runtime.ArmPositioning binding))))
+            | ParkPositioningBase ->
+                Cmd.OfTask.perform runtime.ParkPositioningAsync () (fun result ->
+                    Work(Preparation(PositioningParked result)))
+            | StopPositioningBase ->
+                runtime.Stop()
+                Cmd.none
             | FreezeTaskTransports ->
                 runtime.Stop()
                 arms.Stop()
@@ -956,6 +1338,16 @@ module TaskEffects =
                     (fun () -> services.Capture(run, video.PolicyAccess, next.Simulation))
                     ()
                     (fun result -> Work(TaskCameraCaptured(run, request, result)))
+            | CaptureVisualization id ->
+                Cmd.OfTask.perform
+                    (fun () -> services.Capture(id, video.PolicyAccess, next.Simulation))
+                    ()
+                    (fun result -> Work(VisualizationCaptured(id, result)))
+            | InferVisualization(id, endpoint, instruction, observation, cameras) ->
+                Cmd.OfTask.perform
+                    (fun () -> services.Predict(id, endpoint, instruction, observation, cameras))
+                    ()
+                    (fun (_, result) -> Work(VisualizationPredicted(id, result)))
             | InferTask(run, observation, endpoint, instruction, state, cameras) ->
                 Cmd.OfTask.perform
                     (fun () -> services.Predict(run, endpoint, instruction, state, cameras))

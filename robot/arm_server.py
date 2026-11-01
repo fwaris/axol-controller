@@ -273,7 +273,7 @@ class PlanningSession:
                         args.append("--simulate")
                     launching = asyncio.create_task(asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                        limit=8*1024*1024, start_new_session=(os.name != "nt")))
+                        limit=32*1024*1024, start_new_session=(os.name != "nt")))
                     try:
                         self.process = await asyncio.shield(launching)
                     except asyncio.CancelledError:
@@ -283,7 +283,7 @@ class PlanningSession:
                 self.process.stdin.write(json.dumps(dict(request, request_id=identity), allow_nan=False).encode()+b"\n")
                 await asyncio.wait_for(self.process.stdin.drain(), 3)
                 raw = await asyncio.wait_for(self.process.stdout.readline(), 300)
-                if not raw.endswith(b"\n") or len(raw) > 8*1024*1024:
+                if not raw.endswith(b"\n") or len(raw) > (32 if request.get("action",{}).get("kind","").startswith("preparation_") else 8)*1024*1024:
                     raise ValueError("Planner result exceeded bounds or worker exited")
                 result = json.loads(raw)
                 if result.get("request_id") != identity:
@@ -306,6 +306,8 @@ class ArmController:
         self.state = State()
         self.operation = None  # at most one enabling/planning resource
         self.navigation_pose = None
+        from preparation import Preparation
+        self.preparation = Preparation(self)
         self.target = None     # latest target only, never a network trajectory queue
         self.last_tick = clock()
         self.closed = False
@@ -336,6 +338,8 @@ class ArmController:
         if self.state.generation is not None:
             raise ValueError("Another controller owns the arms")
         self.closed = False
+        from preparation import Preparation
+        self.preparation = Preparation(self)
         self.policy_initialized = False
         self.state = State(phase="connecting", generation=str(uuid.uuid4()), epoch=self.state.epoch + 1)
         try:
@@ -351,6 +355,7 @@ class ArmController:
             self.state = replace(self.state, phase="faulted", fault=str(error), reason=str(error))
 
     def stop(self, reason):
+        self.preparation.interrupt(reason)
         task_run = (self.tasks.run or {}).get("id")
         self.tasks.cancel()
         state = self.state
@@ -428,11 +433,13 @@ class ArmController:
                 if details:
                     reason += "; sensor boundary adjustments: " + details
                 self.state = replace(self.state, phase="ready", plan=plan, reason=reason)
+                if plan.get("preparation_profile"): self.preparation.planned(plan)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             if self.state.epoch == epoch:
                 self.state = replace(self.state, phase="holding", plan=None, reason=f"Plan rejected: {error}")
+                if action.get("kind","").startswith("preparation_"): self.preparation.failed(str(error))
 
     async def tick(self):
         now = self.clock()
@@ -478,10 +485,11 @@ class ArmController:
                     else:
                         finished = self.state.reset_finished
                 else:
-                    index = min(int((now-self.state.started)*RATE), len(plan["path"])-1)
+                    index = self.preparation.path_index(plan) if plan.get("preparation_profile") else min(int((now-self.state.started)*RATE), len(plan["path"])-1)
+                    if index is None:return
                     self.target = np.asarray(plan["path"][index])
-                    if plan.get("policy") and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(2):
-                        self.stop("Policy joint tracking error exceeds two degrees")
+                    if (plan.get("policy") or plan.get("preparation_profile")) and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(2):
+                        self.stop("Preparation joint tracking error exceeds two degrees" if plan.get("preparation_profile") else "Policy joint tracking error exceeds two degrees")
                         return
                     if plan.get("policy"):
                         self.backend.gripper_target = np.asarray(plan["path16"][index])[GRIP_SLOTS]
@@ -503,6 +511,7 @@ class ArmController:
                         self.state = replace(self.state, phase="holding", plan=None,
                                              baseline=tuple(plan["target"]) if plan.get("baseline") == "vr_settled_rest" else self.state.baseline,
                                              reason=f"Target reached; holding (max error {math.degrees(error):.2f}°)")
+                        if plan.get("preparation_profile"): self.preparation.completed(plan)
                     elif now-self.state.started > plan["duration"]+5:
                         self.stop("Target not reached within 2° tolerance; inspect measured error")
         if self.state.phase == 'navigation':
@@ -518,6 +527,7 @@ class ArmController:
             else:
                 self.backend.model.validate_measured(self.target)
             await self.backend.command(self.target)
+        self.preparation.publish()
         self.interlock.publish_snapshot('.navigation', {
             'phase': self.state.phase, 'arm_generation': self.state.generation,
             'pose_id': self.navigation_pose, 'enabled': self.backend.enabled,
@@ -538,7 +548,7 @@ class ArmController:
 
     def status(self):
         state = self.state
-        preview = ({key: value for key, value in state.plan.items() if key not in ("path","path16","links")}
+        preview = ({key: value for key, value in state.plan.items() if key not in ("path","path16","links","preparation_preview")}
                    if state.plan is not None else None)
         error = (float(np.max(np.abs(np.asarray(state.measured)-self.target)))
                  if state.measured and self.target is not None else 0)
@@ -570,8 +580,17 @@ class ArmController:
                 pass
             elif message.get("epoch") != self.state.epoch or type(message.get("epoch")) is not int:
                 raise ValueError(f"Expired motion epoch (received {message.get('epoch')!r}, current {self.state.epoch}); {self.state.reason}. Review and start a new plan")
+            elif isinstance(kind,str) and kind.startswith("task_preparation_"):
+                await self.preparation.handle(message)
+            elif self.state.phase == "positioning" and kind not in ("pulse",):
+                raise ValueError("Stop and park positioning before arm, gripper, lift, navigation or task commands")
+            elif self.preparation.active and ((kind in ("plan","navigation_hold") or (isinstance(kind,str) and kind.startswith("policy_"))) or (isinstance(kind,str) and kind.startswith("task_") and kind not in ("task_visualize_cancel","task_freeze","task_pause","task_capabilities"))):
+                raise ValueError("Complete or cancel preparation before other arm/task operations")
             elif isinstance(kind,str) and kind.startswith("task_"):
+                if kind=="task_begin":self.preparation.check_handoff(message)
                 await self.tasks.handle(message)
+                if kind=="task_begin" and self.preparation.stage=="complete":
+                    self.preparation.stage="idle";self.preparation.message="Task started explicitly from the verified recorded ready pose"
             elif self.tasks.run is not None and kind not in ("pulse",):
                 raise ValueError("Freeze the active task before manual control")
             elif self.policy_initialized and kind in ("navigation_hold","exit_navigation","enable"):
@@ -684,6 +703,8 @@ class ArmController:
                         raise ValueError("Start rejected: " + base_error)
                     if np.max(np.abs(np.asarray(self.state.measured)-plan["start"])) > math.radians(2):
                         raise ValueError("Arm moved since planning; plan again")
+                    if plan.get("preparation_profile"):
+                        raise ValueError("Use the explicitly reviewed preparation Start command")
                     if plan.get("policy"):
                         if not plan.get("previewed") or message.get("digest")!=plan["digest"] or message.get("scene_clear") is not True:
                             raise ValueError("Complete this simulator preview and confirm the live scene before Start")
@@ -710,12 +731,17 @@ class ArmController:
                 raise ValueError("Unsupported command")
         except Exception as failure:
             error = str(failure)
-            if message.get("kind")=="task_predict" and self.tasks.run is not None and self.state.phase=="moving":
+            if message.get("kind") in ("task_visualize_observe", "task_visualize_predict", "task_visualize_cancel"):
+                self.tasks.cancel_visualization()
+                self.policy_delivery=dict(kind="task_visualization_failed",request_id=message.get("request_id"),reason=error)
+            elif message.get("kind")=="task_predict" and self.tasks.run is not None and self.state.phase=="moving":
                 self.tasks.pause(f"Replacement rejected: {error}",failed=True)
             else:
                 self.stop(f"Command rejected: {error}")
         payload = self.policy_delivery
         self.policy_delivery = None
+        if payload is None:
+            payload = self.preparation.feedback()
         if payload is None:
             payload = self.tasks.feedback()
         plan=self.state.plan

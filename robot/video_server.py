@@ -20,9 +20,11 @@ LABELS = {"overhead": "Head / downward stereo", "left_arm": "Left wrist", "right
 MAX_JPEG = 512 * 1024
 MAX_HEADER = 8192
 MAX_WORKER_HEADER = 8 * 1024 * 1024
-PREVIEW_WIDTH = 480
+# Keep preview traffic small enough to coexist with timed controls over relays.
+# Policy snapshots use their separate native 960x600 PNG capture path.
+PREVIEW_WIDTH = 320
 PREVIEW_FPS = 5
-JPEG_QUALITY = 55
+JPEG_QUALITY = 40
 
 
 def camera_specs(settings):

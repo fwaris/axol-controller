@@ -29,6 +29,8 @@ Open **Setup**, enter the Tailscale host (`axol`), existing Linux **User ID**, a
 
 Click **Connect**. On first connection, the app refuses authentication until you verify and explicitly trust the displayed SHA256 SSH host fingerprint. A changed host key is also refused. You can verify the matching key on Axol with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` (or the matching host key file if another algorithm was selected). Then click **Trust this SSH host**, followed by **Connect** again.
 
+Connection, task and service feedback also appears in Avalonia notifications at the top right, visible across all tabs. Up to three recent notifications are displayed. Errors and warnings do not time out; click a notification to open its relevant page. Starting or completing a connection clears earlier notifications. Connection errors remain selectable in **Setup**, with **Copy errors** for sharing the complete details. Routine success and information notifications expire automatically.
+
 The app signs in, deploys bundled adapters and model resources to `~/.local/share/axol-controller`, establishes separate loopback SSH forwards, authenticates sudo through the SSH command's stdin, and starts the supervised session. Passwords are never passed in command-line arguments or environment variables. The supervisor discovers the installed SDK interpreter, checks watchdogs, Rust binary and existing settings, and refuses active operations or lockouts. It does not install or upgrade robot packages. **Connected · Disarmed** means the actual adapter handshake succeeded; connecting enables no motors. Real mode rejects simulator handshakes.
 
 Deployment verifies the installed files' SHA256 hashes on Axol and uploads only changed or incomplete files. Uploads use unique temporary names; the installed bundle is not replaced until every staged upload verifies, then each file is atomically renamed into place. A cancelled transfer therefore cannot truncate the installed planner. A first upload over a relayed Tailscale connection can take longer: deployment has its own five-minute budget and file progress, followed by the unchanged 60-second robot-startup and six-second live-handshake budgets. Motor freshness/watchdog limits are not extended. No binary is executed merely to verify or deploy it.
@@ -53,7 +55,7 @@ Recovery requires the inherited session lock to be free and no Jelly Rust contro
 
 Recovery does not require an E-Stop or power cycle. Fan noise is not a session indicator: Jetson performance and cooling settings can remain active while no operation is running. Use operation status and process ownership to diagnose a blocked connection; do not disable cooling or blindly delete the interrupted-session record.
 
-Normal control replies have a one-second transport timeout so camera/arm startup and Tailscale jitter do not immediately drop the session. This does not extend movement authority: the robot still stops/disarms after 150 ms without fresh input, and the sender keeps only one unacknowledged update. Shutdown sends the arm service one termination request and waits for verified cleanup; a failed arm exit or remaining core still blocks service restoration.
+Normal control replies have a one-second transport timeout so camera/arm startup and Tailscale jitter do not immediately drop the session. This does not extend movement authority: manual wheels stop/disarm after 500 ms without fresh input (navigation retains 150 ms). A bounded sender keeps fresh inputs flowing independently of reply latency. Shutdown sends the arm service one termination request and waits for verified cleanup; a failed arm exit or remaining core still blocks service restoration.
 
 ## Driving
 
@@ -63,7 +65,7 @@ Release movement keys to request zero. **Space** or **Stop / Disarm** revokes mo
 
 Initial settings: wheel max 5 rad/s, translation magnitude <=0.2 normalized, yaw <=0.2 normalized, turn scale 0.5. Existing parking gains and slew are retained; axis snap and yaw hold are disabled for first calibration. Lift is disabled; arm control requires a separate explicit Enable Arms action. Requests are **normalized demands**, not m/s or rad/s body motion, odometry, or verified position. The displayed parking/fault flags are SDK reports.
 
-The UI captures input every 20 ms. The F# worker sends only fresh captures (100 ms maximum age), keeps one request in flight and no motion backlog, and disconnects after a one-second non-arm response timeout. The adapter independently expires motion after 150 ms, checks expiry before renewing, and invalidates old arm epochs. Its loop runs at 50 Hz, with SDK command timeout 200 ms and CAN timeout 200 ms. Zero commands use the configured slew; these timeouts are not a guaranteed physical stopping distance. Stop/disarm retains parking hold; adapter shutdown disables wheels.
+The UI captures input every 20 ms. The F# worker sends only fresh captures (100 ms maximum age), keeps at most 32 requests in flight with expiring input deadlines, and disconnects after a one-second non-arm response timeout. The adapter independently expires manual wheel motion after 500 ms (navigation after 150 ms), checks expiry before renewing, and invalidates old arm epochs. Its loop runs at 50 Hz, with SDK command timeout 200 ms and CAN timeout 200 ms. Zero commands use the configured slew; these timeouts are not a guaranteed physical stopping distance. Stop/disarm retains parking hold; adapter shutdown disables wheels.
 
 ## Camera previews
 
@@ -122,6 +124,7 @@ Python 3.12+ is needed only for the simulator and adapter tests on a development
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r robot\requirements-tests.txt
 .\scripts\Start-Controller.ps1 -Simulation
+dotnet test Axol.slnx -c Debug
 dotnet test Axol.slnx -c Release
 .\.venv\Scripts\python.exe -m unittest discover -s robot\tests -v
 dotnet tool restore
@@ -129,6 +132,8 @@ dotnet fantomas src tests --check
 ```
 
 Client integration tests start isolated simulators and an SSH test server on ephemeral loopback ports. Set `AXOL_TEST_PYTHON` to use another interpreter with the test dependencies installed. These fixtures never import the Axol SDK or access hardware. The simulator launcher explicitly selects SIMULATION mode, displayed before Connect.
+
+Run both Debug and Release suites: VS Code Solution Explorer uses Debug by default, and its connection handshakes must work with unoptimized F# task continuations as well as Release code.
 
 ## Hardware acceptance and later work
 

@@ -9,10 +9,16 @@ type RobotReply =
       Sequence: int64
       Accepted: bool
       Error: string option
+      ServerTime: float option
       Status: RobotStatus }
 
 module Protocol =
-    let encode (status: RobotStatus) (sequence: int64) (command: ControlCommand) : byte array =
+    let private encodeWithDeadline
+        deadline
+        (status: RobotStatus)
+        (sequence: int64)
+        (command: ControlCommand)
+        : byte array =
         use stream = new MemoryStream()
         use writer = new Utf8JsonWriter(stream)
         writer.WriteStartObject()
@@ -21,7 +27,36 @@ module Protocol =
         writer.WriteNumber("sequence", sequence)
         writer.WriteNumber("epoch", status.Epoch)
 
+        let positioning (binding: PositioningBinding) =
+            writer.WriteString("plan_id", string binding.PlanId)
+            writer.WriteString("token", string binding.Token)
+            writer.WriteString("arm_generation", string binding.ArmGeneration)
+            writer.WriteNumber("arm_epoch", binding.ArmEpoch)
+            writer.WriteString("model_id", binding.ModelId)
+            writer.WriteString("pose_digest", binding.PoseDigest)
+
+        let sample (kind: string) (scale: float) (input: InputSnapshot) =
+            deadline
+            |> Option.iter (fun (value: float) -> writer.WriteNumber("input_deadline", value))
+
+            let motion = InputSnapshot.motion input
+            writer.WriteString("kind", kind)
+            writer.WriteBoolean("deadman", input.CanDrive && Set.contains DriveKey.Deadman input.Keys)
+            writer.WriteNumber("forward", scale * motion.Forward)
+            writer.WriteNumber("left", scale * motion.Left)
+            writer.WriteNumber("counterclockwise", scale * motion.Counterclockwise)
+
         match command with
+        | ControlCommand.PositioningPrepare binding ->
+            writer.WriteString("kind", "positioning_prepare")
+            positioning binding
+        | ControlCommand.PositioningArm binding ->
+            writer.WriteString("kind", "positioning_arm")
+            writer.WriteBoolean("neutral", true)
+            positioning binding
+        | ControlCommand.PositioningSample(binding, input) ->
+            positioning binding
+            sample "positioning_sample" 0.25 input
         | ControlCommand.Arm ->
             writer.WriteString("kind", "arm")
             writer.WriteBoolean("neutral", true)
@@ -75,6 +110,9 @@ module Protocol =
             )
         | ControlCommand.Status -> writer.WriteString("kind", "status")
         | ControlCommand.Sample input ->
+            deadline
+            |> Option.iter (fun (value: float) -> writer.WriteNumber("input_deadline", value))
+
             let motion = InputSnapshot.motion input
             writer.WriteString("kind", "sample")
             writer.WriteBoolean("deadman", input.CanDrive && Set.contains DriveKey.Deadman input.Keys)
@@ -85,6 +123,20 @@ module Protocol =
         writer.WriteEndObject()
         writer.Flush()
         stream.ToArray()
+
+    let encode (status: RobotStatus) (sequence: int64) (command: ControlCommand) : byte array =
+        encodeWithDeadline None status sequence command
+
+    let encodeTimedSample
+        (deadline: float)
+        (status: RobotStatus)
+        (sequence: int64)
+        (input: InputSnapshot)
+        : byte array =
+        encodeWithDeadline (Some deadline) status sequence (ControlCommand.Sample input)
+
+    let encodeTimedPositioningSample deadline status sequence binding input =
+        encodeWithDeadline (Some deadline) status sequence (ControlCommand.PositioningSample(binding, input))
 
     let decode (bytes: byte array) : Result<RobotReply, string> =
         try
@@ -104,7 +156,18 @@ module Protocol =
                 else
                     Some(text element name)
 
-            let status = root.GetProperty "status"
+            let serverTime =
+                match root.TryGetProperty "server_time" with
+                | true, value ->
+                    let seconds = value.GetDouble()
+
+                    if not (Double.IsFinite seconds) || seconds < 0. then
+                        raise (FormatException "Invalid robot clock")
+
+                    Some seconds
+                | _ -> None
+
+            let status = root.GetProperty("status")
             let requested = status.GetProperty "requested"
 
             let number name =
@@ -123,6 +186,7 @@ module Protocol =
                   Sequence = root.GetProperty("sequence").GetInt64()
                   Accepted = root.GetProperty("ok").GetBoolean()
                   Error = optionalText root "error"
+                  ServerTime = serverTime
                   Status =
                     { Generation = Guid.Parse(text status "generation")
                       Epoch = status.GetProperty("epoch").GetInt64()

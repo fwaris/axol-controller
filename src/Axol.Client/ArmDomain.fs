@@ -132,6 +132,7 @@ type ArmPhase =
     | EnablingArms
     | HoldingArms
     | NavigationHoldingArms
+    | PositioningHoldingArms
     | PlanningArms
     | ReadyArmPlan
     | MovingArms

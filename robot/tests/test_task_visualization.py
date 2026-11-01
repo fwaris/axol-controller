@@ -1,0 +1,178 @@
+import asyncio
+import copy
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from adapter import Controller, Simulator
+from arm_interlock import Interlock
+from arm_planner import Model, plan
+from arm_server import ArmController, SimulatedArms
+from policy_trial import native
+
+
+class VisualizationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.now = 100.
+        self.interlock = Interlock(Path(self.directory.name) / "session", clock=lambda: self.now)
+        base = Controller(Simulator(), clock=lambda: self.now)
+        base.interlock = self.interlock
+        base.tick()
+        self.backend = SimulatedArms()
+        self.controller = ArmController(self.backend, self.interlock, clock=lambda: self.now)
+        await self.controller.claim()
+        await self.controller.read_state()
+        self.sequence = 0
+        self.request = str(uuid.uuid4())
+        self.cameras = []
+        for slot in ("overhead", "left_arm", "right_arm"):
+            self.interlock.publish_snapshot(".camera-" + slot, dict(
+                live=True, seen=self.now, source_id=slot, history=[dict(sequence=1, seen=self.now)]))
+            self.cameras.append(dict(slot=slot, source_id=slot, sequence=1))
+
+    async def asyncTearDown(self):
+        await self.controller.release()
+        self.directory.cleanup()
+
+    async def send(self, kind, **fields):
+        self.sequence += 1
+        return await self.controller.handle(dict(
+            version=1, generation=self.controller.state.generation, epoch=self.controller.state.epoch,
+            sequence=self.sequence, kind=kind, can_move=False, age_ms=999,
+            request_id=self.request, **fields))
+
+    async def observe(self):
+        reply = await self.send("task_visualize_observe", cameras=self.cameras)
+        self.assertTrue(reply["ok"], reply["error"])
+        return reply["policy"]["observation"]
+
+    def actions(self, observation):
+        start = np.array(observation["state"])
+        end = start.copy()
+        end[0] += .02
+        return np.linspace(start, end, 33)[1:].tolist()
+
+    async def test_visualization_uses_readonly_arms_without_table_or_motion_authority(self):
+        before = self.backend.q.copy()
+        observation = await self.observe()
+        reply = await self.send("task_visualize_predict", observation_id=observation["id"], actions=self.actions(observation))
+        self.assertTrue(reply["ok"], reply["error"])
+        await self.controller.tasks.visualization_job
+        event = self.controller.policy_delivery
+        self.assertEqual("task_visualization_ready", event["kind"])
+        self.assertTrue(event["preview"]["visualization_only"])
+        self.assertEqual(33, len(event["preview"]["links"]))
+        self.assertEqual("readonly", self.controller.state.phase)
+        self.assertFalse(self.backend.enabled)
+        self.assertFalse(self.controller.policy_initialized)
+        self.assertIsNone(self.controller.state.plan)
+        self.assertIsNone(self.controller.tasks.run)
+        np.testing.assert_array_equal(before, self.backend.q)
+        for key in ("id", "digest", "path", "path16", "workspace"):
+            self.assertNotIn(key, event["preview"])
+        result = await self.send("task_execute", run_id=self.request, plan_id=self.request, digest="a" * 64)
+        self.assertFalse(result["ok"])
+        self.assertFalse(self.backend.enabled)
+
+    async def test_stop_cancels_visualization_and_late_prediction(self):
+        observation = await self.observe()
+        await self.send("stop")
+        reply = await self.send("task_visualize_predict", observation_id=observation["id"], actions=self.actions(observation))
+        self.assertFalse(reply["ok"])
+        self.assertIsNone(self.controller.state.plan)
+        self.assertFalse(self.backend.enabled)
+
+    async def test_missing_or_stale_cameras_never_enable_or_change_epoch(self):
+        epoch = self.controller.state.epoch
+        self.now += 1
+        reply = await self.send("task_visualize_observe", cameras=self.cameras)
+        self.assertFalse(reply["ok"])
+        self.assertEqual(epoch, self.controller.state.epoch)
+        self.assertFalse(self.backend.enabled)
+        self.assertIsNone(self.controller.tasks.run)
+
+    async def test_transferred_display_snapshot_does_not_relax_execution_freshness(self):
+        captured = self.now
+        self.now += 1.
+        base = Controller(Simulator(), clock=lambda: self.now)
+        base.interlock = self.interlock
+        base.tick()
+        for camera in self.cameras:
+            self.interlock.publish_snapshot(".camera-"+camera["slot"], dict(
+                live=True,seen=self.now,source_id=camera["source_id"],
+                history=[dict(sequence=1,seen=captured),dict(sequence=2,seen=self.now)]))
+        await self.controller.read_state()
+        with self.assertRaisesRegex(ValueError, "Frozen policy camera frame expired"):
+            self.controller.check_policy_cameras(self.cameras)
+        observation = await self.observe()
+        self.assertEqual(captured, observation["seen"])
+        self.assertFalse(self.backend.enabled)
+        self.assertIsNone(self.controller.tasks.run)
+
+    async def test_display_geometry_cannot_replace_required_execution_workspace(self):
+        observation = await self.observe()
+        value = dict(start=list(self.backend.q), action=dict(
+            kind="task_visualization", state=observation["state"], actions=self.actions(observation)))
+        preview = plan(value, True)
+        self.assertEqual(18, len(preview["links"][0]))
+        for kind in ("task_policy", "task_return"):
+            executable = copy.deepcopy(value)
+            executable["action"]["kind"] = kind
+            with self.assertRaises((ValueError, KeyError)):
+                plan(executable, True)
+
+    async def test_display_can_illustrate_out_of_range_grippers_without_certifying_targets(self):
+        observation = await self.observe()
+        actions = self.actions(observation)
+        actions[-1][7] = 1.01
+        value = dict(start=list(self.backend.q), action=dict(
+            kind="task_visualization", state=observation["state"], actions=actions))
+        result = plan(value, True)
+        self.assertTrue(result["visualization_only"])
+        self.assertNotIn("path16", result)
+        from policy_trial import validate_native
+        with self.assertRaisesRegex(ValueError, "Grippers"):
+            validate_native(self.backend.model, actions[-1])
+        actions[-1][0] = float("nan")
+        with self.assertRaisesRegex(ValueError, "finite"):
+            plan(value, True)
+
+
+
+class VisualizationSideIdentityTests(unittest.TestCase):
+    # Model-only crossed-hand pose; never submitted to any robot controller.
+    crossed_pose = (2.9585518, -.044209, -.5140381, 1.9298017, -1.5970572,
+                    -.8267003, 1.1823764, -1.7843624, 2.9014273, -1.5692977,
+                    -1.3598721, -1.4792257, .7147999, .5399977)
+
+    def test_crossed_pose_places_hands_on_opposite_sides_without_swapping_shoulders(self):
+        model = Model()
+        q = np.asarray(self.crossed_pose)
+        frames = model.transforms(q)
+        left, right = model.tips(q)
+        left_root, right_root = (frames[side + "_s2"][:3, 3] for side in ("left", "right"))
+        self.assertLess(np.dot(left - right, left_root - right_root), 0.)
+
+    def test_named_arm_identity_survives_starting_pose_and_unilateral_motion(self):
+        model = Model()
+        zero = model.transforms(np.zeros(14))
+        roots = np.array([zero[side + "_s2"][:3, 3] for side in ("left", "right")])
+        for q in (np.zeros(14), np.asarray(self.crossed_pose)):
+            for channel, moving, stationary in ((0, slice(0, 9), slice(9, 18)),
+                                                (8, slice(9, 18), slice(0, 9))):
+                with self.subTest(channel=channel, crossed=bool(np.any(q))):
+                    start = native(q, [1., 1.])
+                    actions = np.tile(start, (32, 1))
+                    actions[:, channel] += np.linspace(.01, .2, 32)
+                    result = plan(dict(start=q.tolist(), action=dict(
+                        kind="task_visualization", state=start.tolist(), actions=actions.tolist())), True)
+                    geometry = np.asarray(result["links"])
+                    np.testing.assert_allclose(geometry[:, [0, 9]], np.tile(roots, (33, 1, 1)), atol=1e-12)
+                    np.testing.assert_allclose(geometry[-1, stationary], geometry[0, stationary], atol=1e-12)
+                    self.assertGreater(np.linalg.norm(geometry[-1, moving] - geometry[0, moving]), 1e-4)

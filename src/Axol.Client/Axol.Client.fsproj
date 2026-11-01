@@ -6,7 +6,8 @@
     <Compile Include="ConnectionSettings.fs" />
     <Compile Include="PolicyDomain.fs" />
     <Compile Include="ArmDomain.fs" />
-    <Compile Include="TaskWorkspace.fs" />
+    <Compile Include="Preparation.fs" />
+    <Compile Include="TaskWorkspace.fs" /><Compile Include="TrainingReadyPose.fs" />
     <Compile Include="ArmProtocol.fs" />
     <Compile Include="ArmWorkspace.fs" />
     <Compile Include="ArmChat.fs" />
@@ -25,6 +26,11 @@
     <ProjectReference Include="../Axol.MathNetPlanner/Axol.MathNetPlanner.fsproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Assets/training-ready-pose.json" LogicalName="Axol.Client.TrainingReadyPose.json" />
+    <EmbeddedResource Include="../../robot/preparation_kinematics.py" LogicalName="Axol.Robot.preparation_kinematics.py" />
+    <EmbeddedResource Include="../../robot/preparation.py" LogicalName="Axol.Robot.preparation.py" />
+    <EmbeddedResource Include="../../robot/preparation_planner.py" LogicalName="Axol.Robot.preparation_planner.py" />
+    <EmbeddedResource Include="../../robot/preparation_geometry.json" LogicalName="Axol.Robot.preparation_geometry.json" />
     <EmbeddedResource Include="../../robot/adapter.py" LogicalName="Axol.Robot.adapter.py" />
     <EmbeddedResource Include="../../robot/session.py" LogicalName="Axol.Robot.session.py" />
     <EmbeddedResource Include="../../robot/video_server.py" LogicalName="Axol.Robot.video_server.py" />
@@ -32,6 +38,7 @@
     <EmbeddedResource Include="../../robot/arm_server.py" LogicalName="Axol.Robot.arm_server.py" />
     <EmbeddedResource Include="../../robot/policy_trial.py" LogicalName="Axol.Robot.policy_trial.py" />
     <EmbeddedResource Include="../../robot/task_planner.py" LogicalName="Axol.Robot.task_planner.py" />
+    <EmbeddedResource Include="../../robot/task_visualization.py" LogicalName="Axol.Robot.task_visualization.py" />
     <EmbeddedResource Include="../../robot/task_executor.py" LogicalName="Axol.Robot.task_executor.py" />
     <EmbeddedResource Include="../../robot/arm_planner.py" LogicalName="Axol.Robot.arm_planner.py" />
     <EmbeddedResource Include="../../robot/axol_arms.urdf" LogicalName="Axol.Robot.axol_arms.urdf" />

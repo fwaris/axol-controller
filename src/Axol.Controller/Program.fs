@@ -6,6 +6,7 @@ open System.Runtime.InteropServices
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Controls.ApplicationLifetimes
+open Avalonia.Controls.Notifications
 open Avalonia.FuncUI.Elmish
 open Avalonia.FuncUI.Hosts
 open Avalonia.Input
@@ -46,7 +47,17 @@ type MainWindow
         ?taskWorkspacePath: string
     ) as this =
     inherit HostWindow()
-    let runtime = new ControllerRuntime()
+
+    let runtime =
+        new ControllerRuntime(
+            diagnosticPath =
+                IO.Path.Combine(
+                    Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData,
+                    "Axol.Controller",
+                    "wheel-fault.log"
+                )
+        )
+
     let repository = defaultArg settingsRepository (SettingsRepository.Default())
     let video = VideoRuntime()
     let arms = ArmRuntime()
@@ -62,6 +73,8 @@ type MainWindow
 
     let cameraView =
         Border(Child = cameras, Background = Avalonia.Media.SolidColorBrush(Avalonia.Media.Color.Parse "#0B111B"))
+
+    let observationPanel = ObservationPanel(cameraView, motionCanvas)
 
     let simulationMode = Environment.GetEnvironmentVariable "AXOL_MODE" = "simulation"
 
@@ -89,6 +102,49 @@ type MainWindow
     let mutable closeApproved = false
     let mutable controlUiAt = 0L
     let mutable publishedControls: (RuntimeSnapshot * ArmSnapshot) option = None
+
+    let notifications =
+        WindowNotificationManager(
+            this,
+            Position = NotificationPosition.TopRight,
+            MaxItems = 3,
+            Margin = Thickness(12., 88., 12., 12.)
+        )
+
+    let notify clear items : Cmd<Msg> =
+        if not clear && List.isEmpty items then
+            Cmd.none
+        else
+            Cmd.ofEffect (fun send ->
+                Dispatcher.UIThread.Post(
+                    Action(fun () ->
+                        if clear then
+                            notifications.CloseAll()
+
+                        for item in items do
+                            let value, kind, expiration =
+                                match item with
+                                | ErrorNotification value -> value, NotificationType.Error, TimeSpan.Zero
+                                | WarningNotification value -> value, NotificationType.Warning, TimeSpan.Zero
+                                | InformationNotification value ->
+                                    value, NotificationType.Information, TimeSpan.FromSeconds 7.
+                                | SuccessNotification value ->
+                                    value, NotificationType.Success, TimeSpan.FromSeconds 7.
+
+                            notifications.Show(
+                                Notification(
+                                    value.Title,
+                                    value.Message,
+                                    kind,
+                                    expiration,
+                                    onClick =
+                                        Action(fun () ->
+                                            value.Page |> Option.iter (SelectWorkspacePage >> Work >> send))
+                                )
+                                :> INotification
+                            )),
+                    DispatcherPriority.Loaded
+                ))
 
     let context () =
         let editing =
@@ -126,7 +182,16 @@ type MainWindow
             armState.Telemetry
             |> Option.exists (fun arm -> arm.Phase = NavigationHoldingArms)
 
-        let allowed = active && not armState.ModeActive && taskWorkspace.Page = ManualPage
+        let positioningHold =
+            armState.Telemetry
+            |> Option.exists (fun arm -> arm.Phase = PositioningHoldingArms)
+
+        let allowed =
+            active
+            && ((not armState.ModeActive && taskWorkspace.Page = ManualPage)
+                || (positioningHold
+                    && taskWorkspace.Page = TasksPage
+                    && (Preparation.binding taskWorkspace.Preparation).IsSome))
 
         if not allowed then
             pressed <- Set.empty
@@ -289,6 +354,13 @@ type MainWindow
                 | Work(StartTaskFlow | StartSingleTask _ | PreviewContinuousTask _ | ResumeTask | ExecuteTaskPreview | ReturnToStart) ->
                     capture ()
                     send message
+                | Work(Preparation(ArmPositioningWheels | StartPreparationPlan | EnterPositioningHold)) when
+                    not (driveKeysReleased ())
+                    ->
+                    send (InputRejected "Release all drive keys before preparation Start or positioning Arm.")
+                | Work(Preparation(ArmPositioningWheels | StartPreparationPlan | EnterPositioningHold)) ->
+                    capture ()
+                    send message
                 | Arm when not (driveKeysReleased ()) ->
                     send (InputRejected "Release all drive keys, Shift, and Space before arming.")
                 | Arm ->
@@ -316,9 +388,37 @@ type MainWindow
 
             dispatch <- Some handle
             taskWorkspace <- model.Workspace
-            motionCanvas.Update(model.Workspace.Preview, model.Workspace.PreviewPosition, model.Workspace.MeasuredLinks)
+
+            match model.Workspace.Preparation.Plan, model.Workspace.Visualization with
+            | Some plan, VisualizationReady value when obj.ReferenceEquals(plan.Links, value.Links) ->
+                motionCanvas.UpdatePreparation(plan, model.Workspace.PreviewPosition, model.Workspace.MeasuredLinks)
+            | _, VisualizationReady value ->
+                motionCanvas.UpdateVisualization(value, model.Workspace.PreviewPosition, model.Workspace.MeasuredLinks)
+            | _ ->
+                motionCanvas.Update(
+                    model.Workspace.Preview,
+                    model.Workspace.PreviewPosition,
+                    model.Workspace.MeasuredLinks
+                )
+
+            let duration =
+                match model.Workspace.Visualization with
+                | VisualizationReady value -> value.Duration
+                | _ -> model.Workspace.Preview |> Option.map _.Duration |> Option.defaultValue 0.
+
+            motionCanvas.SetPlayback(
+                model.Workspace.PreviewPlaying
+                && model.Workspace.ShowVisualization
+                && (model.Workspace.ShowSimulation || not model.Workspace.Compact),
+                model.Workspace.PreviewStarted,
+                model.Workspace.PreviewSpeed,
+                duration,
+                model.Workspace.PreviewPosition
+            )
+
             cameras.ShowSelection model.Navigation.Target
-            WorkspaceView.view model handle cameraView motionCanvas
+            observationPanel.Update(model, handle)
+            WorkspaceView.view model handle observationPanel
 
         let initialize () =
             let model, cmd = ControllerEffects.initialize repository simulationMode ()
@@ -337,7 +437,9 @@ type MainWindow
 
                 { model with
                     ArmWorkspace = saved
-                    Workspace = tasks
+                    Workspace =
+                        { tasks with
+                            Page = if model.SettingsOpen then SetupPage else tasks.Page }
                     Policy = policy },
                 cmd
             with error ->
@@ -359,15 +461,30 @@ type MainWindow
             }
             :> Threading.Tasks.Task
 
-        Program.mkProgram
-            initialize
-            (TaskEffects.update
+        let update =
+            TaskEffects.update
                 taskStorage
                 taskServices
                 runtime
                 arms
                 video
-                (ControllerEffects.update runtime connection repository video arms workspace chat copyText))
+                (ControllerEffects.update runtime connection repository video arms workspace chat copyText)
+
+        Program.mkProgram
+            (fun () ->
+                let model, commands = initialize ()
+                model, Cmd.batch [ commands; notify false (ControllerNotifications.initial model) ])
+            (fun message before ->
+                let after, commands = update message before
+
+                let clear =
+                    after.Session.Stage <> before.Session.Stage
+                    && (after.Session.Stage = Starting || after.Session.Stage = Ready)
+
+                after,
+                Cmd.batch
+                    [ commands
+                      notify clear (ControllerNotifications.transition message before after) ])
             view
         |> Program.withHost this
         |> Program.runWithDispatch

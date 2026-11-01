@@ -138,6 +138,21 @@ module ArmView =
                                     dispatch
                                 button "Set VR baseline / Plan only" canPlanPose PlanSdkRestPose dispatch
                                 button "Stop / Hold Arms" (telemetry |> Option.exists _.Enabled) Stop dispatch ] ]
+                    label "TRAINING READY POSE"
+                    button
+                        "Preview training ready pose"
+                        (model.Workspace.Run.IsNone && model.Workspace.Status <> WorkspaceActive)
+                        (Work PreviewTrainingReadyPose)
+                        dispatch
+                    button
+                        "Plan training ready pose"
+                        (canPlanPose
+                         && (telemetry
+                             |> Option.exists (fun arms -> arms.ModelId = TrainingReadyPose.reference.ModelId)))
+                        PlanTrainingReadyPose
+                        dispatch
+                    label
+                        "Recorded arms-raised working posture. Plan both arms, review, then Start reviewed plan. Grippers stay unchanged. Check the tabletop and camera view on this setup."
                     match telemetry with
                     | Some value ->
                         label

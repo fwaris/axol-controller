@@ -56,17 +56,93 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_invalidates_old_epoch_before_delayed_renewal(self):
         await self.arm_and_move()
         old_epoch = self.core.epoch
-        self.now += .151
+        self.now += .501
         reply = await self.send("sample", epoch=old_epoch, deadman=True, forward=.2, left=0, counterclockwise=0)
         self.assertFalse(reply["ok"])
         self.assertFalse(self.core.armed)
         self.assertEqual(Motion(), self.driver.requested)
 
+    async def test_manual_input_tolerates_400ms_and_stops_at_500ms(self):
+        await self.arm_and_move()
+        started = self.now
+        self.now = started+.400
+        self.core.tick()
+        self.assertTrue(self.core.armed)
+        self.assertEqual(Motion(.2, 0, 0), self.driver.requested)
+        self.now = started+.499
+        self.core.tick()
+        self.assertTrue(self.core.armed)
+        epoch = self.core.epoch
+        self.now = started+.500
+        self.core.tick()
+        self.assertFalse(self.core.armed)
+        self.assertEqual(Motion(), self.driver.requested)
+        self.assertNotEqual(epoch, self.core.epoch)
+        reply = await self.send('sample', epoch=epoch, deadman=True,
+                                forward=.2, left=0, counterclockwise=0)
+        self.assertFalse(reply['ok'])
+        self.assertFalse(self.core.armed)
+
+    async def test_manual_sample_accepts_a_500ms_deadline(self):
+        await self.send('arm', neutral=True)
+        reply = await self.send('sample', input_deadline=self.now+.500, deadman=False,
+                                forward=0, left=0, counterclockwise=0)
+        self.assertTrue(reply['ok'], reply)
+        self.now += .400
+        self.core.tick()
+        self.assertTrue(self.core.armed)
+
+    async def test_queued_expired_input_cannot_renew_or_restart_motion(self):
+        await self.arm_and_move()
+        queued_deadline = self.now + .100
+        self.now += .110  # The 500 ms receipt watchdog alone has not expired yet.
+        reply = await self.send('sample', input_deadline=queued_deadline, deadman=True,
+                                forward=.2, left=0, counterclockwise=0)
+        self.assertFalse(reply['ok'])
+        self.assertIn('Input deadline expired', reply['error'])
+        self.assertFalse(self.core.armed)
+        self.assertEqual(Motion(), self.driver.requested)
+        # A subsequent held input with the current epoch cannot grant authority.
+        reply = await self.send('sample', input_deadline=self.now+.100, deadman=True,
+                                forward=.2, left=0, counterclockwise=0)
+        self.assertFalse(reply['ok'])
+        self.assertFalse(self.core.armed)
+        self.assertEqual(Motion(), self.driver.requested)
+
+    async def test_timed_input_expires_before_receipt_watchdog(self):
+        await self.send('arm', neutral=True)
+        reply = await self.send('sample', input_deadline=self.now+.075, deadman=True,
+                                forward=.2, left=0, counterclockwise=0)
+        self.assertTrue(reply['ok'])
+        self.assertEqual(Motion(.2, 0, 0), self.core.motion)
+        self.now += .076
+        self.core.tick()
+        self.assertFalse(self.core.armed)
+        self.assertEqual(Motion(), self.driver.requested)
+
+    async def test_input_deadline_cannot_extend_the_500ms_watchdog(self):
+        for deadline in (self.now+.501, True, float('inf'), float('nan'), 'tomorrow'):
+            with self.subTest(deadline=deadline):
+                await self.send('arm', neutral=True)
+                reply = await self.send('sample', input_deadline=deadline, deadman=True,
+                                        forward=.2, left=0, counterclockwise=0)
+                self.assertFalse(reply['ok'])
+                self.assertFalse(self.core.armed)
+                self.assertEqual(Motion(), self.driver.requested)
+
+    async def test_reply_clock_is_monotonic_and_does_not_renew_authority(self):
+        await self.arm_and_move()
+        self.now += .501
+        reply = await self.send('status')
+        self.assertLessEqual(reply['server_time'], self.now)
+        self.assertGreaterEqual(reply['server_time'], self.now-.020)
+        self.assertFalse(reply['status']['armed'])
+
     async def test_status_does_not_renew_motion(self):
         await self.arm_and_move()
-        self.now += .1
+        self.now += .4
         await self.send("status")
-        self.now += .051
+        self.now += .101
         self.core.tick()
         self.assertFalse(self.core.armed)
         self.assertTrue(self.driver.parked)

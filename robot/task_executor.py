@@ -21,14 +21,26 @@ class TaskExecutor:
         self.review_started=None
         self.reviewed=False
         self.pose_history=deque(maxlen=240)
+        # Read-only image transfer can outlast an execution frame's 500 ms
+        # deadline. Retain bounded history separately; execution stays unchanged.
+        self.visualization_pose_history=deque(maxlen=2400)
         self.planning_latency=1.
         self.last_camera_check=0.
         self.braking=False
+        self.visualization=None
+        self.visualization_job=None
 
     def event(self, kind, **values):
         self.owner.policy_delivery=dict(kind="task_"+kind,run_id=(self.run or {}).get("id"),**values)
 
+    def cancel_visualization(self):
+        self.visualization=None
+        if self.visualization_job is not None and not self.visualization_job.done():
+            self.visualization_job.cancel()
+        self.visualization_job=None
+
     def cancel(self):
+        self.cancel_visualization()
         self.run=None; self.pending=None; self.observation=None; self.review_started=None;self.reviewed=False
         self.braking=False
         operation=self.owner.operation
@@ -39,7 +51,9 @@ class TaskExecutor:
 
     def record(self):
         c=self.owner
-        self.pose_history.append((c.state.seen,native(np.asarray(c.state.measured),c.backend.grippers).copy()))
+        sample=(c.state.seen,native(np.asarray(c.state.measured),c.backend.grippers).copy())
+        self.pose_history.append(sample)
+        self.visualization_pose_history.append(sample)
 
     def require_ready(self):
         c=self.owner
@@ -57,6 +71,9 @@ class TaskExecutor:
 
     async def handle(self,message):
         c=self.owner;kind=message["kind"];now=c.clock()
+        if kind in ("task_visualize_observe", "task_visualize_predict", "task_visualize_cancel"):
+            await self.handle_visualization(message)
+            return
         age=message.get("age_ms")
         fresh=type(age) in (int,float) and math.isfinite(age) and 0<=age<=100 and message.get("can_move") is True
         if fresh: c.state=replace(c.state,last_authority=now)
@@ -168,6 +185,92 @@ class TaskExecutor:
         elif kind=="task_pause":
             self.pause("Paused; fresh observation required to resume")
         else: raise ValueError("Unsupported task command")
+
+    def require_visualization(self):
+        c=self.owner
+        if self.run is not None or c.state.phase not in ("readonly", "holding", "ready"):
+            raise ValueError("Visualization requires stationary arms with no active task")
+        if c.state.fault or c.clock()-c.state.seen>.1:
+            raise ValueError("Fresh, fault-free measured arms required for visualization")
+        error=c.interlock.stationary_error()
+        if error: raise ValueError(error)
+        if c.operation is not None and not c.operation.done():
+            raise ValueError("Wait for the current arm operation before visualization")
+
+    async def handle_visualization(self,message):
+        c=self.owner;kind=message["kind"]
+        if kind=="task_visualize_cancel":
+            self.cancel_visualization()
+            return
+        self.require_visualization()
+        request_id=str(uuid.UUID(message["request_id"]))
+        if kind=="task_visualize_observe":
+            if self.visualization_job is not None:
+                self.visualization_job.cancel()
+            cameras=message["cameras"]
+            # Latest camera health/source must remain live. Only display
+            # snapshots may use older, exactly identified transferred frames.
+            c.check_policy_cameras(cameras,compare_sequence=False)
+            await c.read_state()
+            times=[]
+            for camera in cameras:
+                health=c.interlock.read_snapshot(".camera-"+camera["slot"])
+                captured=next((x["seen"] for x in health["history"] if x["sequence"]==camera["sequence"]),None)
+                if captured is None or not 0<=c.clock()-captured<=5:
+                    raise ValueError("Visualization snapshot transfer expired; request a new preview")
+                times.append(captured)
+            seen=sum(times)/len(times)
+            if max(times)-min(times)>.15:
+                raise ValueError("Visualization views are not synchronized within 150 ms")
+            history=list(self.visualization_pose_history)
+            before=[x for x in history if x[0]<=seen]
+            after=[x for x in history if x[0]>=seen]
+            if before and after:
+                a,b=before[-1],after[0]
+                if b[0]-a[0]>.1: raise ValueError("Pose history gap at camera exposure")
+                state=a[1] if b[0]==a[0] else a[1]+(b[1]-a[1])*(seen-a[0])/(b[0]-a[0])
+            else:
+                if not history: raise ValueError("Measured pose history unavailable")
+                nearest=min(history,key=lambda x:abs(x[0]-seen))
+                if abs(nearest[0]-seen)>.05: raise ValueError("Camera/pose timestamp mismatch")
+                state=nearest[1]
+            obs=dict(id=str(uuid.uuid4()),seen=seen,state=state.tolist(),cameras=cameras,
+                     generation=c.state.generation,model_id=c.backend.model.id)
+            self.visualization=dict(request_id=request_id,epoch=c.state.epoch,observation=obs,
+                                    grippers_measured=c.backend.simulation or c.policy_initialized)
+            c.policy_delivery=dict(kind="task_visualization_observation",request_id=request_id,observation=obs)
+        else:
+            current=self.visualization
+            if (not current or current["request_id"]!=request_id or current["epoch"]!=c.state.epoch
+                or current.get("consumed") or message.get("observation_id")!=current["observation"]["id"]
+                or c.clock()-current["observation"]["seen"]>30):
+                raise ValueError("Expired or superseded visualization observation")
+            c.check_policy_cameras(current["observation"]["cameras"],compare_sequence=False)
+            current["consumed"]=True
+            self.visualization_job=asyncio.create_task(self.render_visualization(current,message["actions"]))
+
+    async def render_visualization(self,current,actions):
+        c=self.owner;obs=current["observation"]
+        try:
+            action=dict(kind="task_visualization",state=obs["state"],actions=actions)
+            result=await c.planning_session.request(dict(start=obs["state"],action=action))
+            if self.visualization is not current or c.state.epoch!=current["epoch"]: return
+            self.require_visualization()
+            if c.clock()-obs["seen"]>30: raise ValueError("Visualization observation expired")
+            c.check_policy_cameras(obs["cameras"],compare_sequence=False)
+            if not result["ok"]: raise ValueError(result["error"])
+            value=result["plan"]
+            if value.get("visualization_only") is not True or value["model_id"]!=c.backend.model.id:
+                raise ValueError("Visualization/model mismatch")
+            # This result is never assigned to c.state.plan or a task run.
+            c.policy_delivery=dict(kind="task_visualization_ready",request_id=current["request_id"],
+                generation=c.state.generation,epoch=c.state.epoch,grippers_measured=current["grippers_measured"],
+                preview=value)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self.visualization is current:
+                c.policy_delivery=dict(kind="task_visualization_failed",request_id=current["request_id"],reason=str(error))
 
     def match_plan(self,message):
         c=self.owner;plan=c.state.plan

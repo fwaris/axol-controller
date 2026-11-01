@@ -109,6 +109,68 @@ module TaskFixtures =
 
 module TaskTests =
     [<Fact>]
+    let connectionSetupFailuresOpenTheSetupPageWithoutStartingHardware () =
+        let observe message before =
+            let model, controllerEffects = ControllerState.update message before
+            let updated, taskEffects = TaskState.observeLegacy message before model
+            Assert.Empty controllerEffects
+            Assert.Empty taskEffects
+            Assert.Equal(SetupPage, updated.Workspace.Page)
+            Assert.Equal(Offline, updated.Session.Stage)
+            Assert.False updated.Arms.ModeActive
+            updated
+
+        for username, password, expected in [ "", "", "user ID"; "user", "", "SSH password" ] do
+            let initial =
+                ControllerState.init
+                    { ConnectionSettings.defaults with
+                        Username = username }
+                    (LoginSecrets(password, ""))
+                    false
+                    None
+
+            let tasks =
+                { initial with
+                    Workspace =
+                        { initial.Workspace with
+                            Page = TasksPage } }
+
+            let rejected = observe Connect tasks
+            Assert.Contains(expected, rejected.Error.Value)
+
+        let starting =
+            { ControllerState.init ConnectionSettings.defaults (LoginSecrets("", "")) false None with
+                Session = Connecting "Signing in"
+                Workspace =
+                    { TaskWorkspace.empty with
+                        Page = TasksPage } }
+
+        let saveFailure =
+            observe (ConnectRequestFinished(RealRobot, Error "Cannot save login")) starting
+
+        Assert.Equal(Some "Cannot save login", saveFailure.Session.Error)
+
+        let challenge =
+            { Host = "axol"
+              Fingerprint = "SHA256:verify-this-key"
+              Changed = false }
+
+        let rejected =
+            observe
+                (SessionChanged(
+                    Disconnected(
+                        SessionSnapshot.feedback
+                            "Verify the SSH fingerprint"
+                            (Some "SSH host approval required")
+                            (Some challenge)
+                    )
+                ))
+                starting
+
+        Assert.Equal(Some challenge, rejected.Session.HostKey)
+        Assert.Equal("", rejected.Settings.HostKey)
+
+    [<Fact>]
     let idleConnectionShowsProgressWithoutClaimingAnUnconfirmedHold () =
         let initial =
             ControllerState.init ConnectionSettings.defaults (LoginSecrets("", "")) false None
@@ -535,6 +597,130 @@ module TaskTests =
             Assert.ThrowsAny<Exception>(fun () -> TaskVision.parse raw |> ignore) |> ignore
 
 module TaskUiTests =
+    let assertPreviewViewStaysFixed () =
+        let canvas = MotionCanvas()
+        let window = Window(Content = canvas, Width = 640., Height = 400.)
+
+        let plan =
+            { TaskFixtures.preview with
+                Links = List.replicate 41 TaskFixtures.preview.Links[0] }
+
+        let render () =
+            Dispatcher.UIThread.RunJobs()
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+            use frame = window.CaptureRenderedFrame() |> Option.ofObj |> Option.get
+            use bytes = new MemoryStream()
+            frame.Save bytes
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.ToArray()))
+
+        try
+            canvas.Update(Some plan, 0., [])
+            window.Show()
+            let initialView = render ()
+            window.MouseMove(Point(320., 200.), Avalonia.Input.RawInputModifiers.None)
+            window.MouseWheel(Point(320., 200.), Vector(0., 3.), Avalonia.Input.RawInputModifiers.None)
+            Assert.Equal<string>(initialView, render ())
+            window.MouseWheel(Point(320., 200.), Vector(0., 3.), Avalonia.Input.RawInputModifiers.Shift)
+            let chosenView = render ()
+            Assert.NotEqual<string>(initialView, chosenView)
+
+            let initial = TaskFixtures.started ReviewInference
+
+            let model =
+                { initial with
+                    Workspace =
+                        { initial.Workspace with
+                            Preview = Some plan } }
+
+            let playing, _ = TaskState.update PlayTaskPreview model
+            Assert.True playing.Workspace.PreviewPlaying
+
+            // An off-screen measured pose must not reframe the table or robot.
+            let feedback = List.replicate 18 [ 100.; 100.; 100. ]
+            canvas.Update(playing.Workspace.Preview, playing.Workspace.PreviewPosition, feedback)
+            Assert.Equal<string>(chosenView, render ())
+            canvas.Update(Some plan, 0.5, feedback)
+            Assert.Equal<string>(chosenView, render ())
+            canvas.Update(Some plan, 0., [])
+            Assert.Equal<string>(chosenView, render ())
+
+            // Starting another inference also keeps the operator's chosen angle.
+            canvas.Update(None, 0., [])
+            canvas.Update(Some { plan with Id = Guid.NewGuid() }, 0., [])
+            Assert.Equal<string>(chosenView, render ())
+
+            let visual: VisualizationPreview =
+                { Generation = Guid.NewGuid()
+                  ModelId = plan.ModelId
+                  Duration = plan.Duration
+                  Links = plan.Links
+                  GrippersMeasured = false }
+
+            let visualizationModel =
+                { model with
+                    Workspace =
+                        { model.Workspace with
+                            Preview = None
+                            Run = None
+                            Visualization = VisualizationReady visual } }
+
+            canvas.UpdateVisualization(visual, 0., [])
+            let chosenVisualizationView = render ()
+
+            let visualizationPlaying, effects =
+                TaskState.update PlayTaskPreview visualizationModel
+
+            Assert.True visualizationPlaying.Workspace.PreviewPlaying
+            Assert.Empty effects
+            canvas.UpdateVisualization(visual, visualizationPlaying.Workspace.PreviewPosition, feedback)
+            Assert.Equal<string>(chosenVisualizationView, render ())
+            canvas.UpdateVisualization(visual, 0.5, [])
+            Assert.Equal<string>(chosenVisualizationView, render ())
+
+            let viewMenu title =
+                let menu = canvas.ContextMenu |> Option.ofObj |> Option.get
+
+                let item =
+                    menu.Items
+                    |> Seq.cast<MenuItem>
+                    |> Seq.find (fun item -> string item.Header = title)
+
+                item.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent))
+
+            let pose = plan.Links.Head
+
+            let crossed =
+                pose
+                |> List.mapi (fun index point ->
+                    if index % 9 >= 4 then
+                        [ point[0] + 0.12; -point[1]; point[2] + 0.04 ]
+                    else
+                        point)
+
+            let fromOpen =
+                { visual with
+                    Links = [ for index in 0..32 -> if index % 2 = 0 then pose else crossed ] }
+
+            let fromCrossed =
+                { visual with
+                    Links = [ for index in 0..32 -> if index % 2 = 0 then crossed else pose ] }
+
+            canvas.UpdateVisualization(fromOpen, 1. / 32., [])
+            viewMenu "Front view"
+            let frontFromOpen = render ()
+            canvas.UpdateVisualization(fromCrossed, 0., [])
+            viewMenu "Front view"
+            Assert.Equal<string>(frontFromOpen, render ())
+            viewMenu "Rear view"
+            Assert.NotEqual<string>(frontFromOpen, render ())
+            viewMenu "Front view"
+            Assert.Equal<string>(frontFromOpen, render ())
+            use labeled = window.CaptureRenderedFrame() |> Option.ofObj |> Option.get
+            let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../temp"))
+            labeled.Save(Path.Combine(directory, "preview-side-identity.png"))
+        finally
+            window.Close()
+
     let assertStableVisualParents () =
         let host = ContentControl()
         let canvas = MotionCanvas()
@@ -542,6 +728,7 @@ module TaskUiTests =
         let cameras =
             ScrollViewer(Content = TextBlock(Text = "Camera presentation boundary"))
 
+        let observation = ObservationPanel(cameras, canvas)
         let window = Window(Content = host, Width = 1360., Height = 940.)
         let ready = TaskFixtures.ready ReviewInference
 
@@ -563,7 +750,8 @@ module TaskUiTests =
                             Preview = if hasPreview then Some TaskFixtures.preview else None
                             Page = page } }
 
-            let next = WorkspaceView.view model ignore cameras canvas
+            observation.Update(model, ignore)
+            let next = WorkspaceView.view model ignore observation
             Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some(next :> IView))
             previous <- Some next
             window.Width <- if compact then 1000. else 1360.
@@ -614,8 +802,31 @@ module TaskUiTests =
                                     Motion = RunningMotion TaskFixtures.preview
                                     Accepted = true } } }
 
+        let manualWheels armed fault =
+            { initial with
+                Arms =
+                    ArmsConnected
+                        { initial.Arms.Telemetry.Value with
+                            Phase = ReadOnlyArms
+                            Enabled = false
+                            ModeActive = false }
+                Runtime =
+                    { initial.Runtime with
+                        Robot =
+                            Some
+                                { initial.Runtime.Robot.Value with
+                                    Armed = armed
+                                    Enabled = armed
+                                    Fault = fault } }
+                Workspace =
+                    { initial.Workspace with
+                        Page = ManualPage } }
+
         let states =
-            [ "disconnected", ControllerState.init ConnectionSettings.defaults (LoginSecrets("", "")) true None
+            [ "manual-armed", manualWheels true None
+              "manual-disarmed", manualWheels false None
+              "manual-fault", manualWheels false (Some "Simulated wheel fault")
+              "disconnected", ControllerState.init ConnectionSettings.defaults (LoginSecrets("", "")) true None
               "connection-error",
               { initial with
                   Session =
@@ -629,6 +840,20 @@ module TaskUiTests =
                       { initial.Workspace with
                           Preview = Some TaskFixtures.preview
                           Notice = "Play the validated motion, then execute it." } }
+              "visualization-only",
+              { initial with
+                  Workspace =
+                      { initial.Workspace with
+                          Preview = None
+                          Run = None
+                          Visualization =
+                              VisualizationReady
+                                  { Generation = Guid.NewGuid()
+                                    ModelId = TaskFixtures.preview.ModelId
+                                    Duration = 4.
+                                    Links = List.replicate 33 TaskFixtures.preview.Links.Head
+                                    GrippersMeasured = false }
+                          Notice = TaskWorkspace.visualizationWarning } }
               "running", running
               "frozen", TaskState.update FreezeRobot running |> fst
               "returning",
@@ -667,7 +892,16 @@ module TaskUiTests =
 
                 let host = ContentControl()
                 let canvas = MotionCanvas()
-                canvas.Update(model.Workspace.Preview, model.Workspace.PreviewPosition, model.Workspace.MeasuredLinks)
+
+                match model.Workspace.Visualization with
+                | VisualizationReady value ->
+                    canvas.UpdateVisualization(value, model.Workspace.PreviewPosition, model.Workspace.MeasuredLinks)
+                | _ ->
+                    canvas.Update(
+                        model.Workspace.Preview,
+                        model.Workspace.PreviewPosition,
+                        model.Workspace.MeasuredLinks
+                    )
 
                 let cameras =
                     TextBlock(
@@ -676,7 +910,9 @@ module TaskUiTests =
                         Margin = Thickness 20.
                     )
 
-                let next = WorkspaceView.view model ignore cameras canvas
+                let observation = ObservationPanel(cameras, canvas)
+                observation.Update(model, ignore)
+                let next = WorkspaceView.view model ignore observation
                 Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, None, Some(next :> IView))
                 let window = Window(Content = host, Width = width, Height = height)
 
@@ -684,6 +920,51 @@ module TaskUiTests =
                     window.Show()
                     Dispatcher.UIThread.RunJobs()
                     AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+
+                    if name = "visualization-only" then
+                        let execute =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? Button as button when button.Name = "ExecuteTaskPreview" -> Some button
+                                | _ -> None)
+
+                        Assert.False execute.IsEnabled
+
+                        Assert.True(
+                            window.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? TextBlock as text ->
+                                    text.Text = TaskWorkspace.visualizationWarning && text.IsEffectivelyVisible
+                                | _ -> false)
+                        )
+
+                    let expectedWheels =
+                        match name with
+                        | "manual-armed" -> Some("Wheels armed", false)
+                        | "manual-disarmed" -> Some("Wheels disarmed", true)
+                        | "manual-fault" -> Some("Wheel fault", false)
+                        | "manual" -> Some("Wheel arming locked", false)
+                        | _ -> None
+
+                    match expectedWheels with
+                    | Some(prefix, canArm) ->
+                        let status =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? TextBlock as label when label.Name = "ManualWheelStatus" -> Some label
+                                | _ -> None)
+
+                        Assert.StartsWith(prefix, status.Text |> Option.ofObj |> Option.defaultValue "")
+                        Assert.True(status.IsEffectivelyVisible)
+
+                        let arm =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? Button as button when button.Name = "ManualArmBase" -> Some button
+                                | _ -> None)
+
+                        Assert.Equal(canArm, arm.IsEnabled)
+                    | None -> ()
 
                     match model.Session.Error with
                     | Some error ->

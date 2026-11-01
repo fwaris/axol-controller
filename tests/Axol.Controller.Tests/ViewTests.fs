@@ -3,6 +3,7 @@ namespace Axol.Controller.Tests
 open System.IO
 open Avalonia
 open Avalonia.Controls
+open Avalonia.Controls.Notifications
 open Avalonia.Headless
 open Avalonia.Input
 open Avalonia.Input.Platform
@@ -13,6 +14,211 @@ open Axol.Client
 open Xunit
 
 module ViewTests =
+    let private assertVisualizationPlaybackDoesNotScrubItself () =
+        let initial = TaskFixtures.ready ReviewInference
+        let pending = System.Collections.Generic.Queue<Msg>()
+        let host = ContentControl()
+        let cameras = StackPanel()
+        let canvas = MotionCanvas()
+        let observation = ObservationPanel(cameras, canvas)
+        let mutable previous = None
+
+        let mutable model =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        Run = None
+                        Visualization =
+                            VisualizationReady
+                                { Generation = System.Guid.NewGuid()
+                                  ModelId = TaskFixtures.preview.ModelId
+                                  Duration = 4.
+                                  Links = List.replicate 33 TaskFixtures.preview.Links.Head
+                                  GrippersMeasured = false } } }
+
+        let render () =
+            observation.Update(model, pending.Enqueue)
+            let next = WorkspaceView.view model pending.Enqueue observation
+            Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
+            previous <- Some next
+
+        let drain () =
+            Dispatcher.UIThread.RunJobs()
+            let mutable count = 0
+
+            while pending.Count > 0 && count < 100 do
+                let message = pending.Dequeue()
+
+                match message with
+                | Work action -> model <- TaskState.update action model |> fst
+                | _ -> ()
+
+                render ()
+                Dispatcher.UIThread.RunJobs()
+                count <- count + 1
+
+            Assert.Empty pending
+
+        render ()
+        let window = Window(Content = host, Width = 1360., Height = 940.)
+
+        try
+            window.Show()
+            drain ()
+
+            let play () =
+                let button =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? Button as button when button.Name = "PlayTaskPreview" -> Some button
+                        | _ -> None)
+
+                button.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                drain ()
+
+            for _ in 1..2 do
+                play ()
+
+                for step in 1..40 do
+                    let timestamp =
+                        model.Workspace.PreviewStarted
+                        + int64 (float System.Diagnostics.Stopwatch.Frequency * float step / 10.)
+
+                    model <- TaskState.update (TaskClock timestamp) model |> fst
+                    render ()
+                    drain ()
+                    Assert.Equal(float step / 40., model.Workspace.PreviewPosition, 5)
+
+                Assert.False model.Workspace.PreviewPlaying
+                Assert.False model.Workspace.PreviewCompleted
+        finally
+            window.Close()
+
+    let private assertWindowSavesCompleteRetypedCredentials () =
+        let password = "test-only-password"
+        let mutable saved = LoginSecrets(password.Substring(0, password.Length - 1), "")
+
+        let vault =
+            { new ICredentialStore with
+                member _.Read _ = Some saved
+                member _.Write(_, _, value) = saved <- value
+                member _.Delete _ = () }
+
+        let directory =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", System.Guid.NewGuid().ToString())
+
+        let repository = SettingsRepository(Path.Combine(directory, "settings.json"), vault)
+
+        repository.Save(
+            { ConnectionSettings.defaults with
+                Username = "operator" },
+            saved
+        )
+
+        let window =
+            MainWindow(repository, taskWorkspacePath = Path.Combine(directory, "tasks.json"))
+
+        let button name =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as button when button.Name = name || string button.Content = name -> Some button
+                | _ -> None)
+
+        try
+            window.Show()
+            Dispatcher.UIThread.RunJobs()
+            (button "SetupTab").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+            Dispatcher.UIThread.RunJobs()
+
+            let input =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? TextBox as box when box.PasswordChar <> System.Char.MinValue -> Some box
+                    | _ -> None)
+
+            for text in [ password; "test-only-other-password"; password ] do
+                input.Focus() |> ignore
+                input.SelectAll()
+
+                // Use actual text-input events through MainWindow's Elmish loop,
+                // including the first correction of an already truncated value.
+                for character in text do
+                    window.KeyTextInput(string character)
+                    Dispatcher.UIThread.RunJobs()
+
+                Assert.Equal(text, input.Text)
+                (button "Save settings").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                let deadline = System.DateTime.UtcNow.AddSeconds 3.
+
+                while saved.Password <> text && System.DateTime.UtcNow < deadline do
+                    Dispatcher.UIThread.RunJobs()
+                    System.Threading.Thread.Sleep 10
+
+                Assert.Equal(text, saved.Password)
+        finally
+            window.Close()
+            Dispatcher.UIThread.RunJobs()
+
+    let private assertConnectionCredentialsSurviveRetyping () =
+        let pending = System.Collections.Generic.Queue<Msg>()
+        let host = ContentControl()
+        let mutable previous = None
+        let password = "test-only-password"
+
+        let mutable model =
+            ControllerState.init
+                { ConnectionSettings.defaults with
+                    Username = "operator" }
+                (LoginSecrets(password, ""))
+                false
+                None
+
+        let render () =
+            let next = ControllerView.connectionSettings model pending.Enqueue
+            Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
+            previous <- Some next
+
+        let drain () =
+            Dispatcher.UIThread.RunJobs()
+            let mutable count = 0
+
+            while pending.Count > 0 && count < 100 do
+                model <- ControllerState.update (pending.Dequeue()) model |> fst
+                render ()
+                Dispatcher.UIThread.RunJobs()
+                count <- count + 1
+
+            Assert.Empty pending
+
+        render ()
+        let window = Window(Content = host, Width = 800., Height = 700.)
+
+        try
+            window.Show()
+            drain ()
+
+            let input =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? TextBox as box when box.PasswordChar <> System.Char.MinValue -> Some box
+                    | _ -> None)
+
+            // Retyping a saved password must deliver the final character, even
+            // when the text becomes equal to the field's original rendered value.
+            for count in 0 .. password.Length do
+                let value = password.Substring(0, count)
+                input.Text <- value
+                drain ()
+                Assert.Equal(value, model.Secrets.Password)
+
+            let _, effects = ControllerState.update Connect model
+
+            match effects with
+            | [ ConnectSession(_, secrets, _) ] -> Assert.Equal(password, secrets.Password)
+            | _ -> failwith "Expected Connect with the complete retyped password"
+        finally
+            window.Close()
+
     let private assertRobotModeSwitch () =
         let pending = System.Collections.Generic.Queue<Msg>()
         let host = ContentControl()
@@ -1039,10 +1245,17 @@ module ViewTests =
             .SetupWithoutStarting()
         |> ignore
 
+        PreparationUiTests.verifyFixedSizes ()
+        ReadyPoseUiTests.captureComparison ()
         TaskUiTests.renderStates ()
         TaskUiTests.assertStableVisualParents ()
+        ObservationUiTests.verifyRetainedPanel ()
+        TaskUiTests.assertPreviewViewStaysFixed ()
+        assertVisualizationPlaybackDoesNotScrubItself ()
         assertArmPanelSettles ()
         assertRobotModeSwitch ()
+        assertConnectionCredentialsSurviveRetyping ()
+        assertWindowSavesCompleteRetypedCredentials ()
         assertNavigationApprovalSurvivesRender ()
 
         let vault =
@@ -1101,21 +1314,22 @@ module ViewTests =
                     | _ -> false)
             )
 
-        let setup =
-            window.GetVisualDescendants()
-            |> Seq.pick (function
-                | :? Button as button when button.Name = "SetupTab" -> Some button
-                | _ -> None)
-
-        setup.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-        Dispatcher.UIThread.RunJobs()
-
         Assert.True(
             window.GetVisualDescendants()
             |> Seq.exists (function
                 | :? TextBox as box -> box.PasswordChar <> System.Char.MinValue
-                | _ -> false)
+                | _ -> false),
+            "Startup with missing login details must open Setup"
         )
+
+        let tasks =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as button when button.Name = "TasksTab" -> Some button
+                | _ -> None)
+
+        tasks.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+        Dispatcher.UIThread.RunJobs()
 
         connect.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
         Dispatcher.UIThread.RunJobs()
@@ -1128,6 +1342,19 @@ module ViewTests =
 
         Assert.True errorDetails.IsReadOnly
         Assert.Contains("SSH password", errorDetails.Text)
+        Assert.True(errorDetails.IsEffectivelyVisible, "Failed Connect must show the setup error on screen")
+
+        let errorToast =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? NotificationCard as card when not card.IsClosing && card.NotificationType = NotificationType.Error ->
+                    Some card
+                | _ -> None)
+
+        let notification = Assert.IsAssignableFrom<INotification>(errorToast.Content)
+        Assert.Contains("SSH password", notification.Message)
+        Assert.Equal(System.TimeSpan.Zero, notification.Expiration)
+        Assert.True(errorToast.IsEffectivelyVisible)
         errorDetails.Focus() |> ignore
         errorDetails.SelectAll()
         Assert.Equal(errorDetails.Text, errorDetails.SelectedText)
@@ -1159,6 +1386,21 @@ module ViewTests =
 
         Assert.True(copied, "Copy errors must put the complete error text on the clipboard")
         Assert.Equal(errorDetails.Text, errorDetails.SelectedText)
+
+        tasks.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+        Dispatcher.UIThread.RunJobs()
+        Assert.True(errorToast.IsEffectivelyVisible, "Error notifications must remain visible when switching pages")
+        notification.OnClick.Invoke()
+        Dispatcher.UIThread.RunJobs()
+
+        Assert.True(
+            window.GetVisualDescendants()
+            |> Seq.exists (function
+                | :? TextBox as box -> box.Name = "ErrorDetails" && box.IsEffectivelyVisible
+                | _ -> false),
+            "Clicking the notification must return to its error details"
+        )
+
         window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None)
         window.KeyReleaseQwerty(PhysicalKey.Escape, RawInputModifiers.None)
         Dispatcher.UIThread.RunJobs()
