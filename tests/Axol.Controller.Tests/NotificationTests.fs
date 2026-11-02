@@ -133,7 +133,8 @@ module NotificationTests =
 
         let reply =
             System.Text.Json.JsonSerializer.Serialize
-                {| kind = "task_preparation"
+                {| carry_policy = "forward_fold_v1"
+                   kind = "task_preparation"
                    supported = true
                    carry_available = false
                    stage = "interrupted"
@@ -205,11 +206,14 @@ module NotificationTests =
                     { before.Workspace with
                         Preparation =
                             { before.Workspace.Preparation with
-                                ChangedAt =
-                                    System.Diagnostics.Stopwatch.GetTimestamp()
-                                    - 9L * System.Diagnostics.Stopwatch.Frequency } } }
+                                Support =
+                                    SupportChecking(
+                                        model.Arms.Telemetry.Value.Generation,
+                                        System.Diagnostics.Stopwatch.GetTimestamp()
+                                        - 9L * System.Diagnostics.Stopwatch.Frequency
+                                    ) } } }
 
-        let failed, _ = PreparationState.synchronize expired
+        let failed, _ = PreparationState.synchronizeSupport expired
 
         match ControllerNotifications.transition (Work(TaskClock 1L)) expired failed with
         | [ ErrorNotification value ] -> Assert.Equal("Preparation unavailable", value.Title)
@@ -230,6 +234,30 @@ module NotificationTests =
             Assert.Contains("<redacted>", value.Message)
         | _ -> failwith "Expected one redacted preparation notification"
 
-        let connected = { failed with Session = Connected None }
+        let connected =
+            { failed with
+                Session = Connected None
+                Arms = (TaskFixtures.ready ReviewInference).Arms }
+
         let checking, _ = PreparationState.update CheckPreparationSupport connected
         Assert.Empty(ControllerNotifications.initial checking)
+
+    [<Fact>]
+    let ``missing table footprint notification leads to Setup and accepts existing height`` () =
+        let before = TaskFixtures.ready ReviewInference
+
+        let before =
+            { before with
+                Policy =
+                    { before.Policy with
+                        TableHeight = "0.762"
+                        TableFootprint = "" } }
+
+        let rejected, _ = TaskState.update StartTaskFlow before
+
+        match ControllerNotifications.transition (Work StartTaskFlow) before rejected with
+        | [ ErrorNotification notice ] ->
+            Assert.Equal(Some SetupPage, notice.Page)
+            Assert.Contains("Table height is set", notice.Message)
+            Assert.False notice.PoseControls
+        | _ -> failwith "Expected the missing-footprint notification"

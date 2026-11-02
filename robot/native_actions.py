@@ -41,3 +41,19 @@ def check_table(model, q, table):
                     and table["right"]-.035 <= p[1] <= table["left"]+.035
                     and p[2] <= table["height"]+.035):
                     raise ValueError("Arm/table clearance below 35 mm; reposition and measure the workspace")
+
+
+def task_workspace(message, kind):
+    """Bind optional task geometry; missing mode retains strict legacy behavior.
+
+    Known geometry is retained for the unchanged preparation handoff. Model-led
+    task trajectories make no claim of independent table collision validation.
+    """
+    mode=message.get("table_mode", "measured")
+    if mode=="measured":return mode, workspace(message.get("workspace"))
+    if mode!="model_led" or kind not in ("task_begin", "task_policy"):
+        raise ValueError("Unsupported table mode for this motion")
+    if message.get("supervised") is not True:
+        raise ValueError("Model-led tasks require explicit operator supervision")
+    table=message.get("workspace")
+    return mode, None if table is None else workspace(table)

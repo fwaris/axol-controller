@@ -90,7 +90,11 @@ module PolicyView =
                     input "PolicyEndpoint" "Local model gateway" policy.Endpoint PolicyEndpointChanged
                     label
                         "Table coordinates: robot-root metres, +x forward, +y left, +z up. Measure the entire table, including its nearest edge."
-                    input "PolicyTableHeight" "Tabletop z (metres)" policy.TableHeight PolicyTableHeightChanged
+                    input
+                        "PolicyTableHeight"
+                        "Tabletop z (m; 30 in = 0.762 m)"
+                        policy.TableHeight
+                        PolicyTableHeightChanged
                     input
                         "PolicyTableFootprint"
                         "Footprint: near far right left (x_min x_max y_min y_max)"

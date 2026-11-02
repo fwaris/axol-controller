@@ -6,7 +6,8 @@ open Axol.Client
 type NotificationContent =
     { Title: string
       Message: string
-      Page: WorkspacePage option }
+      Page: WorkspacePage option
+      PoseControls: bool }
 
 type UserNotification =
     | ErrorNotification of NotificationContent
@@ -18,7 +19,8 @@ module ControllerNotifications =
     let private content title message page =
         { Title = title
           Message = message
-          Page = page }
+          Page = page
+          PoseControls = title.StartsWith("Preparation", StringComparison.Ordinal) || title = "Arm fault" }
 
     let private errors (model: Model) =
         [ model.Session.Error
@@ -40,9 +42,19 @@ module ControllerNotifications =
           | VisualizationError message -> Some(content "Visualization needs attention" message (Some TasksPage))
           | _ -> None
           match model.Workspace.Status with
-          | WorkspaceAttention message -> Some(content "Task needs attention" message (Some TasksPage))
+          | WorkspaceAttention message ->
+              let page =
+                  match PolicyTrial.workspace model.Policy with
+                  | Error validation when validation = message -> SetupPage
+                  | _ -> TasksPage
+
+              Some(content "Task needs attention" message (Some page))
           | _ -> None
           let preparation = model.Workspace.Preparation
+
+          match preparation.Support with
+          | SupportUnavailable reason -> Some(content "Preparation unavailable" reason (Some TasksPage))
+          | _ -> None
 
           match preparation.Stage with
           | PreparationInterrupted -> Some(content "Preparation stopped" preparation.Notice (Some TasksPage))

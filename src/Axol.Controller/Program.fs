@@ -75,6 +75,7 @@ type MainWindow
     let taskServices = new TaskServices()
     let taskStorage = defaultArg taskWorkspacePath (TaskWorkspaceStore.path ())
     let mutable taskWorkspace = TaskWorkspace.empty
+    let mutable posePanel = PosePanelState.empty
     let driveKeysReleased = defaultArg driveKeysReleased PhysicalKeyboard.allReleased
 
     let cameraView =
@@ -145,7 +146,10 @@ type MainWindow
                                     expiration,
                                     onClick =
                                         Action(fun () ->
-                                            value.Page |> Option.iter (SelectWorkspacePage >> Work >> send))
+                                            if value.PoseControls then
+                                                send (PoseControls(OpenPosePanel None))
+                                            else
+                                                value.Page |> Option.iter (SelectWorkspacePage >> Work >> send))
                                 )
                                 :> INotification
                             )),
@@ -185,6 +189,34 @@ type MainWindow
 
             dispatch |> Option.iter (fun send -> send (ControlStopObserved cause))
 
+    let captureArmAuthority () =
+        let active = ControllerPolicy.canDrive (context ())
+
+        arms.CaptureAuthority
+            { CanMove =
+                active
+                || TaskWorkspace.permitsAuthority this.IsActive (this.WindowState = WindowState.Minimized) taskWorkspace
+              CapturedAt = Stopwatch.GetTimestamp() }
+
+    let nativeMove =
+        new NativeMoveResizeFeed(
+            (fun () ->
+                pressed <- Set.empty
+                runtime.SuspendDriving()),
+            captureArmAuthority,
+            (fun () -> stop KeyboardStop)
+        )
+
+    let nativeWindowHook =
+        Win32Properties.CustomWndProcHookCallback(fun handle message parameter _ handled ->
+            match message with
+            | 0x0231u -> nativeMove.Begin(handle)
+            | 0x0232u -> nativeMove.End()
+            | 0x0113u when nativeMove.OnTimer(handle, unativeint parameter) -> handled <- true
+            | _ -> ()
+
+            0n)
+
     let capture () =
         let active = ControllerPolicy.canDrive (context ())
         let armState = arms.Snapshot
@@ -193,16 +225,12 @@ type MainWindow
             armState.Telemetry
             |> Option.exists (fun arm -> arm.Phase = NavigationHoldingArms)
 
-        let positioningHold =
-            armState.Telemetry
-            |> Option.exists (fun arm -> arm.Phase = PositioningHoldingArms)
-
         let allowed =
-            active
-            && ((not armState.ModeActive && taskWorkspace.Page = ManualPage)
-                || (positioningHold
-                    && taskWorkspace.Page = TasksPage
-                    && (Preparation.binding taskWorkspace.Preparation).IsSome))
+            (active
+             && not armState.ModeActive
+             && taskWorkspace.Page = ManualPage
+             && not posePanel.IsOpen)
+            || PositioningInput.permitted (context ()) posePanel taskWorkspace armState
 
         if not allowed then
             pressed <- Set.empty
@@ -212,11 +240,7 @@ type MainWindow
               CanDrive = allowed || (active && navigationHold)
               CapturedAt = Stopwatch.GetTimestamp() }
 
-        arms.CaptureAuthority
-            { CanMove =
-                active
-                || TaskWorkspace.permitsAuthority this.IsActive (this.WindowState = WindowState.Minimized) taskWorkspace
-              CapturedAt = Stopwatch.GetTimestamp() }
+        captureArmAuthority ()
 
         let now = Stopwatch.GetTimestamp()
 
@@ -239,6 +263,7 @@ type MainWindow
         this.MinWidth <- 1000.0
         this.MinHeight <- 730.0
         timer.Tick.Add(fun _ -> capture ())
+        Win32Properties.AddWndProcHookCallback(this, nativeWindowHook)
 
         this.AddHandler(
             InputElement.KeyDownEvent,
@@ -299,6 +324,7 @@ type MainWindow
 
                 if not closing then
                     closing <- true
+                    nativeMove.End()
                     timer.Stop()
                     stop WindowClosing
 
@@ -319,6 +345,8 @@ type MainWindow
         this.Closed.Add(fun _ ->
             PolicyPreview.close ()
             cameras.Stop()
+            Win32Properties.RemoveWndProcHookCallback(this, nativeWindowHook)
+            (nativeMove :> IDisposable).Dispose()
             timer.Stop()
             (runtime :> IDisposable).Dispose())
 
@@ -405,6 +433,7 @@ type MainWindow
 
             dispatch <- Some handle
             taskWorkspace <- model.Workspace
+            posePanel <- model.PosePanel
 
             match model.Workspace.Preparation.Plan, model.Workspace.Visualization with
             | Some plan, VisualizationReady value when obj.ReferenceEquals(plan.Links, value.Links) ->

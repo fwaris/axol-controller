@@ -42,6 +42,8 @@ def plan(request,simulate=False):
     if action.get("kind", "").startswith("preparation_"):
         action.setdefault("request_id","00000000-0000-0000-0000-000000000001")
         action.setdefault("preparation_binding",{})
+        action["preparation_binding"].setdefault("carry_policy","forward_fold_v1")
+        action.setdefault("carry_policy","forward_fold_v1")
     return request_plan(dict(request,action=action),simulate)
 
 

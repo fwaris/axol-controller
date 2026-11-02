@@ -39,7 +39,10 @@ module MotionPlanning =
 
             match kind with
             | "preparation_raise"
-            | "preparation_unfold" -> return! PreparationPlanner.plan options model request input report token
+            | "preparation_unfold"
+            | "preparation_default_vr"
+            | "preparation_default_table" ->
+                return! PreparationPlanner.plan options model request input context report token
             | "task_policy"
             | "task_return" -> return TaskPlanner.plan model request input token
             | "policy" -> return TaskPlanner.policyPrefix model request input token

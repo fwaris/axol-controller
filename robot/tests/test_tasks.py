@@ -42,6 +42,31 @@ class TaskTrajectoryTests(unittest.TestCase):
             np.testing.assert_allclose(stopped[1][-1],0,atol=1e-12)
             np.testing.assert_allclose(stopped[2][-1],0,atol=1e-12)
 
+    def test_model_led_tasks_require_explicit_mode_and_keep_native_and_sdk_checks(self):
+        value=request();value['action'].update(table_mode='model_led',supervised=True,workspace=None)
+        result=plan(value,True)
+        self.assertEqual('model_led',result['table_mode'])
+        self.assertNotIn('workspace',result)
+        for mode,supervised in [('measured',True),('model_led',False),('unknown',True)]:
+            changed=request();changed['action'].update(table_mode=mode,supervised=supervised,workspace=None)
+            with self.subTest(mode=mode,supervised=supervised),self.assertRaises(ValueError):plan(changed,True)
+        for slot,target in [(0,100.),(7,1.1),(8,.8)]:
+            changed=request();changed['action'].update(table_mode='model_led',supervised=True,workspace=None)
+            changed['action']['actions'][-1][slot]=target
+            with self.subTest(slot=slot),self.assertRaises(ValueError):plan(changed,True)
+        with patch('sdk_collision.sdk_validate',side_effect=ValueError('SDK collision fixture')):
+            with self.assertRaisesRegex(ValueError,'SDK collision fixture'):plan(value,True)
+        value=request(True);value['action'].update(table_mode='model_led',supervised=True,workspace=None)
+        with self.assertRaises(ValueError):plan(value,True)
+
+    def test_model_led_reference_geometry_is_bound_without_claiming_table_validation(self):
+        value=request();value['action'].update(table_mode='model_led',supervised=True,
+            workspace=dict(height=1.5,near=-.5,far=2.,right=-2.,left=2.))
+        result=plan(value,True)
+        self.assertEqual(value['action']['workspace'],result['workspace'])
+        value['action']['table_mode']='measured'
+        with self.assertRaises(ValueError):plan(value,True)
+
     def test_saved_return_moves_both_arms_but_preserves_jaws(self):
         value=request(True);result=plan(value,True);q=np.asarray(result["path16"])
         np.testing.assert_allclose(q[-1,ARM_SLOTS],value["action"]["target"],atol=1e-12)
@@ -124,6 +149,36 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
             await self.controller.tick()
     async def asyncTearDown(self):
         await self.controller.release();self.directory.cleanup()
+    async def test_model_led_begin_without_measurements_never_skips_review(self):
+        reply=await self.send('task_begin',run_id=self.run,source_epoch=self.controller.state.epoch,
+            table_mode='model_led',supervised=True,workspace=None,mode='reviewed',max_seconds=120,task='Move left hand')
+        self.assertTrue(reply['ok'],reply['error'])
+        self.assertEqual('model_led',self.controller.tasks.run['table_mode'])
+        initial=self.backend.q.copy();result=await self.predict()
+        self.assertEqual('ready',self.controller.state.phase)
+        self.assertEqual('model_led',result['table_mode'])
+        np.testing.assert_array_equal(initial,self.backend.q)
+        reply=await self.send('task_execute',run_id=self.run,plan_id=result['id'],digest=result['digest'])
+        self.assertFalse(reply['ok'])
+        self.assertNotEqual('moving',self.controller.state.phase)
+
+    async def test_model_led_still_requires_operator_supervision_at_begin(self):
+        reply=await self.send('task_begin',run_id=self.run,source_epoch=self.controller.state.epoch,
+            table_mode='model_led',supervised=False,workspace=None,mode='continuous')
+        self.assertFalse(reply['ok'])
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertEqual('holding',self.controller.state.phase)
+
+    async def test_model_led_continuous_keeps_500ms_authority_deadline(self):
+        reply=await self.send('task_begin',run_id=self.run,source_epoch=self.controller.state.epoch,
+            table_mode='model_led',supervised=True,workspace=None,mode='continuous',max_seconds=120,task='Move left hand')
+        self.assertTrue(reply['ok'],reply['error']);await self.predict()
+        for step in range(62):
+            self.now+=1/RATE;self.refresh();await self.controller.read_state();await self.controller.tick()
+            if step in (21,58):self.assertEqual('moving',self.controller.state.phase)
+        self.assertEqual('holding',self.controller.state.phase)
+        self.assertIsNone(self.controller.tasks.run)
+
     async def test_reviewed_motion_requires_exact_complete_playback(self):
         await self.begin();result=await self.predict()
         self.assertEqual("ready",self.controller.state.phase)

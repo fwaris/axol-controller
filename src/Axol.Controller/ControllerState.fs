@@ -44,9 +44,100 @@ module JointControl =
         && value.Fault.IsNone
         && (value.Phase = HoldingArms || value.Phase = ReadyArmPlan)
 
+type PosePanelTab =
+    | PosesTab
+    | PositionRobotTab
+    | AdvancedPosesTab
+
+type PosePanelMessage =
+    | OpenPosePanel of PosePanelTab option
+    | ClosePosePanel
+    | SelectPosePanelTab of PosePanelTab
+    | SelectDefaultPose of Axol.Motion.DefaultPose
+    | ExpandPoseSection of string * bool
+    | EditPoseTable
+    | ReturnToPosePanel
+
+type PosePanelState =
+    { IsOpen: bool
+      ReturnPage: WorkspacePage
+      EditingTable: bool
+      Tab: PosePanelTab
+      PreparationPlanId: Guid option
+      Selected: Axol.Motion.DefaultPose option
+      Expanded: Set<string> }
+
+module PosePanelState =
+    let empty =
+        { IsOpen = false
+          ReturnPage = TasksPage
+          EditingTable = false
+          Tab = PosesTab
+          PreparationPlanId = None
+          Selected = None
+          Expanded = Set.empty }
+
+    let locked (preparation: PreparationState) (arms: ArmSnapshot) =
+        match preparation.Stage with
+        | PlanningPreparation _
+        | ReviewingPreparation
+        | ExecutingPreparation _
+        | CarryReady
+        | EnteringPositioning
+        | PositioningHold _
+        | ParkingPositioning _
+        | ConfirmPreparationGeometry _ -> true
+        | _ ->
+            arms.Telemetry
+            |> Option.exists (fun arm ->
+                List.contains arm.Phase [ PlanningArms; ReadyArmPlan; MovingArms; PositioningHoldingArms ])
+
+    let activeTab (preparation: PreparationState) (arms: ArmSnapshot) fallback =
+        match preparation.Stage with
+        | PlanningPreparation(MoveToDefault _)
+        | ExecutingPreparation(MoveToDefault _)
+        | DefaultPoseReached _ -> PosesTab
+        | PreparationInterrupted when preparation.Plan.IsNone -> fallback
+        | PreparationIdle ->
+            if
+                arms.Telemetry
+                |> Option.exists (fun arm -> arm.Plan.IsSome || arm.Phase = PlanningArms || arm.Phase = MovingArms)
+            then
+                AdvancedPosesTab
+            else
+                fallback
+        | PreparationComplete ->
+            match preparation.Plan |> Option.map _.Kind with
+            | Some(MoveToDefault _) -> PosesTab
+            | _ -> PositionRobotTab
+        | _ ->
+            match preparation.Plan |> Option.map _.Kind with
+            | Some(MoveToDefault _) -> PosesTab
+            | _ -> PositionRobotTab
+
+module PositioningInput =
+    let permitted
+        (context: InputContext)
+        (panel: PosePanelState)
+        (workspace: TaskWorkspace)
+        (arms: ArmSnapshot)
+        : bool =
+        ControllerPolicy.canDrive context
+        && panel.IsOpen
+        && panel.Tab = PositionRobotTab
+        && (match Preparation.binding workspace.Preparation, arms.Telemetry with
+            | Some binding, Some arm ->
+                arm.Phase = PositioningHoldingArms
+                && arm.Fault.IsNone
+                && binding.ArmGeneration = arm.Generation
+                && binding.ArmEpoch = arm.Epoch
+                && binding.ModelId = arm.ModelId
+            | _ -> false)
+
 type Model =
     { Settings: ConnectionSettings
       Secrets: LoginSecrets
+      PosePanel: PosePanelState
       SettingsOpen: bool
       Mode: RobotConnectionMode
       Session: SessionSnapshot
@@ -72,6 +163,7 @@ type Model =
     member this.Simulation = this.Mode.IsSimulation
 
 type Msg =
+    | PoseControls of PosePanelMessage
     | Work of WorkspaceMessage
     | PolicyInitialize
     | PolicyObserve
@@ -250,7 +342,9 @@ module PolicyState =
                     Policy = { model.Policy with Message = text } },
                 []
             | PolicyInitialize ->
-                match model.Arms.Telemetry, PolicyTrial.workspace model.Policy with
+                match model.Arms.Telemetry, TaskTableMode.workspace model.Workspace.TableMode model.Policy with
+                | _, _ when model.Workspace.TableMode = ModelLed && not model.Workspace.ModelLedSupported ->
+                    fail "Reconnect the matching robot adapter before preparing model-led tasks." model
                 | Some arm, Ok _ when
                     model.Session.Stage = Ready
                     && model.ClearWorkspace
@@ -468,6 +562,7 @@ module ControllerState =
 
         { Settings = settings
           Secrets = secrets
+          PosePanel = PosePanelState.empty
           SettingsOpen = needsSetup
           Mode = if simulation then SimulatedRobot else RealRobot
           Session = SessionSnapshot.offline
@@ -648,6 +743,71 @@ module ControllerState =
     let rec updateCore message (model: Model) : Model * ControllerEffect list =
         match message with
         | Work _ -> model, []
+        | PoseControls action ->
+            let ui = model.PosePanel
+            let prep = model.Workspace.Preparation
+
+            let next, page =
+                match action with
+                | OpenPosePanel tab ->
+                    { ui with
+                        IsOpen = true
+                        EditingTable = false
+                        ReturnPage =
+                            if ui.IsOpen || ui.EditingTable then
+                                ui.ReturnPage
+                            else
+                                model.Workspace.Page
+                        Tab =
+                            tab
+                            |> Option.defaultWith (fun () -> PosePanelState.activeTab prep model.Arms ui.Tab) },
+                    model.Workspace.Page
+                | ClosePosePanel ->
+                    { ui with
+                        IsOpen = false
+                        EditingTable = false },
+                    ui.ReturnPage
+                | SelectPosePanelTab tab -> { ui with Tab = tab }, model.Workspace.Page
+                | SelectDefaultPose pose when not (PosePanelState.locked prep model.Arms) ->
+                    { ui with Selected = Some pose }, model.Workspace.Page
+                | ExpandPoseSection(name, expanded) ->
+                    { ui with
+                        Expanded =
+                            if expanded then
+                                Set.add name ui.Expanded
+                            else
+                                Set.remove name ui.Expanded },
+                    model.Workspace.Page
+                | EditPoseTable ->
+                    { ui with
+                        IsOpen = false
+                        EditingTable = true },
+                    SetupPage
+                | ReturnToPosePanel ->
+                    { ui with
+                        IsOpen = true
+                        EditingTable = false },
+                    ui.ReturnPage
+                | _ -> ui, model.Workspace.Page
+
+            let preparation =
+                match action, prep.Stage with
+                | SelectDefaultPose _, (DefaultPoseReached _ | PreparationComplete) when
+                    not (PosePanelState.locked prep model.Arms)
+                    ->
+                    { prep with
+                        Stage = PreparationIdle
+                        Plan = None
+                        EnvelopeClear = false }
+                | _ -> prep
+
+            { model with
+                PosePanel = next
+                Workspace =
+                    { model.Workspace with
+                        Page = page
+                        Preparation = preparation } },
+            []
         | CaptureNavigationPose ->
             match model.Arms.Telemetry with
             | Some arm when
@@ -1364,11 +1524,16 @@ module ControllerState =
                 ArmHistory = model.ArmHistory @ [ "controller", "Arm command was not queued: " + error ] },
             []
         | ArmCommandQueued(_, Ok()) -> model, []
-        | StartReviewedPlan when model.ClearWorkspace ->
+        | StartReviewedPlan when
+            model.ClearWorkspace
+            && not (Preparation.blocksTasks model.Workspace.Preparation)
+            ->
             match model.Arms.Telemetry with
             | Some telemetry when telemetry.Phase = ReadyArmPlan ->
                 match telemetry.Plan with
-                | Some plan -> model, [ SendArmCommand(StartArmPlan plan.Id) ]
+                | Some plan when model.PosePanel.PreparationPlanId <> Some plan.Id ->
+                    model, [ SendArmCommand(StartArmPlan plan.Id) ]
+                | Some _ -> model, []
                 | None -> model, []
             | _ -> model, []
         | SessionChanged value ->

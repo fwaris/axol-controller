@@ -9,7 +9,7 @@ from dataclasses import replace
 import math
 import uuid
 import numpy as np
-from native_actions import native, ARM_SLOTS, GRIP_SLOTS, workspace
+from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace
 from task_trajectory import sample, braking_samples, STOP_TIME
 
 class TaskExecutor:
@@ -82,7 +82,7 @@ class TaskExecutor:
             if not fresh: raise ValueError("Task application heartbeat expired")
             return
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,continuous=True,return_to_start=True)
+            self.event("capabilities",version=1,continuous=True,return_to_start=True,model_led_workspace=True)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -91,7 +91,7 @@ class TaskExecutor:
                 raise ValueError("Initialize policy and grippers explicitly before tasks")
             if c.state.phase not in ("holding","ready"):
                 raise ValueError("Freeze and wait for holding before starting a task")
-            table=workspace(message["workspace"])
+            table_mode,table=task_workspace(message,kind)
             run_id=str(uuid.UUID(message["run_id"]))
             limit=message.get("max_seconds",120)
             if type(limit) not in (float,int) or not math.isfinite(limit) or not 1<=limit<=600:
@@ -105,7 +105,7 @@ class TaskExecutor:
             c.stop("New explicit task authority; previous motion discarded")
             c.remote_authority.begin(message)
             c.state=replace(c.state,last_authority=now)
-            self.run=dict(id=run_id,deadline=now+limit,mode=mode,workspace=table,
+            self.run=dict(id=run_id,deadline=now+limit,mode=mode,table_mode=table_mode,workspace=table,
                           task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True)
             if kind=="task_return":
                 action=dict(kind="task_return",run_id=run_id,state=native(np.asarray(c.state.measured),c.backend.grippers).tolist(),
@@ -154,7 +154,7 @@ class TaskExecutor:
             if c.operation is not None and not c.operation.done():
                 raise ValueError("Only one task validation may be in flight")
             action=dict(kind="task_policy",run_id=self.run["id"],state=obs["state"],actions=message["actions"],
-                        observation_id=obs["id"],workspace=self.run["workspace"],latency_budget=message["latency_budget"]+self.planning_latency)
+                        observation_id=obs["id"],workspace=self.run["workspace"],table_mode=self.run["table_mode"],supervised=True,latency_budget=message["latency_budget"]+self.planning_latency)
             if c.state.phase=="moving":
                 if self.run["mode"]!="continuous" or self.pending:
                     raise ValueError("Only one continuous replacement is allowed")
@@ -311,6 +311,8 @@ class TaskExecutor:
             plan=dict(result["plan"],id=str(uuid.uuid4()),epoch=epoch)
             if plan["model_id"]!=c.backend.model.id or plan["run_id"]!=run_id:
                 raise ValueError("Task planner identity mismatch")
+            if plan.get("table_mode","measured")!=self.run["table_mode"] or plan.get("workspace")!=self.run["workspace"]:
+                raise ValueError("Task planner environment binding mismatch")
             if self.observation and c.clock()-self.observation["seen"]>30: raise ValueError("Observation expired during validation")
             if plan["start_at"] is not None:
                 if c.state.phase!="moving" or c.clock()>=plan["start_at"]:
@@ -333,6 +335,8 @@ class TaskExecutor:
         c=self.owner
         self.require_ready()
         if c.clock()>self.run["deadline"]: raise ValueError("Task time limit reached")
+        if plan.get("table_mode","measured")!=self.run["table_mode"] or plan.get("workspace")!=self.run["workspace"]:
+            raise ValueError("Task plan environment changed; start a new task")
         # Authority is separate from model output; continuous/return was granted by task_begin.
         if c.remote_authority.expired(c.state.last_authority):
             raise ValueError("Application movement authority expired")

@@ -290,6 +290,9 @@ module ViewTests =
         model <-
             { model with
                 SettingsOpen = false
+                PosePanel =
+                    { model.PosePanel with
+                        Expanded = Set.ofList [ "CosmosControls"; "JointControls"; "ArmDiagnostics" ] }
                 Session = Connected None }
 
         let render () =
@@ -841,24 +844,46 @@ module ViewTests =
                     Assert.True((button "Disconnect").IsEnabled)
 
                     if cycle = 1 then
+                        (button "Set pose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
+                        (button "Advanced").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
+
+                        let cosmos =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? Expander as e when e.Name = "CosmosControls" -> Some e
+                                | _ -> None)
+
+                        cosmos.IsExpanded <- true
+
+                        let diagnostics =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? Expander as e when e.Name = "ArmDiagnostics" -> Some e
+                                | _ -> None)
+
+                        diagnostics.IsExpanded <- true
+                        Dispatcher.UIThread.RunJobs()
+
                         let clearance =
                             window.GetVisualDescendants()
                             |> Seq.pick (function
-                                | :? CheckBox as item when
-                                    string item.Content = "I have checked the workspace is clear and will supervise movement"
-                                    ->
-                                    Some item
+                                | :? CheckBox as item when item.Name = "PreparationWorkspaceClear" -> Some item
                                 | _ -> None)
 
                         clearance.IsChecked <- true
                         Dispatcher.UIThread.RunJobs()
-                        waitFor "Arms did not connect read only" (fun () -> (button "Enable Arms / Hold").IsEnabled)
+                        waitFor "Arms did not connect read only" (fun () -> (button "Enable hold").IsEnabled)
 
-                        (button "Enable Arms / Hold")
-                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        (button "Enable hold").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         waitFor "Arms did not enable holding" (fun () -> (button "Stop / Hold Arms").IsEnabled)
+                        (button "← Back").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
                         Assert.False((button "Arm wheels").IsEnabled)
+                        (button "Set pose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
 
                         let request =
                             window.GetVisualDescendants()
@@ -974,23 +999,16 @@ module ViewTests =
                             item.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         let armPhase expected =
-                            window.GetVisualDescendants()
-                            |> Seq.exists (function
-                                | :? SelectableTextBlock as item ->
-                                    item.Text
-                                    |> Option.ofObj
-                                    |> Option.exists (fun text -> text.StartsWith(expected + " ·"))
-                                | _ -> false)
+                            (window.ArmSnapshot.Telemetry
+                             |> Option.exists (fun arm -> string arm.Phase = expected))
+                            && (expected <> "ReadyArmPlan"
+                                || (window.GetVisualDescendants()
+                                    |> Seq.exists (function
+                                        | :? Button as b -> b.Name = "StartManualPosePlan" && b.IsEnabled
+                                        | _ -> false)))
 
                         waitFor "Previous Stop had not returned to holding" (fun () -> armPhase "HoldingArms")
                         click "Clear Cosmos chat"
-
-                        Assert.True(
-                            window.GetVisualDescendants()
-                            |> Seq.exists (function
-                                | :? SelectableTextBlock as item -> item.Text = "Arm planning: F# on this computer"
-                                | _ -> false)
-                        )
 
                         let translationRequest =
                             window.GetVisualDescendants()
@@ -1072,6 +1090,11 @@ module ViewTests =
                             | _ -> false))
 
                     Assert.True(label "OFFLINE")
+
+                    if cycle = 1 then
+                        (button "← Back").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
+
                     Assert.False((button "Arm wheels").IsEnabled)
                     Assert.True(images () |> List.forall (fun image -> isNull image.Source))
             finally

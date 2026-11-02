@@ -9,6 +9,28 @@ type TaskExecutionMode =
     | ReviewInference
     | ContinuousTask
 
+/// Optional environment model for learned-policy tasks, never motor authority.
+type TaskTableMode =
+    | MeasuredTable
+    | ModelLed
+
+module TaskTableMode =
+    let wire (mode: TaskTableMode) : string =
+        match mode with
+        | MeasuredTable -> "measured"
+        | ModelLed -> "model_led"
+
+    let parse (value: string) : TaskTableMode =
+        match value with
+        | "measured" -> MeasuredTable
+        | "model_led" -> ModelLed
+        | _ -> invalidArg "table_mode" "Unsupported task table mode"
+
+    let workspace (mode: TaskTableMode) (policy: PolicyTrial) : Result<PolicyWorkspace option, string> =
+        match mode with
+        | MeasuredTable -> PolicyTrial.workspace policy |> Result.map Some
+        | ModelLed -> Ok(PolicyTrial.workspace policy |> Result.toOption)
+
 type WorkspacePage =
     | TasksPage
     | ManualPage
@@ -40,7 +62,8 @@ type MotionPreview =
       Rate: float
       Joints: float list list
       Links: float list list list
-      Workspace: PolicyWorkspace }
+      TableMode: TaskTableMode
+      Workspace: PolicyWorkspace option }
 
 /// Display geometry has no trajectory digest, execution plan, or measured table.
 type VisualizationPreview =
@@ -114,6 +137,7 @@ type TaskRun =
       TaskId: Guid
       Remaining: Guid list
       Mode: TaskExecutionMode
+      TableMode: TaskTableMode
       Started: int64
       Pipeline: TaskPipeline
       Motion: TaskMotion
@@ -148,6 +172,8 @@ type TaskWorkspace =
       DoneWhen: string
       LimitText: string
       DraftMode: TaskExecutionMode
+      TableMode: TaskTableMode
+      ModelLedSupported: bool
       Cards: TaskCard list
       Run: TaskRun option
       Status: WorkspaceStatus
@@ -182,6 +208,7 @@ type WorkspaceMessage =
     | TaskConditionChanged of string
     | TaskLimitChanged of string
     | TaskModeChanged of TaskExecutionMode
+    | TaskTableModeChanged of TaskTableMode
     | AddTask
     | RemoveTask of Guid
     | MoveTask of Guid * int
@@ -299,6 +326,8 @@ module TaskWorkspace =
           DoneWhen = ""
           LimitText = "120"
           DraftMode = ReviewInference
+          TableMode = MeasuredTable
+          ModelLedSupported = false
           Cards = []
           Run = None
           Status = WorkspaceIdle
@@ -381,7 +410,29 @@ module TaskWorkspace =
             value.GetProperty("links").EnumerateArray() |> Seq.map rows |> Seq.toList
 
         let joints = rows (value.GetProperty("preview16"))
-        let table = value.GetProperty("workspace")
+
+        let mode =
+            match value.TryGetProperty "table_mode" with
+            | true, mode ->
+                mode.GetString()
+                |> Option.ofObj
+                |> Option.defaultValue ""
+                |> TaskTableMode.parse
+            | _ -> MeasuredTable
+
+        let table =
+            match mode, value.TryGetProperty "workspace" with
+            | ModelLed, (false, _) -> None
+            | ModelLed, (true, table) when table.ValueKind = JsonValueKind.Null -> None
+            | _, (true, table) when table.ValueKind = JsonValueKind.Object ->
+                Some
+                    { Height = table.GetProperty("height").GetDouble()
+                      Near = table.GetProperty("near").GetDouble()
+                      Far = table.GetProperty("far").GetDouble()
+                      Right = table.GetProperty("right").GetDouble()
+                      Left = table.GetProperty("left").GetDouble() }
+            | _ -> invalidArg "value" "Task table mode and workspace do not match"
+
         let duration = value.GetProperty("duration").GetDouble()
 
         let digest =
@@ -418,12 +469,8 @@ module TaskWorkspace =
           Rate = value.GetProperty("preview_rate").GetDouble()
           Joints = joints
           Links = links
-          Workspace =
-            { Height = table.GetProperty("height").GetDouble()
-              Near = table.GetProperty("near").GetDouble()
-              Far = table.GetProperty("far").GetDouble()
-              Right = table.GetProperty("right").GetDouble()
-              Left = table.GetProperty("left").GetDouble() } }
+          TableMode = mode
+          Workspace = table }
 
 /// Atomic persistence contains no credentials, frames, or movement authority.
 module TaskWorkspaceStore =
@@ -452,6 +499,7 @@ module TaskWorkspaceStore =
                    cards = cards
                    show_visualization = workspace.ShowVisualization
                    show_raw_actions = workspace.ShowRawActions
+                   task_table_mode = TaskTableMode.wire workspace.TableMode
                    start_pose = workspace.StartPose |> Option.map string |> Option.defaultValue ""
                    start_simulation = workspace.StartPoseSimulation |> Option.toNullable
                    verifier_url = workspace.VerifierUrl
@@ -527,12 +575,27 @@ module TaskWorkspaceStore =
             { TaskWorkspace.empty with
                 ShowVisualization = preference "show_visualization" true
                 ShowRawActions = preference "show_raw_actions" false
+                TableMode =
+                    match root.TryGetProperty "task_table_mode" with
+                    | true, value ->
+                        value.GetString()
+                        |> Option.ofObj
+                        |> Option.defaultValue ""
+                        |> TaskTableMode.parse
+                    | _ -> MeasuredTable
                 Cards = cards
                 StartPose = selected
                 StartPoseSimulation = sim
                 VerifierUrl = text "verifier_url" root
                 VerifierModel = text "verifier_model" root },
             { PolicyTrial.empty with
-                TableHeight = text "table_height" root
+                TableHeight =
+                    match root.TryGetProperty "table_height" with
+                    | true, value ->
+                        value.GetString()
+                        |> Option.ofObj
+                        |> Option.defaultValue ""
+                        |> PolicyTrial.tableHeightOrDefault
+                    | _ -> PolicyTrial.defaultTableHeight
                 TableFootprint = text "table_footprint" root
                 Endpoint = text "policy_endpoint" root }

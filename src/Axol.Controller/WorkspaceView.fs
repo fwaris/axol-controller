@@ -76,12 +76,47 @@ module WorkspaceView =
         | ServiceReady -> name + " · ready"
         | ServiceUnavailable _ -> name + " · unavailable"
 
+    let private taskEnvironment (model: Model) dispatch : IView =
+        stack
+            [ CheckBox.create
+                  [ CheckBox.name "TaskMeasuredTableCheck"
+                    CheckBox.content "Check measured table geometry for tasks"
+                    CheckBox.isChecked (model.Workspace.TableMode = MeasuredTable)
+                    CheckBox.isEnabled model.Workspace.Run.IsNone
+                    CheckBox.onIsCheckedChanged (fun e ->
+                        match e.Source with
+                        | :? CheckBox as control ->
+                            let mode =
+                                if control.IsChecked.GetValueOrDefault() then
+                                    MeasuredTable
+                                else
+                                    ModelLed
+
+                            if mode <> model.Workspace.TableMode then
+                                dispatch (Work(TaskTableModeChanged mode))
+                        | _ -> ()) ]
+              label
+                  (if model.Workspace.TableMode = ModelLed then
+                       if
+                           model.Session.Stage = Ready
+                           && model.Workspace.RobotReady
+                           && not model.Workspace.ModelLedSupported
+                       then
+                           "Model-led tasks need an updated robot adapter. Reconnect the updated app."
+                       else
+                           "Model-led · supervise motion; table collisions are not independently checked."
+                   else
+                       "Measured table · height and footprint required in Setup.")
+                  12.
+                  true ]
+
     let private tasks (model: Model) dispatch =
         let work = model.Workspace
         let running = work.Status = WorkspaceActive
 
         let cards =
-            [ PreparationView.view model dispatch
+            [ PosePanelView.entry model dispatch
+              taskEnvironment model dispatch
               if work.Cards.IsEmpty then
                   card
                       [ label "What would you like Axol to do?" 24. false
@@ -285,26 +320,60 @@ module WorkspaceView =
                                       )
                                   | _ -> ()) ]
                         if not model.Simulation then
-                            ControllerView.connectionSettings model dispatch ]
+                            if model.Session.Stage = Ready then
+                                Expander.create
+                                    [ Expander.header "Connection settings"
+                                      Expander.isExpanded (
+                                          Set.contains "SetupConnectionSettings" model.PosePanel.Expanded
+                                      )
+                                      Expander.onIsExpandedChanged (fun value ->
+                                          dispatch (PoseControls(ExpandPoseSection("SetupConnectionSettings", value))))
+                                      Expander.content (ControllerView.connectionSettings model dispatch) ]
+                                :> IView
+                            else
+                                ControllerView.connectionSettings model dispatch ]
                   card
                       [ label "Workspace and preparation" 18. false
-                        label "Measured table coordinates in robot-root metres: +x forward, +y left, +z up." 12. true
+                        taskEnvironment model dispatch
+                        if work.TableMode = ModelLed then
+                            label
+                                "Table fields are optional for model-led tasks. Checked pose routes still use them."
+                                12.
+                                true
+                        label "Table position relative to Axol, in metres: forward +x, left +y, up +z." 12. true
                         field
                             "WorkspaceTableHeight"
-                            "Tabletop height (z)"
+                            "Tabletop height (z, metres)"
                             model.Policy.TableHeight
                             editable
                             PolicyTableHeightChanged
                             dispatch
+                        label "Starting estimate: 30 in = 0.762 m. Adjust for your table before confirming." 12. true
+                        button
+                            "UseStandardTableHeight"
+                            "Use 30 in (0.762 m)"
+                            (editable && model.Policy.TableHeight <> PolicyTrial.defaultTableHeight)
+                            "#24364D"
+                            (PolicyTableHeightChanged PolicyTrial.defaultTableHeight)
+                            dispatch
                         field
                             "WorkspaceTableFootprint"
-                            "Near, far, right, left (x min, x max, y min, y max)"
+                            "Table footprint: near, far, right, left (metres)"
                             model.Policy.TableFootprint
                             editable
                             PolicyTableFootprintChanged
                             dispatch
+                        label
+                            "Enter the table edges relative to Axol: nearest/farthest in front, then right/left. Height sets only the surface level."
+                            12.
+                            true
                         CheckBox.create
-                            [ CheckBox.content "The workspace is clear; I will supervise movement"
+                            [ CheckBox.content (
+                                  if work.TableMode = ModelLed then
+                                      "I will supervise movement; manual table collision checking is off"
+                                  else
+                                      "The workspace is clear; I will supervise movement"
+                              )
                               CheckBox.isChecked model.ClearWorkspace
                               CheckBox.isEnabled editable
                               CheckBox.onIsCheckedChanged (fun e ->
@@ -451,7 +520,7 @@ module WorkspaceView =
                                             Arm
                                             dispatch ]
                                   card [ NavigationView.view model dispatch ]
-                                  card [ ArmView.view model dispatch ] ]
+                                  card [ PosePanelView.entry model dispatch ] ]
                         ) ] ]
         )
 
@@ -562,10 +631,25 @@ module WorkspaceView =
                                         Border.cornerRadius 10.
                                         Border.padding (Thickness(8., 12.))
                                         Border.child (
-                                            match work.Page with
-                                            | TasksPage -> tasks model dispatch
-                                            | ManualPage -> manual model dispatch
-                                            | SetupPage -> setup model dispatch
+                                            match model.PosePanel.IsOpen, work.Page with
+                                            | true, _ -> PosePanelView.view model dispatch
+                                            | _, TasksPage -> tasks model dispatch
+                                            | _, ManualPage -> manual model dispatch
+                                            | _, SetupPage ->
+                                                if model.PosePanel.EditingTable then
+                                                    DockPanel.create
+                                                        [ DockPanel.children
+                                                              [ Button.create
+                                                                    [ DockPanel.dock Dock.Top
+                                                                      Button.name "ReturnToPoses"
+                                                                      Button.content "← Back to pose controls"
+                                                                      Button.onClick (fun _ ->
+                                                                          dispatch (PoseControls ReturnToPosePanel)) ]
+                                                                :> IView
+                                                                setup model dispatch ] ]
+                                                    :> IView
+                                                else
+                                                    setup model dispatch
                                         ) ]
                               ) ]
                         ContentControl.create [ Grid.column 1; ContentControl.content observation ] ] ]

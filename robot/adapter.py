@@ -124,7 +124,8 @@ class Controller:
 
     @staticmethod
     def positioning_binding(message):
-        binding={key:message.get(key) for key in ("token","arm_generation","arm_epoch","model_id","pose_digest","plan_id")}
+        binding={key:message.get(key) for key in ("token","arm_generation","arm_epoch","model_id","pose_digest","plan_id","carry_policy")}
+        if binding["carry_policy"] != "forward_fold_v1": raise ValueError("Forward-fold positioning policy required")
         for key in ("token","arm_generation","plan_id"): binding[key]=str(uuid.UUID(binding[key] or ""))
         if type(binding["arm_epoch"]) is not int or any(not isinstance(binding[key],str) or len(binding[key])!=64 for key in ("model_id","pose_digest")):
             raise ValueError("Invalid positioning binding")
@@ -190,7 +191,7 @@ class Controller:
         return {"generation": self.generation, "epoch": self.epoch, "armed": self.armed,
                 "enabled": self.driver.enabled, "requested": self.motion.__dict__,
                 "parked": self.driver.parked, "fault": self.fault or self.driver.fault,
-                "simulation": self.driver.simulation, "reason": self.reason, "positioning_version": 1, "frame_epoch": self.frame_epoch}
+                "simulation": self.driver.simulation, "reason": self.reason, "positioning_version": 1, "carry_policy": "forward_fold_v1", "frame_epoch": self.frame_epoch}
 
     def reply(self, kind, sequence, error=None):
         # Advertise a conservative clock lower bound. Windows Python 3.12 uses

@@ -303,9 +303,12 @@ type MotionTests() =
         let action =
             Fixture.element
                 {| kind = "preparation_raise"
+                   carry_policy = "forward_fold_v1"
                    model_id = Fixture.model.Id
                    request_id = "cancelled"
-                   preparation_binding = {| arm_epoch = 1 |} |}
+                   preparation_binding =
+                    {| arm_epoch = 1
+                       carry_policy = "forward_fold_v1" |} |}
 
         Assert.ThrowsAny<OperationCanceledException>(fun () ->
             MotionPlanning.plan
@@ -508,9 +511,12 @@ type MotionTests() =
             let request =
                 Fixture.request
                     {| kind = "preparation_raise"
+                       carry_policy = "forward_fold_v1"
                        model_id = Fixture.model.Id
                        request_id = "disconnect"
-                       preparation_binding = {| arm_epoch = 1 |} |}
+                       preparation_binding =
+                        {| arm_epoch = 1
+                           carry_policy = "forward_fold_v1" |} |}
 
             let envelope =
                 Fixture.json
@@ -530,3 +536,259 @@ type MotionTests() =
 
             Assert.True(result.GetProperty("ok").GetBoolean(), result.GetRawText())
         }
+
+
+type ForwardCarryTests() =
+    let model = Fixture.model
+
+    let pair left =
+        let q = left |> List.map (fun value -> value * Math.PI / 180.)
+        q @ List.map (~-) q
+
+    [<Fact>]
+    member _.``Every old rear fold is rejected by the front carry contract``() =
+        for a in [ -75.; -60.; -45. ] do
+            for b in [ -70.; -55. ] do
+                for c in [ -120.; -90. ] do
+                    for d in [ 100.; 120.; 140. ] do
+                        Assert.True(CarryPolicy.validate model (pair [ a; b; c; d; 0.; 0.; 0. ]) |> Result.isError)
+
+    [<Fact>]
+    member _.``Forward candidates satisfy independent geometry and finger axis checks``() =
+        let candidates = CarryPolicy.candidates model
+        Assert.NotEmpty candidates
+
+        for q in candidates do
+            MotionGeometry.check model q None None None |> ignore
+            let frames = MotionModel.frames model q
+            let boxes = MotionGeometry.boxesFromFrames model frames |> Map.ofList
+
+            for side, sign in [ "left", 1.; "right", -1. ] do
+                Assert.True(
+                    boxes[side + "_gripper"]
+                    |> List.forall (fun p -> p.X >= 0.079999 && sign * p.Y >= 0.)
+                )
+
+                let tip =
+                    MotionGeometry.tipsFromFrames frames
+                    |> List.item (if side = "left" then 0 else 1)
+
+                let palm = frames[side + "_gripper"].Position
+                Assert.True((tip.X - palm.X) / 0.145 >= Math.Sqrt(0.5) - 1e-8)
+                Assert.True(frames[side + "_w0"].Position.X - frames[side + "_e2"].Position.X >= 0.02)
+
+        let known = pair [ -45.; -40.; 30.; 140.; 0.; 0.; 0. ]
+        Assert.Equal(Ok(), CarryPolicy.validate model known)
+
+        Assert.True(
+            CarryPolicy.validate model ((List.skip 7 known) @ (List.take 7 known))
+            |> Result.isError
+        )
+
+    [<Fact>]
+    member _.``Ranking trades at most fifty millimetres for a narrower fold``() =
+        let route forward width rear seconds =
+            ({ Forward = forward
+               Width = width
+               Rear = rear
+               Left = width / 2.
+               Right = width / 2.
+               MinimumZ = 0. }
+            : SweepBounds),
+            seconds
+
+        let shortest = route 0.30 1.6 0.5 20.
+        let tucked = route 0.34 1.0 0.4 30.
+        let tooFar = route 0.351 0.8 0.2 10.
+        let ranked = CarryPolicy.rank fst snd [ tooFar; shortest; tucked ]
+        Assert.Equal(tucked, List.head ranked)
+        Assert.Equal(tooFar, List.last ranked)
+        let narrower = route 0.34 1.0001 0.8 50.
+        let quicker = route 0.34 1.0002 0.2 10.
+        Assert.Equal(narrower, CarryPolicy.rank fst snd [ quicker; narrower ] |> List.head)
+
+
+    [<Fact>]
+    member _.``Missing forward policy is rejected before route search``() =
+        let error =
+            Assert.ThrowsAny<ArgumentException>(fun () ->
+                Fixture.run
+                    {| kind = "preparation_raise"
+                       model_id = model.Id |}
+                |> ignore)
+
+        Assert.Contains("Forward-fold", error.Message)
+
+    [<Fact>]
+    member _.``Interrupted rear pose reaches front carry with frozen hardware geometry``() =
+        let start =
+            [ -1.022214293
+              -0.7847215533
+              -0.9972985983
+              1.385266066
+              -0.0351228714
+              -0.04189145565
+              -0.09072041512
+              1.013777494
+              0.8065804839
+              1.274111032
+              -1.44432354
+              0.2690739632
+              0.03502500057
+              -0.01838159561 ]
+
+        let request =
+            Fixture.json
+                {| start = start
+                   action =
+                    {| kind = "preparation_raise"
+                       carry_policy = "forward_fold_v1"
+                       model_id = model.Id
+                       request_id = "interrupted"
+                       preparation_binding =
+                        {| arm_epoch = 1
+                           carry_policy = "forward_fold_v1" |} |} |}
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                request
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        let target = MotionJson.numbers 14 (result.GetProperty "target")
+        Assert.Equal(Ok(), CarryPolicy.validate model target)
+        Assert.Equal<float list>(start, MotionJson.numbers 14 (result.GetProperty "start"))
+        Assert.True(result.GetProperty("duration").GetDouble() <= 600.)
+        let reference = MotionGeometry.references model start start
+
+        for row in result.GetProperty("path").EnumerateArray() do
+            MotionGeometry.check model (MotionJson.numbers 14 row) (Some reference) None None
+            |> ignore
+
+
+    [<Fact>]
+    member _.``Model led task geometry is optional but authority and native bounds remain required``() =
+        let actions =
+            [ for index in 1..32 ->
+                  Fixture.native
+                  |> List.mapi (fun i q -> if i = 6 then q + float index * 0.0001 else q) ]
+
+        let action mode supervised workspace predictions =
+            {| kind = "task_policy"
+               state = Fixture.native
+               actions = predictions
+               workspace = workspace
+               table_mode = mode
+               supervised = supervised
+               run_id = "model-led-run"
+               latency_budget = 1.0 |}
+
+        let absent = JsonSerializer.SerializeToElement(null: obj | null)
+        let result = Fixture.run (action "model_led" true absent actions)
+        Assert.Equal("model_led", result.GetProperty("table_mode").GetString())
+        Assert.False(result.TryGetProperty("workspace") |> fst)
+        let first = result.GetProperty("path16").EnumerateArray() |> Seq.head
+        Assert.Equal(16, first.GetArrayLength())
+
+        for mode, supervised in [ "measured", true; "model_led", false; "unknown", true ] do
+            Assert.ThrowsAny<ArgumentException>(fun () -> Fixture.run (action mode supervised absent actions) |> ignore)
+            |> ignore
+
+        let invalid = actions |> List.map (List.mapi (fun i q -> if i = 7 then 1.1 else q))
+
+        Assert.ThrowsAny<ArgumentException>(fun () -> Fixture.run (action "model_led" true absent invalid) |> ignore)
+        |> ignore
+
+        let obstacle =
+            Fixture.element
+                {| height = 1.5
+                   near = -0.5
+                   far = 2.
+                   right = -2.
+                   left = 2. |}
+
+        let rejected =
+            Assert.Throws<MotionGeometryRejected>(fun () ->
+                Fixture.run (action "measured" true obstacle actions) |> ignore)
+
+        match (rejected :> exn) with
+        | MotionGeometryRejected(TableIntersection _) -> ()
+        | _ -> failwith "Expected a table intersection rejection"
+
+        let reference = Fixture.run (action "model_led" true obstacle actions)
+        Assert.Equal(obstacle.GetRawText(), reference.GetProperty("workspace").GetRawText())
+
+type DefaultPoseTests() =
+    [<Fact>]
+    member _.``Both fixed defaults validate and routes minimize forward corridor``() =
+        let model = Fixture.model
+        let vr = DefaultPose.target model VrReady
+        Assert.Equal(18., vr[3] * 180. / Math.PI, 8)
+        Assert.Equal(-5., vr[1] * 180. / Math.PI, 8)
+        Assert.Equal<float list>(model.TrainingReady, DefaultPose.target model TableReady)
+
+        let interrupted =
+            [ -1.022214293
+              -0.7847215533
+              -0.9972985983
+              1.385266066
+              -0.0351228714
+              -0.04189145565
+              -0.09072041512
+              1.013777494
+              0.8065804839
+              1.274111032
+              -1.44432354
+              0.2690739632
+              0.03502500057
+              -0.01838159561 ]
+
+        for start, pose in
+            [ List.replicate 14 0., VrReady
+              vr, TableReady
+              model.TrainingReady, VrReady
+              interrupted, TableReady ] do
+            let request =
+                Fixture.json
+                    {| start = start
+                       action =
+                        {| kind = DefaultPose.profile pose
+                           model_id = model.Id
+                           request_id = "defaults"
+                           carry_policy = "forward_fold_v1"
+                           default_pose_policy = DefaultPose.policy
+                           preparation_binding =
+                            {| carry_policy = "forward_fold_v1"
+                               default_pose_policy = DefaultPose.policy
+                               location = "away_from_table" |} |} |}
+
+            let plan =
+                MotionPlanning.plan
+                    MotionPlanning.defaults
+                    model
+                    request
+                    (Fixture.element {| default_contact_threshold = 6. |})
+                    ignore
+                    CancellationToken.None
+                |> Async.RunSynchronously
+
+            let target = MotionJson.numbers 14 (plan.GetProperty "target")
+            Assert.Equal<float list>(DefaultPose.target model pose, target)
+
+            let maximum =
+                max (MotionGeometry.bounds model start).Forward (MotionGeometry.bounds model target).Forward
+                + 0.02
+
+            Assert.True(
+                plan.GetProperty("preparation_preview").GetProperty("bounds").GetProperty("forward").GetDouble()
+                <= maximum + 1e-7
+            )
+
+            for row in plan.GetProperty("path").EnumerateArray() do
+                MotionGeometry.check model (MotionJson.numbers 14 row) None None None |> ignore
+
+            Assert.False(plan.TryGetProperty("native_reset") |> fst)

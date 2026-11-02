@@ -118,7 +118,12 @@ async def serve_authority(socket,controller,token,is_owner):
                     from dataclasses import replace
                     controller.state=replace(controller.state,last_authority=controller.clock())
                 elif outcome in ('expired','revoked'):
-                    if controller.state.phase=='moving':controller.stop('Remote movement authority expired or revoked; 500 ms budget; hold retained')
+                    if controller.state.phase=='moving':
+                        age=message.get('age_ms')
+                        reason=('Remote movement authority expired; 500 ms input deadline elapsed' if outcome=='expired' else
+                                f'UI authority snapshot stale: {age:.1f} ms exceeds 100 ms' if type(age) in (int,float) and age>UI_SNAPSHOT_MS else
+                                'Movement authority explicitly revoked by the app')
+                        controller.stop(reason+'; hold retained')
                     else:controller.remote_authority.revoke()
             reply=json.dumps(dict(version=1,kind='authority_ack',generation=generation,sequence=sequence,
                                   server_time=clock_lower_bound(controller.clock),outcome=outcome))

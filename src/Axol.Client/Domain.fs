@@ -112,7 +112,8 @@ type NavigationStep =
       Direction: NavigationDirection }
 
 type PositioningBinding =
-    { PlanId: Guid
+    { CarryPolicy: Axol.Motion.CarryPolicy
+      PlanId: Guid
       Token: Guid
       ArmGeneration: Guid
       ArmEpoch: int64

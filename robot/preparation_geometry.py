@@ -97,13 +97,45 @@ def normalization_reference(model, envelope, measured):
     return start, span, minimum, bottoms, metadata
 
 
-def carry_targets(model):
-    result = []
-    for angles in itertools.product((-75, -60, -45), (-70, -55), (-120, -90), (100, 120, 140)):
-        left = np.radians([*angles, 0, 0, 0])
-        goal = np.r_[left, -left]
-        frames = model.transforms(goal)
-        if (min(tip[2] for tip in model.tips(goal)) >= .67
-                and min(frames[s+"_e2"][2, 3] for s in ("left", "right")) >= .65):
-            result.append(goal)
-    return result
+CARRY_POLICY = "forward_fold_v1"
+
+def require_carry_policy(value):
+    if value != CARRY_POLICY:
+        raise ValueError("Forward-fold carry support required; update matching app and adapters")
+
+def validate_forward_carry(model, q):
+    """Independent endpoint acceptance; candidate generation belongs to the app."""
+    model.validate_measured(q)
+    envelope = Envelope(model)
+    frames = model.transforms(q)
+    boxes = dict(zip((name for name, _ in envelope.boxes), envelope.boxes_at(q)))
+    front = max(boxes[name][:, 0].max() for name in ("base", "s1"))
+    tips = model.tips(q)
+    for index, (side, sign) in enumerate((("left", 1), ("right", -1))):
+        hand = boxes[side + "_gripper"]
+        elbow = frames[side + "_e2"][:3, 3]
+        wrist = frames[side + "_w0"][:3, 3]
+        direction = -frames[side + "_gripper"][:3, 2]
+        checks = (
+            (hand[:, 0].min() >= front + .02 - 1e-9, "open-gripper envelope must be 20 mm ahead of the torso"),
+            (direction[0] >= np.cos(np.pi / 4) - 1e-9, "gripper must point within 45 degrees of robot front (+X)"),
+            (wrist[0] - elbow[0] >= .02 - 1e-9, "wrist must be at least 20 mm forward of the elbow"),
+            ((sign * hand[:, 1]).min() >= -1e-9, "hand must remain on its own side of the robot"),
+            (tips[index][2] >= .67 - 1e-9, "hand tip must reach 0.67 m"),
+            (elbow[2] >= .65 - 1e-9, "elbow must reach 0.65 m"))
+        for passed, reason in checks:
+            if not passed:
+                raise ValueError(f"Forward carry: {side} {reason}")
+
+
+DEFAULT_POSE_POLICY = "compact_defaults_v1"
+DEFAULT_PROFILES = ("preparation_default_vr", "preparation_default_table")
+
+def default_pose_target(profile):
+    if profile == "preparation_default_vr":
+        left = np.deg2rad([-9., -5., 0., 18., 0., 0., -9.])
+        return np.r_[left, -left]
+    if profile == "preparation_default_table":
+        state = asset("training_ready_pose.json")["native_state"]
+        return np.asarray(state[:7] + state[8:15])
+    raise ValueError("Unknown default pose")

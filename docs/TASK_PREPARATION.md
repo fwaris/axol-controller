@@ -1,30 +1,40 @@
 # Task preparation
 
-Use **Tasks → Prepare for task** for the staged workflow. Connect remains read-only.
+Use **Set pose → Position robot** from Tasks or Manual controls for the staged workflow.
+Reusable **VR ready** and **Table ready** destinations are in the **Poses** tab;
+see [Default ready poses](DEFAULT_POSES.md). Connect remains read-only.
 Physical enabling, each arm Start, wheel Arm and task Start remain operator actions.
 
-1. **Check support** verifies adapter capabilities only; it does not plan or move
-   the arms. After the persistent Supported result, confirm **I will supervise;
-   the workspace is clear** in this section, then explicitly **Enable arms** to
-   hold their measured pose. **Plan compact raise** away from the table.
+**Position robot is manual keyboard driving.** Preview arm fold computes a path for
+raising/folding the arms; it does not plan a base route or move the wheels. After
+reviewed folding and verified hold, explicitly prepare and arm the wheels. The driving
+controls remain visible before that point with a short explanation of the lock. Use
+Shift + W/S for forward/back, A/D for sideways motion, and Q/E for turning. Release to
+stop; Space disarms; Stop & park completes positioning. The visible Position robot tab
+accepts these keys whether opened from Tasks or Manual controls; leaving it stops input.
+
+1. Adapter support is checked automatically. Confirm the clear workspace and explicitly
+   **Enable hold**, then **Preview arm fold** away from the table.
    Review the actual route in Actions and its full swept bounds. Confirm the displayed
-   envelope is clear, then explicitly Start. No ordinary saved-pose fallback is used.
-2. After verified carry arrival, enter **Positioning hold**. Prepare the wheels
+   envelope is clear, then explicitly **Start folding arms**. No ordinary saved-pose fallback is used.
+2. After verified carry arrival, choose **Enable manual driving mode**. Prepare the wheels
    stationary, release all keys, then Arm positioning wheels. Hold Shift with
    W/S/A/D/Q/E. Demand is capped at 0.05 (one quarter of normal manual demand).
    Space disarms. Arms remain fixed; arm/gripper/lift/navigation/task operations
    are blocked. Entering the mode cannot move the base.
 3. **Stop & park** waits for a correlated Stop acknowledgement and actual parking
-   before restoring arm manipulation. Old table measurements are cleared.
-   In Setup, enter height and footprint in the new parked robot frame. Confirm them
-   in Prepare for task; the adapter acknowledges that specific geometry.
-4. **Plan training-ready unfold** generates a new measured-start, table-aware route.
+   before restoring arm manipulation. The old table footprint and geometry confirmation are cleared.
+   Setup starts tabletop height at **30 inches (0.762 m)** as an editable estimate.
+   An entered height is preserved; blank/older settings use this default. Review the
+   height and enter a fresh footprint in the new parked robot frame. Confirm both
+   in the Position robot tab; the adapter acknowledges that specific geometry.
+4. **Preview move to Table ready** generates a new measured-start, table-aware route.
    Review and confirm its envelope, then explicitly Start. The target remains
    the recorded episode 0 / frame 352 pose. Task execution needs its existing Start.
 
 Preparation failures show a persistent, dismissible error notification, even when
 another page is open or the preparation panel is scrolled. Click it to return to
-Tasks. Repeated telemetry does not repeat the notification; a failed retry does.
+the relevant pose controls. Repeated telemetry does not repeat the notification; a failed retry does.
 A rejected route leaves the arms holding with no accepted trajectory. **Reset
 preparation · retain hold** clears that failed session; it does not start movement.
 
@@ -40,15 +50,24 @@ reviewed plan. See [App-side F# arm planning](APP_ARM_PLANNING.md).
 
 ## Geometry and timing
 
-The planner searches deterministic mirrored shoulder-back, shoulder-out, elbow-plane
-and elbow-fold stage orders. Left-arm search seeds in degrees are:
-shoulder 1 −75/−60/−45, shoulder 2 −70/−55, shoulder 3 −120/−90,
-elbow 100/120/140; right values are mirrored. Carry wrist targets remain zero.
-The search also tries coordinated outward/folded intermediate stages, preserving
-the actual asymmetric measured inputs. Wrist changes are part of the validated
-lift; attitude compensation adds small intermediate stops for zero/low starts.
-Direct coordinated segments and individual-joint orders are all checked under
-the same constraints. These are search seeds, not executable presets.
+The versioned `forward_fold_v1` policy defines front as robot-root +X, left as
++Y and up as +Z. At carry arrival the complete conservative open-gripper envelope
+must be at least 20 mm ahead of the frontmost stationary `base`/`s1` geometry.
+Both finger directions (local gripper −Z) must lie within 45° of +X, and each
+`w0` wrist reference must be at least 20 mm ahead of its `e2` elbow reference.
+Each open hand stays on its own side of the root centre plane. Elbows may remain
+beside or behind the torso. The final operating pose remains episode 0/frame 352;
+front carry is a separate raised posture for positioning.
+
+Left-arm endpoint seeds in degrees are shoulder 1 −75/−60/−45/−30/0,
+shoulder 2 −70/−55/−40/−25, shoulder 3 −90/−60/−30/0/30/60/90,
+elbow 100/120/140, wrists zero. Right seeds are mirrored. The app filters these
+using the endpoint policy; they are never directly executable presets. The robot
+independently checks the geometric policy, without reproducing candidate search.
+Coordinated intermediate stages steer toward the selected forward target planes,
+preserving asymmetric measured inputs and validated wrist attitude compensation.
+The endpoint-facing requirements apply to completed carry, not every intermediate
+sample; a measured rear-facing start still needs a newly validated forward route.
 
 If no initial joint-stage lift validates, the search offers a Cartesian lift
 computed independently from each arm's measured pose. It holds the gripper's
@@ -86,8 +105,11 @@ Failure messages identify blocking links, the separation/limit and sample.
 The exact supplied fourteen-joint pose is retained as a regression fixture.
 
 Numerical warmup precedes a 120-second search budget. At most eight shortlisted
-routes are fully validated; accepted routes are ranked by forward reach, total
-lateral extent, rear reach and actual retimed duration. Failure returns no route.
+routes are fully validated. Preliminary routes are processed in bounded,
+deterministic batches so a large search cannot discard already validated work.
+Among accepted routes within 50 mm of the smallest validated forward sweep,
+prefer narrower width, smaller rear extent, then actual retimed duration.
+Failure returns no route and never substitutes the obsolete rear-fold target.
 The existing 0.1 rad/s, 0.2 rad/s² and 0.02 m/s tip limits remain. Each segment
 retains the existing 150-second bound; the preparation sequence is capped at
 600 seconds including execution waits. Intermediate waypoints hold for at least
@@ -115,9 +137,40 @@ A base movement revision distinguishes movement from stationary Stop commands.
 Table confirmation is bound to the parked robot frame; changes invalidate it.
 The exact fresh base epoch and table identity bind each unfold plan and Start.
 The recorded ready pose and parked frame are checked again at task handoff.
-Capabilities must be negotiated with matching adapters. Older adapters reject
-this workflow. Preparation authority and chunk history are never persisted.
+Capabilities, requests, accepted plans and positioning bindings carry the forward-fold
+policy identifier. Missing or incompatible versions reject preparation and base
+arming. Arrival and positioning entry independently verify the fresh measured
+posture; failure retains hold and reports the blocking requirement. Older
+adapters cannot silently substitute the old carry policy. Preparation authority and chunk history are never persisted.
 
 Preview geometry is bounded and sent once per plan. Telemetry carries metadata.
 The retained observation host, visualization toggles, orientation, playback
 controls, raw action inspection and separate camera presentation are preserved.
+
+The preview retains the viewing angle, shows a robot-fixed **Front (+X)** arrow,
+finger-direction arrowheads, and a faint target outline. Review also reports
+target hand forward distances/heights and the full planned swept envelope.
+The full envelope can extend beyond the endpoint; confirm that envelope before Start.
+
+Dragging/resizing Axol on Windows refreshes arm-authority captures from the native
+UI message loop. This does not grant background authority or increase freshness
+limits. Wheel input is cleared on entry; Escape/Space still stop. A blocked UI
+still expires its 100 ms snapshot, and the independent remote deadline remains
+500 ms. Stop diagnostics distinguish UI staleness, explicit revocation and actual
+remote input expiry.
+
+## Forward-fold validation notes
+
+The installed SDK accepted a numerical route from the supplied interrupted
+rear-fold measurements on 2026-11-01. Its target fingertips were about 0.354 m
+forward, 0.435 m to each side and 0.733 m high. The complete sweep was 0.402 m
+forward, 0.618 m each side and 0.670 m rear, with 191.45 s planned duration.
+These are a checked example, not a preset or permission to execute: new planning
+uses fresh measurements and the displayed full envelope still needs review.
+
+Complete zero and asymmetric routes also passed the frozen hardware profile.
+The historical recorded low baseline passes the simulation geometry, but the
+frozen SDK profile rejects that initial posture at `left_e1/lift_plate`:
+20.609 mm separation versus the existing 22.197 mm requirement. That collision
+check is unchanged; an invalid starting posture does not get a fallback route.
+The recorded operating target (episode 0/frame 352) is unchanged.

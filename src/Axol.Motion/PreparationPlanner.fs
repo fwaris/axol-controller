@@ -77,22 +77,6 @@ module PreparationPlanner =
 
         List.ofSeq points
 
-    let private carryTargets (model: MotionModel) =
-        [ for back in [ -75.; -60.; -45. ] do
-              for outward in [ -70.; -55. ] do
-                  for plane in [ -120.; -90. ] do
-                      for fold in [ 100.; 120.; 140. ] do
-                          let left = [ back; outward; plane; fold; 0.; 0.; 0. ] |> List.map radians
-                          let q = left @ (left |> List.map (~-))
-                          let frames = MotionModel.frames model q
-
-                          if
-                              MotionGeometry.tipsFromFrames frames |> List.forall (fun tip -> tip.Z >= 0.67)
-                              && [ "left_e2"; "right_e2" ]
-                                 |> List.forall (fun link -> frames[link].Position.Z >= 0.65)
-                          then
-                              yield q ]
-
     let private wristAttitude (model: MotionModel) (initial: float list) (goal: float list) =
         let start = MotionModel.frames model initial
 
@@ -179,32 +163,33 @@ module PreparationPlanner =
               1. ]
             |> List.map (fun t -> wristAttitude model start (interpolate start goal t)))
 
-    let private coordinated model (current: float list) =
+    let private coordinated (goals: float list list) (current: float list) =
         seq {
             for back in [ -10.; -25.; -35.; -45. ] do
                 for outward in [ -5.; -10.; -20.; -30.; -45.; -55. ] do
                     for fold in [ 5.; 10.; 20.; 40.; 60.; 90. ] do
-                        for plane in [ 0.; 0.25; 0.5; 1. ] do
-                            for wrist in [ Some 0.; Some 0.25; Some 0.5; Some 1.; None ] do
-                                let q = List.toArray current
-                                q[0] <- radians back
-                                q[7] <- radians -back
-                                q[1] <- radians outward
-                                q[8] <- radians -outward
-                                q[3] <- radians fold
-                                q[10] <- radians -fold
-                                q[2] <- current[2] + (radians -90. - current[2]) * plane
-                                q[9] <- current[9] + (radians 90. - current[9]) * plane
+                        for leftPlane, rightPlane in goals |> List.map (fun q -> q[2], q[9]) |> List.distinct do
+                            for plane in [ 0.; 0.25; 0.5; 1. ] do
+                                for wrist in [ Some 0.; Some 0.25; Some 0.5; Some 1.; None ] do
+                                    let q = List.toArray current
+                                    q[0] <- radians back
+                                    q[7] <- radians -back
+                                    q[1] <- radians outward
+                                    q[8] <- radians -outward
+                                    q[3] <- radians fold
+                                    q[10] <- radians -fold
+                                    q[2] <- current[2] + (leftPlane - current[2]) * plane
+                                    q[9] <- current[9] + (rightPlane - current[9]) * plane
 
-                                match wrist with
-                                | Some fraction ->
-                                    for index in [ 4; 5; 6; 11; 12; 13 ] do
-                                        q[index] <- current[index] * (1. - fraction)
+                                    match wrist with
+                                    | Some fraction ->
+                                        for index in [ 4; 5; 6; 11; 12; 13 ] do
+                                            q[index] <- current[index] * (1. - fraction)
 
-                                    yield Array.toList q, false
-                                | None ->
-                                    let goal = Array.toList q
-                                    yield goal, true
+                                        yield Array.toList q, false
+                                    | None ->
+                                        let goal = Array.toList q
+                                        yield goal, true
         }
 
     let private cartesianLift (model: MotionModel) start height ratio (token: CancellationToken) =
@@ -271,6 +256,7 @@ module PreparationPlanner =
         (model: MotionModel)
         request
         (input: JsonElement)
+        (context: JsonElement)
         (report: PlanningProgress -> unit)
         (cancellation: CancellationToken)
         =
@@ -280,11 +266,46 @@ module PreparationPlanner =
             let kind = MotionJson.text (action.GetProperty "kind")
             let raising = kind = "preparation_raise"
 
-            if not raising && kind <> "preparation_unfold" then
+            let destination = DefaultPose.parse kind
+
+            if not raising && kind <> "preparation_unfold" && destination.IsNone then
                 invalidArg "kind" "Unknown preparation operation"
 
             if MotionJson.text (action.GetProperty "model_id") <> model.Id then
                 invalidArg "model" "Preparation model identity mismatch"
+
+            let policy =
+                MotionJson.optional "carry_policy" action
+                |> Option.map MotionJson.text
+                |> Option.defaultValue ""
+                |> CarryPolicy.parse
+                |> function
+                    | Ok value -> value
+                    | Error error -> invalidArg "carry_policy" error
+
+            let binding = action.GetProperty "preparation_binding"
+
+            if
+                MotionJson.optional "carry_policy" binding |> Option.map MotionJson.text
+                <> Some(CarryPolicy.identifier policy)
+            then
+                invalidArg "preparation_binding" "Forward-fold carry binding required"
+
+            if destination.IsSome then
+                if
+                    MotionJson.text (action.GetProperty "default_pose_policy") <> DefaultPose.policy
+                    || MotionJson.text (binding.GetProperty "default_pose_policy")
+                       <> DefaultPose.policy
+                then
+                    invalidArg "default_pose_policy" "Matching compact default-pose support required"
+
+                let location = MotionJson.text (binding.GetProperty "location")
+
+                if
+                    not (List.contains location [ "away_from_table"; "at_table" ])
+                    || (location = "at_table") <> (MotionJson.optional "workspace" action).IsSome
+                then
+                    invalidArg "location" "Confirm the current default-pose workspace"
 
             let measured = MotionJson.numbers 14 (input.GetProperty "start")
             let start, adjustments = MotionGeometry.normalize model "start" measured
@@ -292,9 +313,15 @@ module PreparationPlanner =
 
             let goals =
                 if raising then
-                    carryTargets model
+                    CarryPolicy.candidates model
+                    |> CarryPolicy.rank (MotionGeometry.bounds model) (fun _ -> 0.)
                 else
-                    [ model.TrainingReady ]
+                    [ destination
+                      |> Option.map (DefaultPose.target model)
+                      |> Option.defaultValue model.TrainingReady ]
+
+            if goals.IsEmpty then
+                invalidOp "No forward-fold carry endpoint satisfies this model's posture requirements."
 
             let startBounds = MotionGeometry.bounds model start
 
@@ -308,6 +335,13 @@ module PreparationPlanner =
             let reference =
                 if raising then
                     references
+                elif destination.IsSome then
+                    let endpoint = MotionGeometry.references model goals.Head goals.Head
+
+                    { Tips = []
+                      Grippers =
+                        references.Grippers
+                        |> Map.map (fun name height -> min (floor + 0.02) (min height endpoint.Grippers[name])) }
                 else
                     { Tips = []
                       Grippers = references.Grippers |> Map.map (fun _ _ -> floor + 0.02) }
@@ -315,6 +349,8 @@ module PreparationPlanner =
             let table =
                 if raising then
                     None
+                elif destination.IsSome then
+                    MotionJson.optional "workspace" action |> Option.map MotionGeometry.table
                 else
                     Some(MotionGeometry.table (action.GetProperty "workspace"))
 
@@ -371,6 +407,10 @@ module PreparationPlanner =
                 MotionGeometry.checkFrames model (MotionModel.frames model q) (Some reference) (Some broad) table
                 |> ignore
 
+            if destination.IsSome then
+                MotionGeometry.check model goals.Head (Some reference) (Some(limitsFor goals.Head)) table
+                |> ignore
+
             let errors = ResizeArray<string>()
             let mutable fullyChecked = 0
 
@@ -399,7 +439,7 @@ module PreparationPlanner =
                 | :? InvalidOperationException as error -> Choice2Of2 error.Message
                 | :? ArgumentException as error -> Choice2Of2 error.Message
 
-            let evaluate points =
+            let evaluateBatch points =
                 async {
                     let! results = mapCandidates workers token tryCandidate points
 
@@ -410,18 +450,33 @@ module PreparationPlanner =
                             | Choice2Of2 error ->
                                 errors.Add error
                                 None)
-                        |> List.sortBy _.Score
+                        |> List.distinctBy _.Points
+                        |> fun candidates ->
+                            match candidates with
+                            | [] -> []
+                            | _ ->
+                                let first = candidates |> List.minBy _.Score
+
+                                first
+                                :: (candidates
+                                    |> List.filter ((<>) first)
+                                    |> (if destination.IsSome then
+                                            List.sortBy _.Score
+                                        else
+                                            CarryPolicy.rank _.Bounds (fun candidate ->
+                                                let _, _, _, cost = candidate.Score in cost)))
 
                     for candidate in candidates do
                         if fullyChecked < 8 then
                             token.ThrowIfCancellationRequested()
 
                             let dominated =
-                                accepted
-                                |> List.exists (fun (bound, _, _) ->
-                                    candidate.Bounds.Forward > bound.Forward
-                                    || (candidate.Bounds.Forward = bound.Forward
-                                        && candidate.Bounds.Width > bound.Width))
+                                not accepted.IsEmpty
+                                && candidate.Bounds.Forward > (accepted
+                                                               |> List.map (fun (b, _, _) -> b.Forward)
+                                                               |> List.min)
+                                                              + (if destination.IsSome then 1e-7 else 0.05)
+                                                              + 1e-9
 
                             if not dominated then
                                 fullyChecked <- fullyChecked + 1
@@ -453,6 +508,22 @@ module PreparationPlanner =
                     return not accepted.IsEmpty
                 }
 
+            let evaluate points =
+                let rec batches remaining =
+                    async {
+                        match remaining with
+                        | [] -> return not accepted.IsEmpty
+                        | batch :: rest ->
+                            let! found = evaluateBatch batch
+
+                            if found || fullyChecked >= 8 then
+                                return found
+                            else
+                                return! batches rest
+                    }
+
+                points |> List.chunkBySize 96 |> batches
+
             let tails prefixes =
                 [ for prefix in prefixes do
                       for goal in goals do
@@ -469,7 +540,7 @@ module PreparationPlanner =
                 emit "Checking direct preparation routes" 0 goals.Length
                 let! _ = evaluate (tails [ [ start ] ])
 
-                if accepted.IsEmpty && raising && fullyChecked < 8 then
+                if accepted.IsEmpty && (raising || destination.IsSome) && fullyChecked < 8 then
                     emit "Calculating measured upward and sideways lifts" 0 18
 
                     let! adaptive =
@@ -523,7 +594,7 @@ module PreparationPlanner =
 
                         let nodes =
                             [ for prefix in beam do
-                                  for goal, attitude in coordinated model (List.last prefix) do
+                                  for goal, attitude in coordinated goals (List.last prefix) do
                                       yield prefix, goal, attitude ]
 
                         let! results =
@@ -585,12 +656,24 @@ module PreparationPlanner =
                     |> Seq.map (fun (error, count) -> $"{count} × {error}")
                     |> String.concat "; "
 
-                invalidOp ("No validated app-side preparation route. " + details)
+                invalidOp (
+                    (if destination.IsSome then
+                         "No validated compact route to " + DefaultPose.name destination.Value + ". "
+                     elif raising then
+                         "No validated forward-fold carry route. "
+                     else
+                         "No validated table-aware operating route. ")
+                    + details
+                )
 
             let bounds, trajectory, limits =
                 accepted
-                |> List.minBy (fun (bounds, trajectory, _) ->
-                    bounds.Forward, bounds.Width, bounds.Rear, trajectory.Duration)
+                |> (if destination.IsSome then
+                        List.sortBy (fun (bounds, trajectory, _) ->
+                            bounds.Forward, bounds.Width, bounds.Rear, trajectory.Duration)
+                    else
+                        CarryPolicy.rank (fun (bounds, _, _) -> bounds) (fun (_, trajectory, _) -> trajectory.Duration))
+                |> List.head
 
             emit "Plan calculated; waiting for robot acceptance" 1 1
             let samples = trajectory.Positions |> List.toArray
@@ -624,7 +707,8 @@ module PreparationPlanner =
 
             let preview =
                 MotionResult.objectOf
-                    [ "profile", MotionResult.value kind
+                    [ "carry_policy", MotionResult.value (CarryPolicy.identifier policy)
+                      "profile", MotionResult.value kind
                       "model_id", MotionResult.value model.Id
                       "start", MotionResult.value start
                       "target", MotionResult.value (List.last trajectory.Positions)
@@ -642,14 +726,34 @@ module PreparationPlanner =
                        |> fun item -> item :> System.Text.Json.Nodes.JsonNode)
                       "preparation_binding", MotionResult.raw (action.GetProperty "preparation_binding") ]
 
-            if not raising then
+            if table.IsSome then
                 preview["workspace"] <- MotionResult.raw (action.GetProperty "workspace")
 
+            if destination.IsSome then
+                preview["default_pose_policy"] <- MotionResult.value DefaultPose.policy
+
             let extras =
-                [ "preparation_profile", MotionResult.value kind
+                [ "carry_policy", MotionResult.value (CarryPolicy.identifier policy)
+                  "preparation_profile", MotionResult.value kind
                   "request_id", MotionResult.value requestId
                   "preparation_preview", preview
                   "preparation_binding", MotionResult.raw (action.GetProperty "preparation_binding") ]
+
+            let extras =
+                if destination.IsSome then
+                    [ "default_pose_policy", MotionResult.value DefaultPose.policy ]
+                    @ (if destination = Some VrReady then
+                           let threshold = MotionJson.number (context.GetProperty "default_contact_threshold")
+
+                           if threshold <= 0. then
+                               invalidArg "context" "Positive contact guard required"
+
+                           [ "rest_contact_threshold", MotionResult.value threshold ]
+                       else
+                           [])
+                    @ extras
+                else
+                    extras
 
             return MotionResult.create model request trajectory.Positions adjustments extras
         }

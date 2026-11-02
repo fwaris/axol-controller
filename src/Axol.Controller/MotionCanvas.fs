@@ -132,7 +132,12 @@ type MotionCanvas() as this =
             let links, workspace =
                 match scene with
                 | VisualizationScene value -> value.Links, None
-                | ValidatedScene plan -> plan.Links, Some plan.Workspace
+                | ValidatedScene plan ->
+                    plan.Links,
+                    (if plan.TableMode = MeasuredTable then
+                         plan.Workspace
+                     else
+                         None)
                 | PreparationScene plan -> plan.Links, plan.Workspace
 
             let corners =
@@ -217,7 +222,7 @@ type MotionCanvas() as this =
             let arrow = Pen(brush "#9BB8CB", 2.)
             context.DrawLine(arrow, tip, Point(tip.X - 7. * dx + 3. * dy, tip.Y - 7. * dy - 3. * dx))
             context.DrawLine(arrow, tip, Point(tip.X - 7. * dx - 3. * dy, tip.Y - 7. * dy + 3. * dx))
-            caption "Front" "#9BB8CB" (Point(tip.X + 5., tip.Y + 4.))
+            caption "Front (+X)" "#9BB8CB" (Point(tip.X + 5., tip.Y + 4.))
 
             let cursor = Math.Clamp(position, 0., 1.) * float (links.Length - 1)
             let index = min (links.Length - 1) (int cursor)
@@ -229,6 +234,27 @@ type MotionCanvas() as this =
                 else
                     List.map2 (List.map2 (fun a b -> a + (b - a) * blend)) links[index] links[index + 1]
 
+            let handArrow color (points: float list list) offset =
+                let origin, tip = project points[offset + 7], project points[offset + 8]
+                let length = max 1. (Math.Sqrt((tip.X - origin.X) ** 2. + (tip.Y - origin.Y) ** 2.))
+                let dx, dy = (tip.X - origin.X) / length, (tip.Y - origin.Y) / length
+                let pen = Pen(brush color, 2.)
+                context.DrawLine(pen, origin, tip)
+                context.DrawLine(pen, tip, Point(tip.X - 8. * dx + 4. * dy, tip.Y - 8. * dy - 4. * dx))
+                context.DrawLine(pen, tip, Point(tip.X - 8. * dx - 4. * dy, tip.Y - 8. * dy + 4. * dx))
+
+            match scene with
+            | PreparationScene _ ->
+                let target = List.last links
+                line "#286057" 2. (List.take 9 target)
+                line "#66563D" 2. (List.skip 9 target)
+                handArrow "#3F8E81" target 0
+                handArrow "#8B7553" target 9
+                caption "Faint outline: target · arrows: fingers" "#9BB8CB" (Point(8., 8.))
+            | _ -> ()
+
+            handArrow "#60D9C7" joints 0
+            handArrow "#DBB77D" joints 9
             line "#4B627C" 3. [ joints[0]; joints[9] ]
             line "#60D9C7" 4. (joints |> List.take 9)
             line "#DBB77D" 4. (joints |> List.skip 9)

@@ -132,6 +132,8 @@ freshness, identity, speed, acceleration, tip-speed and contact guards remain.
 See [App-side F# arm planning](docs/APP_ARM_PLANNING.md) for inputs, transport,
 model validation, measured timings and the blocked SDK VR-reset endpoint.
 
+Task preparation now raises into **forward-fold carry**: complete open hands ahead of the torso, fingers facing robot-front +X, and a narrower fold within 50 mm of the smallest validated forward sweep. Position the base, park, confirm fresh table geometry, then review the separate route to the unchanged recorded operating pose. Matching app/adapter support is required. See [Task preparation](docs/TASK_PREPARATION.md).
+
 Each window retains one authenticated planning host and bounded immutable-model
 cache. Requests use a separate reverse SSH channel; high-rate camera presentation
 and animation stay outside Elmish. Planning progress is generation/epoch-bound.
@@ -242,3 +244,22 @@ trajectory contracts can follow those conventions with an Axol SDK adapter;
 LeRobot is useful for recording demonstrations and learning camera-guided actions.
 
 Fine-tuned policy with mandatory simulator review: [workflow and setup](docs/POLICY_PREVIEW.md).
+
+Two reusable [default ready poses](docs/DEFAULT_POSES.md) are available in Tasks and Manual controls: **VR ready** with slightly bent elbows and **Table ready** at the recorded operating posture. Each uses a freshly reviewed route that prioritizes minimal forward sweep and permits sideways clearance.
+
+### Focused pose controls
+
+Open **Set pose** from Tasks or Manual controls. **Poses** offers VR ready and Table ready;
+**Position robot** guides front carry, driving, parking, and table readiness. **Advanced**
+contains saved poses, joint controls, Cosmos, and SDK recovery. The panel shows only the
+current step, with technical information under Details. Review bounds and explicit
+Enable hold / Plan / Start actions remain separate. Back preserves task drafts and active
+workflow state. See [Default ready poses](docs/DEFAULT_POSES.md).
+
+
+Model-led arm tasks can run without manually entering a table footprint: clear
+**Check measured table geometry for tasks** in Tasks or Setup, then confirm
+supervision and use the existing Prepare / Start controls. The UI marks table
+collision checking as off; robot-local checks and the 500 ms authority deadline
+remain. Preparation pose routes and their table/frame bindings remain checked.
+See [task workspace details](docs/TASK_WORKSPACE.md#model-led-task-environment).

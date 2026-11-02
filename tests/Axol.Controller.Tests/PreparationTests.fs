@@ -11,31 +11,54 @@ open Xunit
 module PreparationFixtures =
     let review () =
         let model = TaskFixtures.ready ReviewInference
-        let arm = model.Arms.Telemetry.Value
+        // Bounded preview from a fully validated zero-to-front-carry hardware-profile route.
+        use document =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "front-carry-preview.json")))
+
+        let fixture = document.RootElement
+
+        let number name =
+            fixture.GetProperty(name: string).GetDouble()
+
+        let vector (value: JsonElement) =
+            value.EnumerateArray() |> Seq.map _.GetDouble() |> Seq.toList
+
+        let links =
+            fixture.GetProperty("links").EnumerateArray()
+            |> Seq.map (fun row -> row.EnumerateArray() |> Seq.map vector |> Seq.toList)
+            |> Seq.toList
+
+        let bounds = fixture.GetProperty("bounds")
+        let limits = fixture.GetProperty("limits")
+
+        let arm =
+            { model.Arms.Telemetry.Value with
+                Measured = fixture.GetProperty("start") |> vector |> ArmPose.ofValues }
 
         let plan: PreparationPlan =
-            { Id = Guid.NewGuid()
+            { CarryPolicy = Axol.Motion.ForwardFoldV1
+              Id = Guid.NewGuid()
               RequestId = Guid.NewGuid()
               Epoch = arm.Epoch
               ModelId = arm.ModelId
               Digest = String.replicate 64 "b"
               Kind = RaiseToCarry
-              Duration = 262.
-              Stages = [ 90.; 156.; 183.; 262. ]
+              Duration = number "duration"
+              Stages = fixture.GetProperty("stages") |> vector
               Start = arm.Measured
-              Target = arm.Measured
-              Links = List.replicate 33 TrainingReadyPose.reference.Links
+              Target = fixture.GetProperty("target") |> vector |> ArmPose.ofValues
+              Links = links
               Workspace = None
               Bounds =
-                { Forward = 0.096
-                  Rear = 0.79
-                  Left = 0.58
-                  Right = 0.58
-                  Width = 1.16 }
+                { Forward = bounds.GetProperty("forward").GetDouble()
+                  Rear = bounds.GetProperty("rear").GetDouble()
+                  Left = bounds.GetProperty("left").GetDouble()
+                  Right = bounds.GetProperty("right").GetDouble()
+                  Width = bounds.GetProperty("width").GetDouble() }
               Limits =
-                { Forward = 0.116
-                  Side = 0.98
-                  Rear = 0.88 } }
+                { Forward = limits.GetProperty("forward").GetDouble()
+                  Side = limits.GetProperty("side").GetDouble()
+                  Rear = limits.GetProperty("rear").GetDouble() } }
 
         let telemetryPlan: ArmPlanPreview =
             { Id = plan.Id
@@ -46,11 +69,21 @@ module PreparationFixtures =
               Target = plan.Target
               Duration = TimeSpan.FromSeconds plan.Duration
               TipStart =
-                [ { Forward = 0.1; Left = 0.2; Up = 0.7 }
-                  { Forward = 0.1; Left = -0.2; Up = 0.7 } ]
+                [ for index in [ 8; 17 ] do
+                      let p = links.Head[index] in
+
+                      yield
+                          { Forward = p[0]
+                            Left = p[1]
+                            Up = p[2] } ]
               TipTarget =
-                [ { Forward = 0.1; Left = 0.2; Up = 0.7 }
-                  { Forward = 0.1; Left = -0.2; Up = 0.7 } ] }
+                [ for index in [ 8; 17 ] do
+                      let p = (List.last links)[index] in
+
+                      yield
+                          { Forward = p[0]
+                            Left = p[1]
+                            Up = p[2] } ] }
 
         let prep =
             { Preparation.empty with
@@ -79,13 +112,15 @@ module PreparationFixtures =
           ArmGeneration = arm.Generation
           ArmEpoch = arm.Epoch
           ModelId = arm.ModelId
+          CarryPolicy = Axol.Motion.ForwardFoldV1
           PoseDigest = String.replicate 64 "c" }
 
     let absent: obj | null = Unchecked.defaultof<obj>
 
     let feedback stage (geometry: obj | null) (plan: obj | null) =
         JsonSerializer.Serialize
-            {| kind = "task_preparation"
+            {| carry_policy = "forward_fold_v1"
+               kind = "task_preparation"
                supported = true
                carry_available = true
                message = "fixture"
@@ -100,7 +135,13 @@ module PreparationFixtures =
                epoch = plan.Epoch
                model_id = plan.ModelId
                digest = plan.Digest
-               profile = "preparation_raise"
+               carry_policy = "forward_fold_v1"
+               profile =
+                (match plan.Kind with
+                 | RaiseToCarry -> "preparation_raise"
+                 | UnfoldToReady -> "preparation_unfold"
+                 | MoveToDefault pose -> Axol.Motion.DefaultPose.profile pose)
+               default_pose_policy = Axol.Motion.DefaultPose.policy
                duration = plan.Duration
                stages = plan.Stages
                start = ArmPose.values plan.Start
@@ -279,7 +320,7 @@ module PreparationTests =
                 (PreparationFixtures.feedback "parked" PreparationFixtures.absent PreparationFixtures.absent)
                 held
 
-        Assert.Equal("", parked.Policy.TableHeight)
+        Assert.Equal(initial.Policy.TableHeight, parked.Policy.TableHeight)
         Assert.Equal("", parked.Policy.TableFootprint)
         Assert.False parked.Workspace.Preparation.GeometryConfirmed
 
@@ -372,5 +413,112 @@ module PreparationTests =
             let workspace, _ = TaskWorkspaceStore.loadFrom path
             Assert.Equal(PreparationIdle, workspace.Preparation.Stage)
             Assert.True workspace.Preparation.Plan.IsNone
+        finally
+            File.Delete path
+
+
+    [<Fact>]
+    let missingOrOldCarryCapabilityCannotAuthorizePreparation () =
+        let valid =
+            PreparationFixtures.feedback "idle" PreparationFixtures.absent PreparationFixtures.absent
+
+        Assert.Equal(
+            Some Axol.Motion.ForwardFoldV1,
+            (Preparation.decode valid |> Result.toOption |> Option.get).CarryPolicy
+        )
+
+        for version in [ "rear_fold_v0"; "" ] do
+            let raw = valid.Replace("forward_fold_v1", version)
+            let feedback = Preparation.decode raw |> Result.toOption |> Option.get
+            Assert.True feedback.CarryPolicy.IsNone
+            Assert.False feedback.Supported
+            Assert.False feedback.HasCarry
+            Assert.Contains("Forward-fold", feedback.Notice)
+
+        let model = TaskFixtures.ready ReviewInference
+        let _, effects = PreparationState.update CheckPreparationSupport model
+
+        for effect in effects do
+            match effect with
+            | SendTaskCommand(_, _, payload) -> Assert.Contains("forward_fold_v1", payload)
+            | _ -> ()
+
+
+module DefaultPoseTests =
+    [<Fact>]
+    let planningEitherDefaultRequiresFreshWorkspaceAndOnlyProposes () =
+        let initial, _ = PreparationFixtures.review ()
+
+        let model =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        Preparation =
+                            { Preparation.empty with
+                                Supported = Some true
+                                DefaultsSupported = true } } }
+
+        for pose in [ Axol.Motion.VrReady; Axol.Motion.TableReady ] do
+            Assert.Empty(PreparationState.update (PlanDefaultPose pose) model |> snd)
+
+            let confirmed, _ =
+                PreparationState.update (ConfirmDefaultLocation DefaultAwayFromTable) model
+
+            Assert.True confirmed.Workspace.Preparation.DefaultContext.IsSome
+            let planning, effects = PreparationState.update (PlanDefaultPose pose) confirmed
+            Assert.Equal(PlanningPreparation(MoveToDefault pose), planning.Workspace.Preparation.Stage)
+
+            Assert.True(
+                effects
+                |> List.exists (function
+                    | SendTaskCommand(_, "task_preparation_plan_default", body) ->
+                        body.Contains(Axol.Motion.DefaultPose.profile pose)
+                        && body.Contains("compact_defaults_v1")
+                        && body.Contains("away_from_table")
+                    | _ -> false)
+            )
+
+            Assert.False(
+                effects
+                |> List.exists (function
+                    | SendTaskCommand(_, "task_preparation_start", _) -> true
+                    | _ -> false)
+            )
+
+            let changed =
+                { planning with
+                    Runtime =
+                        { planning.Runtime with
+                            Robot =
+                                planning.Runtime.Robot
+                                |> Option.map (fun robot -> { robot with Epoch = robot.Epoch + 1L }) } }
+
+            let stale, effects = PreparationState.synchronize changed
+            Assert.True stale.Workspace.Preparation.DefaultContext.IsNone
+            Assert.Equal(PreparationInterrupted, stale.Workspace.Preparation.Stage)
+            Assert.NotEmpty effects
+
+    [<Fact>]
+    let oldAdaptersDoNotAdvertiseDefaultPoseSupport () =
+        let raw =
+            PreparationFixtures.feedback "idle" PreparationFixtures.absent PreparationFixtures.absent
+
+        Assert.False((Preparation.decode raw |> Result.toOption |> Option.get).DefaultsSupported)
+
+    [<Fact>]
+    let defaultAuthorityAndSceneAreNotPersisted () =
+        let initial, _ = PreparationFixtures.review ()
+
+        let confirmed, _ =
+            PreparationState.update (ConfirmDefaultLocation DefaultAwayFromTable) initial
+
+        let path =
+            Path.Combine(Path.GetTempPath(), "axol-default-" + Guid.NewGuid().ToString() + ".json")
+
+        try
+            TaskWorkspaceStore.saveTo path confirmed.Workspace confirmed.Policy
+            let restored, _ = TaskWorkspaceStore.loadFrom path
+            Assert.True restored.Preparation.DefaultContext.IsNone
+            Assert.False restored.Preparation.DefaultsSupported
         finally
             File.Delete path

@@ -65,6 +65,7 @@ module ArmProtocol =
             | true, item when
                 item.GetString() = "preparation_raise"
                 || item.GetString() = "preparation_unfold"
+                || (Axol.Motion.DefaultPose.parse (item.GetString() |> Option.ofObj |> Option.defaultValue "")).IsSome
                 ->
                 600.
             | _ -> 150.

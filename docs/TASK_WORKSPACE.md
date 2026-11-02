@@ -14,7 +14,7 @@ Build with `dotnet build Axol.slnx -c Release`, then launch:
 .\scripts\Start-Controller.ps1 -Simulation
 ```
 
-Connect explicitly. Simulation uses the existing local adapter, arm and camera processes; connection alone enables no motors. In Setup, confirm the workspace, enable arm holding, enter measured table coordinates, and explicitly prepare the policy/grippers. Initial gripper preparation may calibrate/open them.
+Connect explicitly. Simulation uses the existing local adapter, arm and camera processes; connection alone enables no motors. In Tasks or Setup, choose Model-led (clear the measured-table checkbox) or measured-table checking. Confirm supervision and explicitly prepare the policy/grippers in Setup. Measured-table mode additionally requires actual table coordinates. Initial gripper preparation may calibrate/open them.
 
 Start the fine-tuned motion service with **Start fine-tuned model**, or `scripts/Start-PolicyServer.ps1`. Its health/model contract must identify `local-v1/iter_000001000`. Configure a separately running local Cosmos vision service with an OpenAI-compatible `/chat/completions` endpoint and structured JSON output. The initial completion settings come from the existing Cosmos configuration; subsequent task settings are independent. **Check local models** checks both services, including an uncertain-evidence vision probe. Both must pass before starting tasks. There is no cloud completion fallback. The simulator's green camera images cannot establish a real object-task success.
 
@@ -97,3 +97,40 @@ Kinematic playback does not simulate contact or prove grasp success. Physical en
 Manual wheel control shows the acknowledged armed/disarmed state and any wheel or arm-control lockout reason. Release all drive keys before arming and keep the controller focused. Wheel inputs are sent every 20 ms independently of acknowledgement latency, with one socket writer, one ordered reply reader and at most 32 outstanding inputs. Arm and navigation transactions remain serialized, and Stop takes priority. Samples carry a conservative robot-clock deadline derived from fresh UI input; the robot rejects expired queued samples and stops at the earlier of that deadline or its 500 ms manual-wheel receipt watchdog (navigation retains 150 ms). The clock estimate uses recent replies with a 5 ms reserve and never advances from wall-clock time. Missing timing support fails closed until the adapter is updated by reconnecting. Expiry and Stop still require a new explicit Arm click; delayed replies cannot restore local authority.
 
 Remote live previews are capped at 320 pixels wide and JPEG quality 40, at up to 5 fps per camera, to reduce interference with timed controls on relayed connections. Native 960x600 policy/task PNG observations retain their independent capture path. A delayed network can still exceed the 500 ms manual-wheel limit; the desktop keeps a bounded timing trace in the local Axol.Controller wheel-fault.log when a wheel command is rejected.
+
+## Optional table geometry at task Start
+
+With **Check measured table geometry for tasks** enabled, Setup → Workspace and preparation requires two separate inputs. **Tabletop height**
+starts at 30 inches / 0.762 m; that estimate is accepted as the height. **Table footprint**
+is the table's near, far, right and left edges in Axol's robot-root metres. Height defines
+the surface level; the footprint locates the occupied table volume for collision checks.
+A missing footprint does not require re-entering a valid height. In measured-table mode, Task Start opens Setup
+and reports the missing/invalid field. Enter actual edge positions rather than copying
+example values; position changes invalidate the old footprint and confirmation.
+
+
+### Model-led task environment
+
+Tasks and Setup expose **Check measured table geometry for tasks**. Turning it
+off selects **Model-led**: learned-policy tasks use the existing camera/state
+inputs and do not require manual table height or footprint entry. This mode does
+not independently validate table contact or other unmodeled scene obstacles;
+the operator confirms supervision before preparing or starting. The existing
+reviewed/continuous choice, explicit Start, and Freeze / Hold behavior remain.
+Changing the environment choice clears that confirmation and any old task
+preview, sends no motion command, and is locked during a run.
+
+The app negotiates `model_led_workspace` support before enabling this path.
+`task_begin` binds `table_mode` (`measured` or `model_led`), explicit `supervised`
+confirmation, and optional known geometry to the run and request digest. F# and
+robot-side acceptance independently check these bindings. Missing mode retains
+strict measured-table behavior; incompatible adapters cannot authorize model-led
+mode. Preferences use optional `task_table_mode` workspace storage; older files
+retain measured-table mode, and no confirmation or authority is restored.
+
+All existing SDK/self-collision, joint, gripper, trajectory, camera/feedback,
+tracking, stationary-base, contact-torque, and 500 ms remote authority checks
+remain. The recorded pose, preparation carry/unfold, parked-frame/table handoff,
+and return-to-start remain unchanged. Already confirmed table geometry, when
+available, is retained as a binding for that unchanged preparation handoff; it
+is not represented as a checked table in a model-led task preview.

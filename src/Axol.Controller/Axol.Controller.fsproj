@@ -6,12 +6,12 @@
   <ItemGroup>
     <Compile Include="ControllerState.fs" /><Compile Include="PreparationState.fs" /><Compile Include="TaskState.fs" /><Compile Include="Notifications.fs" />
     <Compile Include="PolicyView.fs" />
-    <Compile Include="ArmView.fs" />
+    <Compile Include="PosePresentation.fs" /><Compile Include="ArmView.fs" />
     <Compile Include="NavigationView.fs" />
-    <Compile Include="PreparationView.fs" />
+    <Compile Include="PosePanelView.fs" />
     <Compile Include="CameraPanel.fs" />
     <Compile Include="ControllerView.fs" />
-    <Compile Include="MotionCanvas.fs" /><Compile Include="ObservationPanel.fs" /><Compile Include="WorkspaceView.fs" /><Compile Include="AppIcon.fs" /><Compile Include="WorkspaceTray.fs" /><Compile Include="Program.fs" />
+    <Compile Include="MotionCanvas.fs" /><Compile Include="ObservationPanel.fs" /><Compile Include="WorkspaceView.fs" /><Compile Include="AppIcon.fs" /><Compile Include="WorkspaceTray.fs" /><Compile Include="NativeMoveResize.fs" /><Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" /><PackageReference Include="Avalonia.Desktop" />

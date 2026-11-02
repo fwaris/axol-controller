@@ -165,7 +165,9 @@ class Interlock:
                 return "Positioning arm feedback is stale"
             if state.get("fault") or not 0 <= state["error_rad"] <= 2*3.141592653589793/180:
                 return "Positioning arm fault or tracking error above 2 degrees"
-            if any(state.get(key) != binding.get(key) for key in ("token","arm_generation","arm_epoch","model_id","pose_digest","plan_id")):
+            if state.get("carry_policy") != "forward_fold_v1" or binding.get("carry_policy") != "forward_fold_v1":
+                return "Forward-fold positioning policy required"
+            if any(state.get(key) != binding.get(key) for key in ("token","arm_generation","arm_epoch","model_id","pose_digest","plan_id","carry_policy")):
                 return "Positioning session/pose binding expired"
             return None
         except (OSError,KeyError,ValueError,TypeError):

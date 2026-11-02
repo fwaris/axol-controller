@@ -128,12 +128,13 @@ module TaskState =
             && ArmAction.validate (ControllerState.robotIdentity model) arms.ModelId (MoveToSavedPose pose) = Ok()
         | _ -> false
 
-    let private freshRun id generation taskId remaining mode returning name =
+    let private freshRun id generation taskId remaining mode tableMode returning name =
         { Id = id
           Generation = generation
           TaskId = taskId
           Remaining = remaining
           Mode = mode
+          TableMode = tableMode
           Started = now ()
           Pipeline = PipelineIdle
           Motion = NoTaskMotion
@@ -145,7 +146,9 @@ module TaskState =
           Accepted = false }
 
     let private beginTask previewFirst ids (model: Model) =
-        match ids, model.Arms.Telemetry, table model with
+        match ids, model.Arms.Telemetry, TaskTableMode.workspace model.Workspace.TableMode model.Policy with
+        | _ :: _, _, _ when model.Workspace.TableMode = ModelLed && not model.Workspace.ModelLedSupported ->
+            fail "Model-led tasks require the matching updated robot adapter. Reconnect before starting." model
         | id :: remaining, Some arms, Ok measured when
             model.Session.Stage = Ready
             && JointControl.canPlan arms
@@ -155,7 +158,10 @@ module TaskState =
             && model.Workspace.VerifierReady = ServiceReady
             ->
             let card = model.Workspace.Cards |> List.find (fun c -> c.Id = id)
-            let run = freshRun (Guid.NewGuid()) arms.Generation id remaining card.Mode false ""
+
+            let run =
+                freshRun (Guid.NewGuid()) arms.Generation id remaining card.Mode model.Workspace.TableMode false ""
+
             let work = setCard id ActiveTask "" model.Workspace
 
             { model with
@@ -183,10 +189,25 @@ module TaskState =
                      preview_first = previewFirst
                      task = card.Instruction
                      max_seconds = card.LimitSeconds
-                     workspace = tableJson measured |}
+                     table_mode = TaskTableMode.wire run.TableMode
+                     supervised = model.ClearWorkspace
+                     workspace =
+                      match measured with
+                      | Some table -> JsonSerializer.SerializeToElement(tableJson table)
+                      | None -> JsonSerializer.SerializeToElement(null: obj | null) |}
               SaveTaskWorkspace ]
         | [], _, _ -> model, []
-        | _, _, Error error -> fail error model
+        | _, _, Error error ->
+            let stopped, effects = fail error model
+
+            { stopped with
+                Workspace =
+                    { stopped.Workspace with
+                        Page = SetupPage }
+                PosePanel =
+                    { stopped.PosePanel with
+                        IsOpen = false } },
+            effects
         | _ ->
             fail
                 "Connect, prepare the robot, confirm the workspace and check both local model services before Start."
@@ -206,7 +227,7 @@ module TaskState =
         match model.Arms.Telemetry, table model with
         | Some arms, Ok measured when canReturn model && JointControl.canPlan arms ->
             let run =
-                freshRun (Guid.NewGuid()) arms.Generation Guid.Empty [] ContinuousTask true pose.Name
+                freshRun (Guid.NewGuid()) arms.Generation Guid.Empty [] ContinuousTask MeasuredTable true pose.Name
 
             { model with
                 Workspace =
@@ -349,11 +370,22 @@ module TaskState =
                     && value.GetProperty("continuous").GetBoolean()
                     && value.GetProperty("return_to_start").GetBoolean()
 
-                { model with
-                    Workspace =
-                        { model.Workspace with
-                            RobotReady = supported } },
-                []
+                let next =
+                    { model with
+                        Workspace =
+                            { model.Workspace with
+                                RobotReady = supported
+                                ModelLedSupported =
+                                    supported
+                                    && (match value.TryGetProperty "model_led_workspace" with
+                                        | true, flag -> flag.ValueKind = JsonValueKind.True
+                                        | _ -> false) } }
+                // The arm transport has one pending-command slot. Probe preparation only
+                // after this initial capability exchange has been acknowledged.
+                match next.Workspace.Preparation.Support, next.Arms.Telemetry with
+                | SupportUnchecked, Some arm when Stopwatch.GetElapsedTime(arm.CapturedAt).TotalMilliseconds < 500. ->
+                    PreparationState.update CheckPreparationSupport next
+                | _ -> next, []
             | Some run when text "run_id" value = string run.Id ->
                 match text "kind" value with
                 | "task_begun" when run.Returning -> updateRun { run with Accepted = true } model, []
@@ -405,7 +437,9 @@ module TaskState =
                 | "task_planned" ->
                     let plan = TaskWorkspace.preview (value.GetProperty("plan"))
 
-                    if model.Arms.Telemetry |> Option.forall (fun arm -> arm.ModelId <> plan.ModelId) then
+                    if plan.TableMode <> run.TableMode then
+                        fail "Preview table mode differs from the authorized task. Start a new task." model
+                    elif model.Arms.Telemetry |> Option.forall (fun arm -> arm.ModelId <> plan.ModelId) then
                         fail "Preview belongs to a different robot model." model
                     else
                         let automatic = value.GetProperty("automatic").GetBoolean()
@@ -528,7 +562,8 @@ module TaskState =
             []
         | SelectWorkspacePage page ->
             { model with
-                Workspace = { work with Page = page } },
+                Workspace = { work with Page = page }
+                PosePanel = { model.PosePanel with IsOpen = false } },
             []
         | PreviewTrainingReadyPose when not (active model) && work.Run.IsNone ->
             let generation =
@@ -586,6 +621,22 @@ module TaskState =
             { model with
                 Workspace = { work with LimitText = value } },
             []
+        | TaskTableModeChanged mode when work.Run.IsNone && mode <> work.TableMode ->
+            { model with
+                ClearWorkspace = false
+                Workspace =
+                    { work with
+                        TableMode = mode
+                        Preview = None
+                        PreviewPlaying = false
+                        PreviewCompleted = false
+                        Notice =
+                            if mode = ModelLed then
+                                "Model-led tasks: no manual table collision check. Confirm supervision in Setup before preparing or starting."
+                            else
+                                "Tasks will check the measured table geometry." } },
+            [ SaveTaskWorkspace ]
+        | TaskTableModeChanged _ -> model, []
         | TaskModeChanged value ->
             { model with
                 Workspace = { work with DraftMode = value } },
@@ -933,6 +984,14 @@ module TaskState =
                     | _ -> fail ("Completion needs attention: " + evidence.Evidence) changed
             | _ -> model, []
         | TaskWireReceived raw -> wire raw model
+        | TaskCommandQueued(_, "task_preparation_capabilities", Error error) ->
+            let preparation =
+                { work.Preparation with
+                    Support = SupportUnavailable error }
+
+            { model with
+                Workspace = { work with Preparation = preparation } },
+            []
         | TaskCommandQueued(runId, operation, Error error) ->
             match TaskWorkspace.visualizationRequest work.Visualization, work.Run with
             | Some request, _ when request.Id = runId -> visualizationFailure error model
@@ -1200,6 +1259,7 @@ module TaskState =
                                 else
                                     HoldUnconfirmed
                             RobotReady = false
+                            ModelLedSupported = false
                             MeasuredLinks = [] } },
                 [ CancelTaskRequests ]
         | PolicyEndpointChanged _ ->
@@ -1231,6 +1291,7 @@ module TaskState =
                                 else
                                     HoldUnconfirmed
                             RobotReady = false
+                            ModelLedSupported = false
                             MeasuredLinks = []
                             Notice =
                                 if model.Workspace.Status = WorkspaceIdle then
@@ -1303,7 +1364,8 @@ module TaskEffects =
             | _ -> TaskState.observeLegacy message model updated
 
         let next, preparationEffects = PreparationState.synchronize next
-        let effects = effects @ preparationEffects
+        let next, supportEffects = PreparationState.synchronizeSupport next
+        let effects = effects @ preparationEffects @ supportEffects
 
         let perform =
             function

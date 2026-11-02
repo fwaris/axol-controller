@@ -71,10 +71,10 @@ from sdk_collision import sdk_validate_rest
 
 def accept_plan(model,solver,request,request_text,profile,plan,context):
     from arm_model import RATE,MAX_VEL,MAX_ACCEL,MAX_TIP_SPEED,vector
-    from preparation_geometry import Envelope,normalization_reference,carry_targets
+    from preparation_geometry import Envelope,normalization_reference,validate_forward_carry,require_carry_policy
     from sdk_collision import sdk_validate
     from preparation_kinematics import validate,validate_measurement_span,all_tips
-    from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table
+    from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table,task_workspace
     action=request['action'];kind=action['kind']
     if not isinstance(plan,dict) or plan.get('model_id')!=model.id:
         raise ValueError('App planning model identity mismatch')
@@ -95,7 +95,9 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     if plan.get('planner')!='fsharp' or plan.get('collision_profile')!=profile:
         raise ValueError('App collision profile mismatch')
     if plan.get('digest')!=digest(request_text,profile,plan):raise ValueError('App plan/request integrity mismatch')
-    preparation=kind in ('preparation_raise','preparation_unfold')
+    from preparation_geometry import DEFAULT_POSE_POLICY, DEFAULT_PROFILES, default_pose_target, gripper_bottoms
+    default=kind in DEFAULT_PROFILES
+    preparation=kind in ('preparation_raise','preparation_unfold') or default
     maximum=72001 if preparation else 18001
     path=_rows(plan.get('path'),14,maximum)
     if plan.get('rate')!=RATE or abs(float(plan.get('duration',-1))-(len(path)-1)/RATE)>1e-9:
@@ -110,6 +112,10 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     if np.linalg.norm(np.diff(tips,axis=0),axis=2).max(initial=0)*RATE>MAX_TIP_SPEED+1e-5:
         raise ValueError('App trajectory exceeds hand-tip speed limits')
     if preparation:
+        require_carry_policy(action.get('carry_policy'))
+        require_carry_policy(action.get('preparation_binding',{}).get('carry_policy'))
+        require_carry_policy(plan.get('carry_policy'))
+        require_carry_policy(plan.get('preparation_preview',{}).get('carry_policy'))
         envelope=Envelope(model)
         measured=vector(request['start'],14)
         start,span,minimum,bottoms,normalization=normalization_reference(model,envelope,measured)
@@ -117,8 +123,18 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         goal=path[-1]
         table=None
         if kind=='preparation_raise':
-            if not any(np.allclose(goal,target,atol=1e-10,rtol=0.) for target in carry_targets(model)):
-                raise ValueError('App preparation target is not a validated carry candidate')
+            validate_forward_carry(model,goal)
+        elif default:
+            if any(value != DEFAULT_POSE_POLICY for value in (action.get('default_pose_policy'),action.get('preparation_binding',{}).get('default_pose_policy'),plan.get('default_pose_policy'),plan.get('preparation_preview',{}).get('default_pose_policy'))):
+                raise ValueError('Matching compact default-pose support required')
+            location=action['preparation_binding'].get('location')
+            if location not in ('away_from_table','at_table') or (location=='at_table')!=('workspace' in action):raise ValueError('Confirm the current default-pose workspace')
+            if not np.allclose(goal,default_pose_target(kind),atol=1e-10,rtol=0.):raise ValueError('Default pose target changed')
+            minimum=None
+            target_bottoms=gripper_bottoms(model,envelope,goal)
+            bottoms={name:min(height,target_bottoms[name]) for name,height in bottoms.items()}
+            if location=='at_table':table=workspace(action['workspace'])
+            if kind=='preparation_default_vr' and plan.get('rest_contact_threshold')!=context.get('default_contact_threshold'):raise ValueError('VR ready contact guard changed')
         else:
             from preparation_geometry import asset
             state=asset('training_ready_pose.json')['native_state']
@@ -128,6 +144,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         names=[name for name,_ in envelope.boxes]
         floor=float(envelope.boxes_at(start)[names.index('base')][:,2].min())
         if kind=='preparation_unfold':bottoms={name:floor+.02 for name in bottoms}
+        if default:bottoms={name:min(height,floor+.02) for name,height in bottoms.items()}
         limits=dict(forward=max(max(envelope.bounds(q)[3] for q in span),envelope.bounds(goal)[3])+.02,
                     side=float(action.get('side_limit',1.))-.02,rear=float(action.get('rear_limit',.9))-.02,floor=floor)
         if not .1<=limits['side']<=.98 or not .1<=limits['rear']<=.88:raise ValueError('App preparation changed the confirmed corridor')
@@ -155,9 +172,12 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         native=_rows(plan.get('path16'),16,maximum)
         if len(native)!=len(path) or not np.array_equal(native[:,ARM_SLOTS],path):raise ValueError('Native/app arm channel mismatch')
         if np.any(native[:,GRIP_SLOTS]<0) or np.any(native[:,GRIP_SLOTS]>1):raise ValueError('App gripper target exceeds native bounds')
-        table=workspace(action['workspace'])
+        table_mode,table=task_workspace(action,kind)
+        if plan.get('table_mode','measured')!=table_mode or plan.get('workspace')!=table:
+            raise ValueError('App task environment binding mismatch')
         for q in path:
-            model.cross_arm_clearance(q);check_table(model,q,table)
+            model.cross_arm_clearance(q)
+            if table_mode=='measured':check_table(model,q,table)
         source=vector(action['state'],16)
         if kind=='policy':
             if not isinstance(action.get('task'),str) or not 1<=len(action['task'].strip())<=1000:raise ValueError('A bounded nonempty task is required')
@@ -238,6 +258,9 @@ def plan_on_app(request,simulate=False):
     model,solver,_,_=collision_context(simulate)
     bundle=model_bundle(simulate)
     context={}
+    if request.get("action",{}).get("kind")=="preparation_default_vr":
+        from sdk_reset import configured_rest_pose
+        context["default_contact_threshold"]=configured_rest_pose(simulate)[1]
     if request.get('action',{}).get('kind')=='rest':
         from sdk_reset import vr_rest_baseline
         target,threshold=vr_rest_baseline(simulate)

@@ -376,9 +376,10 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
             preview.MinHeight <- if canvas.IsVisible then previewScroll.Bounds.Height else 0.
 
             warning.IsVisible <-
-                match work.Visualization with
-                | VisualizationReady _ -> true
-                | _ -> false
+                (work.Preview |> Option.exists (fun plan -> plan.TableMode = ModelLed))
+                || (match work.Visualization with
+                    | VisualizationReady _ -> true
+                    | _ -> false)
 
             gripperWarning.IsVisible <-
                 match work.Visualization with
@@ -392,17 +393,20 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                 warning.Text <-
                     match work.Preparation.Plan with
                     | Some plan when obj.ReferenceEquals(plan.Links, value.Links) ->
-                        "Validated preparation route. Review the displayed swept bounds and explicitly confirm clearance before Start."
+                        "Front +X · arrows: fingers · outline: target"
                     | _ -> TaskWorkspace.visualizationWarning
 
                 gripperWarning.Text <-
                     match work.Preparation.Plan with
                     | Some plan when obj.ReferenceEquals(plan.Links, value.Links) ->
-                        "Conservative fully-open gripper clearance; jaw positions are unchanged."
+                        "Open-gripper clearance · jaws unchanged"
                     | _ -> "Input gripper positions are unmeasured; this illustration assumes open grippers."
 
-                legend.Text <- "Robot left · teal / right · gold · illustrative playback"
+                legend.Text <- "Left · teal   Right · gold   Preview"
             | _ -> legend.Text <- "Robot left · teal / right · gold    Measured · blue"
+
+            if work.Preview |> Option.exists (fun plan -> plan.TableMode = ModelLed) then
+                warning.Text <- "Model-led task · no independent table collision check"
 
             renderTable work.ActionChunk
             tableScroll.IsVisible <- work.ActionChunk.IsSome

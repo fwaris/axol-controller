@@ -100,12 +100,14 @@ module TaskFixtures =
                           [ p[0] + float frame * 0.001; p[1]; p[2] ]
                       else
                           p) ]
+          TableMode = MeasuredTable
           Workspace =
-            { Height = 0.4
-              Near = 0.3
-              Far = 0.8
-              Right = -0.5
-              Left = 0.5 } }
+            Some
+                { Height = 0.4
+                  Near = 0.3
+                  Far = 0.8
+                  Right = -0.5
+                  Left = 0.5 } }
 
 module TaskTests =
     [<Fact>]
@@ -427,6 +429,100 @@ module TaskTests =
 
         Assert.Equal(AttentionTask, result.Workspace.Cards.Head.Status)
         Assert.Contains(FreezeTaskTransports, effects)
+
+    [<Fact>]
+    let validThirtyInchHeightReportsMissingFootprintAndOpensSetupWithoutStarting () =
+        let model = TaskFixtures.ready ReviewInference
+
+        let model =
+            { model with
+                Policy =
+                    { model.Policy with
+                        TableHeight = PolicyTrial.defaultTableHeight
+                        TableFootprint = "" } }
+
+        let rejected, effects = TaskState.update StartTaskFlow model
+        Assert.Equal(SetupPage, rejected.Workspace.Page)
+        Assert.Equal("0.762", rejected.Policy.TableHeight)
+        Assert.Contains("Table height is set (0.762 m)", rejected.Workspace.Notice)
+        Assert.Contains("table footprint", rejected.Workspace.Notice)
+        Assert.Contains("Setup → Workspace and preparation", rejected.Workspace.Notice)
+        Assert.DoesNotContain("Enter tabletop height", rejected.Workspace.Notice)
+        Assert.True rejected.Workspace.Run.IsNone
+        Assert.Equal(model.Workspace.Preparation, rejected.Workspace.Preparation)
+
+        Assert.DoesNotContain(
+            effects,
+            fun effect ->
+                match effect with
+                | SendTaskCommand(_, "task_begin", _) -> true
+                | _ -> false
+        )
+
+    [<Theory>]
+    [<InlineData("", "0.4 1.2 -0.5 0.5", "tabletop height")>]
+    [<InlineData("bad", "0.4 1.2 -0.5 0.5", "tabletop height")>]
+    [<InlineData("0.762", "", "Table height is set (0.762 m)")>]
+    [<InlineData("0.762", "0.4 1.2", "four finite numbers")>]
+    [<InlineData("0.762", "0.4 1.2 NaN 0.5", "four finite numbers")>]
+    [<InlineData("0.762", "1.2 0.4 -0.5 0.5", "near/far")>]
+    [<InlineData("0.762", "0.4 1.2 0.5 -0.5", "right/left")>]
+    let tableGeometryErrorsIdentifyTheFieldAndItsLocation height footprint expected =
+        let policy =
+            { PolicyTrial.empty with
+                TableHeight = height
+                TableFootprint = footprint }
+
+        match PolicyTrial.workspace policy with
+        | Error message ->
+            Assert.Contains(expected, message)
+            Assert.Contains("Setup → Workspace and preparation", message)
+        | Ok _ -> failwith "Invalid table geometry must stay blocked"
+
+    [<Fact>]
+    let defaultTableHeightIsAnEstimateWithoutWorkspaceAuthority () =
+        Assert.Equal("0.762", PolicyTrial.empty.TableHeight)
+        Assert.True(PolicyTrial.workspace PolicyTrial.empty |> Result.isError)
+        Assert.False PolicyTrial.empty.SceneClear
+
+        let entered =
+            { PolicyTrial.empty with
+                TableFootprint = "0.4 1.2 -0.5 0.5" }
+
+        let table = PolicyTrial.workspace entered |> Result.toOption |> Option.get
+        Assert.Equal(30. * 0.0254, table.Height, 12)
+
+    [<Theory>]
+    [<InlineData("", "0.762")>]
+    [<InlineData("  ", "0.762")>]
+    [<InlineData("0.735", "0.735")>]
+    let savedTableHeightDefaultsOnlyWhenBlank saved expected =
+        let path =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString(), "tasks.json")
+
+        let model = TaskFixtures.ready ReviewInference
+
+        TaskWorkspaceStore.saveTo
+            path
+            model.Workspace
+            { model.Policy with
+                TableHeight = saved }
+
+        let restored, policy = TaskWorkspaceStore.loadFrom path
+        Assert.Equal(expected, policy.TableHeight)
+        Assert.False restored.Preparation.GeometryConfirmed
+        Assert.False policy.SceneClear
+
+        let oldJson =
+            (System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText path)
+             |> Option.ofObj
+             |> Option.get)
+                .AsObject()
+
+        oldJson.Remove("table_height") |> ignore
+        File.WriteAllText(path, oldJson.ToJsonString())
+        let _, legacy = TaskWorkspaceStore.loadFrom path
+        Assert.Equal(PolicyTrial.defaultTableHeight, legacy.TableHeight)
 
     [<Fact>]
     let historyCannotRestoreAuthority () =
@@ -1019,3 +1115,162 @@ module TaskUiTests =
                     frame.Save(Path.Combine(directory, name + "-" + string (int width) + ".png"))
                 finally
                     window.Close()
+
+
+    [<Fact>]
+    let modelLedTasksCanPrepareAndBeginWithoutManualTableGeometry () =
+        let ready = TaskFixtures.ready ReviewInference
+
+        let ready =
+            { ready with
+                Policy =
+                    { ready.Policy with
+                        TableHeight = ""
+                        TableFootprint = "" }
+                Workspace =
+                    { ready.Workspace with
+                        TableMode = ModelLed
+                        ModelLedSupported = true } }
+
+        let _, preparation = ControllerState.update PolicyInitialize ready
+        Assert.Contains(SendArmCommand(PolicyCommand InitializePolicy), preparation)
+        let begun, effects = TaskState.update StartTaskFlow ready
+        Assert.Equal(ModelLed, begun.Workspace.Run.Value.TableMode)
+
+        let payload =
+            effects
+            |> List.pick (function
+                | SendTaskCommand(_, "task_begin", data) -> Some data
+                | _ -> None)
+
+        use doc = JsonDocument.Parse payload
+        Assert.Equal("model_led", doc.RootElement.GetProperty("table_mode").GetString())
+        Assert.True(doc.RootElement.GetProperty("supervised").GetBoolean())
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("workspace").ValueKind)
+        Assert.Equal("reviewed", doc.RootElement.GetProperty("mode").GetString())
+        Assert.Equal(ready.Workspace.Preparation, begun.Workspace.Preparation)
+        Assert.False(TaskState.canReturn ready)
+
+    [<Fact>]
+    let modelLedTasksRequireCapabilityAndExplicitSupervision () =
+        let ready = TaskFixtures.ready ReviewInference
+
+        let ready =
+            { ready with
+                Workspace =
+                    { ready.Workspace with
+                        TableMode = ModelLed } }
+
+        for rejected in
+            [ ready
+              { ready with
+                  ClearWorkspace = false
+                  Workspace =
+                      { ready.Workspace with
+                          ModelLedSupported = true } } ] do
+            let begun, effects = TaskState.update StartTaskFlow rejected
+            Assert.True begun.Workspace.Run.IsNone
+
+            Assert.DoesNotContain(
+                effects,
+                function
+                | SendTaskCommand(_, "task_begin", _) -> true
+                | _ -> false
+            )
+
+            let _, effects = ControllerState.update PolicyInitialize rejected
+            Assert.DoesNotContain(SendArmCommand(PolicyCommand InitializePolicy), effects)
+
+        for advertised in [ false; true ] do
+            let wire =
+                JsonSerializer.Serialize
+                    {| kind = "task_capabilities"
+                       version = 1
+                       continuous = true
+                       return_to_start = true
+                       model_led_workspace = advertised |}
+
+            let updated, _ = TaskState.update (TaskWireReceived wire) ready
+            Assert.Equal(advertised, updated.Workspace.ModelLedSupported)
+
+        let old, _ =
+            TaskState.update
+                (TaskWireReceived
+                    "{\"kind\":\"task_capabilities\",\"version\":1,\"continuous\":true,\"return_to_start\":true}")
+                ready
+
+        Assert.False old.Workspace.ModelLedSupported
+
+    [<Fact>]
+    let taskTableChoiceCannotChangeDuringARunOrGrantAuthority () =
+        let ready = TaskFixtures.ready ReviewInference
+        let changed, effects = TaskState.update (TaskTableModeChanged ModelLed) ready
+        Assert.False changed.ClearWorkspace
+        Assert.Equal(ModelLed, changed.Workspace.TableMode)
+        Assert.Equal<WorkspaceEffect list>([ SaveTaskWorkspace ], effects)
+        Assert.Equal(ready.Workspace.Preparation, changed.Workspace.Preparation)
+        let started = TaskFixtures.started ReviewInference
+        let locked, effects = TaskState.update (TaskTableModeChanged ModelLed) started
+        Assert.Equal(started, locked)
+        Assert.Empty effects
+
+    [<Fact>]
+    let taskTablePreferenceRestoresWithoutAuthorityAndOlderFilesStayMeasured () =
+        let directory =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString())
+
+        let path = Path.Combine(directory, "tasks.json")
+
+        try
+            let model = TaskFixtures.ready ReviewInference
+
+            TaskWorkspaceStore.saveTo
+                path
+                { model.Workspace with
+                    TableMode = ModelLed
+                    ModelLedSupported = true }
+                model.Policy
+
+            let loaded, _ = TaskWorkspaceStore.loadFrom path
+            Assert.Equal(ModelLed, loaded.TableMode)
+            Assert.False loaded.ModelLedSupported
+            Assert.True loaded.Run.IsNone
+
+            let old =
+                System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText path)
+                |> Option.ofObj
+                |> Option.get
+
+            old.AsObject().Remove("task_table_mode") |> ignore
+            File.WriteAllText(path, old.ToJsonString())
+            let loaded, _ = TaskWorkspaceStore.loadFrom path
+            Assert.Equal(MeasuredTable, loaded.TableMode)
+        finally
+            if Directory.Exists directory then
+                Directory.Delete(directory, true)
+
+    [<Fact>]
+    let aPreviewCannotChangeTheAuthorizedTableMode () =
+        let started = TaskFixtures.started ReviewInference
+        let run = started.Workspace.Run.Value
+        let plan = TaskFixtures.preview
+
+        let payload =
+            JsonSerializer.Serialize
+                {| kind = "task_planned"
+                   run_id = string run.Id
+                   automatic = false
+                   plan =
+                    {| id = string plan.Id
+                       digest = plan.Digest
+                       model_id = plan.ModelId
+                       duration = plan.Duration
+                       preview_rate = plan.Rate
+                       preview16 = plan.Joints
+                       links = plan.Links
+                       table_mode = "model_led" |} |}
+
+        let stopped, effects = TaskState.update (TaskWireReceived payload) started
+        Assert.True stopped.Workspace.Run.IsNone
+        Assert.Contains("table mode", stopped.Workspace.Notice)
+        Assert.Contains(FreezeTaskTransports, effects)

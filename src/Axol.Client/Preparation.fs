@@ -3,9 +3,19 @@ namespace Axol.Client
 open System
 open System.Text.Json
 
+type DefaultPoseLocation =
+    | DefaultAwayFromTable
+    | DefaultAtTable
+
+type DefaultPoseContext =
+    { BaseGeneration: Guid
+      BaseEpoch: int64
+      Table: PolicyWorkspace option }
+
 type PreparationKind =
     | RaiseToCarry
     | UnfoldToReady
+    | MoveToDefault of Axol.Motion.DefaultPose
 
 type PreparationBounds =
     { Forward: float
@@ -20,7 +30,8 @@ type PreparationLimits =
       Rear: float }
 
 type PreparationPlan =
-    { Id: Guid
+    { CarryPolicy: Axol.Motion.CarryPolicy
+      Id: Guid
       RequestId: Guid
       Epoch: int64
       ModelId: string
@@ -48,11 +59,21 @@ type PreparationStage =
     | ParkingPositioning of PositioningBinding
     | ConfirmPreparationGeometry of Guid * int64
     | PreparationComplete
+    | DefaultPoseReached of Axol.Motion.DefaultPose
     | PreparationInterrupted
 
+type PreparationSupport =
+    | SupportUnchecked
+    | SupportChecking of generation: Guid * started: int64
+    | SupportAvailable
+    | SupportUnavailable of string
+
 type PreparationState =
-    { Stage: PreparationStage
+    { Support: PreparationSupport
+      Stage: PreparationStage
       Supported: bool option
+      DefaultsSupported: bool
+      DefaultContext: DefaultPoseContext option
       Plan: PreparationPlan option
       RequestId: Guid option
       Generation: Guid option
@@ -69,6 +90,8 @@ type PreparationState =
 type PreparationMessage =
     | CheckPreparationSupport
     | PlanCompactRaise
+    | ConfirmDefaultLocation of DefaultPoseLocation
+    | PlanDefaultPose of Axol.Motion.DefaultPose
     | ConfirmPreparationEnvelope of Guid * bool
     | StartPreparationPlan
     | EnterPositioningHold
@@ -82,7 +105,9 @@ type PreparationMessage =
     | PreparationTransportFinished of Result<unit, string>
 
 type PreparationFeedback =
-    { Supported: bool
+    { CarryPolicy: Axol.Motion.CarryPolicy option
+      Supported: bool
+      DefaultsSupported: bool
       Stage: string
       HasCarry: bool
       Binding: PositioningBinding option
@@ -92,8 +117,11 @@ type PreparationFeedback =
 
 module Preparation =
     let empty =
-        { Stage = PreparationIdle
+        { Support = SupportUnchecked
+          Stage = PreparationIdle
           Supported = None
+          DefaultsSupported = false
+          DefaultContext = None
           Plan = None
           RequestId = None
           Generation = None
@@ -105,7 +133,8 @@ module Preparation =
           ParkedFrame = None
           ChangedAt = 0L
           Failure = None
-          Notice = "Raise compactly away from the table, position the base, park, then unfold." }
+          Notice =
+            "Raise to front carry away from the table, position the base, park, then move to the recorded operating pose." }
 
     let blocksTasks (state: PreparationState) =
         state.Stage <> PreparationIdle && state.Stage <> PreparationComplete
@@ -147,8 +176,23 @@ module Preparation =
 
                 value
 
+            let policy item =
+                Axol.Motion.CarryPolicy.parse (text "carry_policy" item)
+                |> function
+                    | Ok value -> value
+                    | Error error -> invalidArg "carry_policy" error
+
+            let capability =
+                match root.TryGetProperty "carry_policy" with
+                | true, value when value.ValueKind = JsonValueKind.String ->
+                    Axol.Motion.CarryPolicy.parse (text "carry_policy" root) |> Result.toOption
+                | _ -> None
+
+            let supported = root.GetProperty("supported").GetBoolean() && capability.IsSome
+
             let binding item =
-                { PlanId = Guid.Parse(text "plan_id" item)
+                { CarryPolicy = policy item
+                  PlanId = Guid.Parse(text "plan_id" item)
                   Token = Guid.Parse(text "token" item)
                   ArmGeneration = Guid.Parse(text "arm_generation" item)
                   ArmEpoch = item.GetProperty("arm_epoch").GetInt64()
@@ -204,7 +248,8 @@ module Preparation =
                 let limits = item.GetProperty("limits")
 
                 let result =
-                    { Id = Guid.Parse(text "id" item)
+                    { CarryPolicy = policy item
+                      Id = Guid.Parse(text "id" item)
                       RequestId = Guid.Parse(text "request_id" item)
                       Epoch = item.GetProperty("epoch").GetInt64()
                       ModelId = hash "model_id" item
@@ -213,6 +258,8 @@ module Preparation =
                         (match text "profile" item with
                          | "preparation_raise" -> RaiseToCarry
                          | "preparation_unfold" -> UnfoldToReady
+                         | value when (Axol.Motion.DefaultPose.parse value).IsSome ->
+                             MoveToDefault(Axol.Motion.DefaultPose.parse value |> Option.get)
                          | _ -> invalidArg "profile" "Unknown preparation profile")
                       Duration = duration
                       Stages = stages
@@ -240,6 +287,11 @@ module Preparation =
                           Side = number "side" limits
                           Rear = number "rear" limits } }
 
+                match result.Kind with
+                | MoveToDefault _ when text "default_pose_policy" item <> Axol.Motion.DefaultPose.policy ->
+                    invalidArg "default_pose_policy" "Matching default-pose support required"
+                | _ -> ()
+
                 if
                     not (ArmPose.valid result.Start && ArmPose.valid result.Target)
                     || result.Bounds.Forward > result.Limits.Forward + 0.000001
@@ -257,17 +309,28 @@ module Preparation =
                 invalidArg "kind" "Not preparation feedback"
 
             Ok
-                { Supported = root.GetProperty("supported").GetBoolean()
+                { CarryPolicy = capability
+                  Supported = supported
+                  DefaultsSupported =
+                    supported
+                    && (match root.TryGetProperty "default_pose_policy" with
+                        | true, value when value.ValueKind = JsonValueKind.String ->
+                            value.GetString() = Axol.Motion.DefaultPose.policy
+                        | _ -> false)
                   Stage = text "stage" root
                   HasCarry =
                     (match root.TryGetProperty "carry_available" with
-                     | true, x -> x.GetBoolean()
+                     | true, x -> supported && x.GetBoolean()
                      | _ -> false)
                   GeometryId =
                     option "geometry_id" (fun value ->
                         Guid.Parse(value.GetString() |> Option.ofObj |> Option.defaultValue ""))
-                  Binding = option "binding" binding
-                  Plan = option "plan" plan
-                  Notice = text "message" root }
+                  Binding = if supported then option "binding" binding else None
+                  Plan = if supported then option "plan" plan else None
+                  Notice =
+                    if supported then
+                        text "message" root
+                    else
+                        "Forward-fold carry support required; update matching app and adapters." }
         with error ->
             Error("Invalid preparation response: " + error.Message)

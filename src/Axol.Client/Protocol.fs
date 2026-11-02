@@ -28,6 +28,7 @@ module Protocol =
         writer.WriteNumber("epoch", status.Epoch)
 
         let positioning (binding: PositioningBinding) =
+            writer.WriteString("carry_policy", Axol.Motion.CarryPolicy.identifier binding.CarryPolicy)
             writer.WriteString("plan_id", string binding.PlanId)
             writer.WriteString("token", string binding.Token)
             writer.WriteString("arm_generation", string binding.ArmGeneration)

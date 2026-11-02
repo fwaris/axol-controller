@@ -17,7 +17,7 @@ from arm_server import ArmController,SimulatedArms
 from arm_interlock import Interlock
 from app_planner_fixture import plan as generate
 from arm_model import Model, RATE, MAX_VEL, MAX_ACCEL, MAX_TIP_SPEED
-from preparation_geometry import asset,Envelope,validate_rows
+from preparation_geometry import asset,Envelope,validate_rows,validate_forward_carry
 
 def arms(native):return np.asarray(native[:7]+native[8:15])
 
@@ -35,6 +35,7 @@ class PreparationGeometryTests(unittest.TestCase):
         for name,start,result in self.routes:
             with self.subTest(start=name):
                 path=np.asarray(result["path"]);preview=result["preparation_preview"]
+                validate_forward_carry(self.model,path[-1])
                 self.assertGreater(result["duration"],0);self.assertLessEqual(result["duration"],600)
                 self.assertEqual(33,len(preview["links"]))
                 self.assertEqual(14,path.shape[1]) # no jaw targets
@@ -94,10 +95,15 @@ class PreparationGeometryTests(unittest.TestCase):
         np.testing.assert_array_equal(expected["path"],actual["path"])
         self.assertEqual(expected["preparation_preview"]["bounds"],actual["preparation_preview"]["bounds"])
     def test_infeasible_corridor_and_changed_model_have_no_fallback(self):
-        for fields in (dict(side_limit=.2),dict(rear_limit=.2),dict(model_id="f"*64)):
+        for fields in (dict(side_limit=.2),dict(rear_limit=.1),dict(model_id="f"*64)):
             action=dict(kind="preparation_raise",model_id=self.model.id);action.update(fields)
             with self.assertRaises(ValueError):
                 generate(dict(start=[0.]*14,action=action),True)
+    def test_front_fold_can_fit_the_previously_infeasible_rear_corridor(self):
+        result=generate(dict(start=[0.]*14,action=dict(kind="preparation_raise",model_id=self.model.id,rear_limit=.2)),True)
+        validate_forward_carry(self.model,np.asarray(result["target"]))
+        self.assertLessEqual(result["preparation_preview"]["bounds"]["rear"],.18+1e-7)
+
     def test_full_open_gripper_envelope_checks_table_not_just_tip(self):
         q=np.asarray(self.routes[0][2]["target"]);envelope=Envelope(self.model)
         boxes=envelope.boxes_at(q);names=[n for n,_ in envelope.boxes]
@@ -114,18 +120,18 @@ class PreparationPositioningTests(unittest.IsolatedAsyncioTestCase):
         self.base=Controller(Simulator(),lambda:self.now);self.base.interlock=self.lock;self.base.claim();self.base.tick()
         self.backend=SimulatedArms();self.arms=ArmController(self.backend,self.lock,lambda:self.now)
         await self.arms.claim();self.lock.enter();await self.arms.enable()
-        self.carry=np.deg2rad([-75,-55,-90,100,0,0,0,75,55,90,-100,0,0,0])
+        self.carry=np.deg2rad([-45,-40,30,140,0,0,0,45,40,-30,-140,0,0,0])
         self.backend.q=self.carry.copy();self.arms.target=self.carry.copy();await self.arms.read_state()
         self.plan_id=str(uuid.uuid4());self.arm_sequence=0;self.base_sequence=0
         self.arms.preparation.engaged=True
-        self.arms.preparation.completed(dict(preparation_profile="preparation_raise",target=self.carry.tolist(),model_id=self.backend.model.id,digest="a"*64,id=self.plan_id))
+        self.arms.preparation.completed(dict(carry_policy="forward_fold_v1",preparation_profile="preparation_raise",target=self.carry.tolist(),model_id=self.backend.model.id,digest="a"*64,id=self.plan_id))
         reply=await self.arm("task_preparation_enter_positioning")
         self.assertTrue(reply["ok"],reply)
         self.binding=self.arms.preparation.binding.copy()
     async def asyncTearDown(self):await self.arms.release()
     async def arm(self,kind,**fields):
         self.arm_sequence+=1
-        return await self.arms.handle(dict(version=1,generation=self.arms.state.generation,epoch=self.arms.state.epoch,sequence=self.arm_sequence,kind=kind,**fields))
+        return await self.arms.handle(dict(carry_policy="forward_fold_v1",version=1,generation=self.arms.state.generation,epoch=self.arms.state.epoch,sequence=self.arm_sequence,kind=kind,**fields))
     async def base_command(self,kind,**fields):
         self.base_sequence+=1
         return await self.base.handle(dict(version=1,generation=self.base.generation,epoch=self.base.epoch,sequence=self.base_sequence,kind=kind,**fields))
@@ -281,10 +287,21 @@ class PreparationPositioningTests(unittest.IsolatedAsyncioTestCase):
         target=arms(asset("training_ready_pose.json")["native_state"])
         self.backend.q=target.copy();self.arms.target=target.copy();await self.arms.read_state()
         prep.geometry=dict(id=str(uuid.uuid4()),workspace=table,binding=prep.park_frame)
-        prep.completed(dict(preparation_profile="preparation_unfold",target=target.tolist(),model_id=self.backend.model.id))
+        prep.completed(dict(carry_policy="forward_fold_v1",preparation_profile="preparation_unfold",target=target.tolist(),model_id=self.backend.model.id))
         prep.check_handoff(dict(workspace=table))
         self.backend.q[0]+=.05;await self.arms.read_state()
         with self.assertRaises(ValueError):prep.check_handoff(dict(workspace=table))
+
+    async def test_model_led_task_mode_does_not_relax_preparation_table_handoff(self):
+        prep=await self.park()
+        table=dict(height=.4,near=.4,far=1.5,right=-.5,left=.5)
+        target=arms(asset('training_ready_pose.json')['native_state'])
+        self.backend.q=target.copy();self.arms.target=target.copy();await self.arms.read_state()
+        prep.geometry=dict(id=str(uuid.uuid4()),workspace=table,binding=prep.park_frame)
+        prep.completed(dict(carry_policy='forward_fold_v1',preparation_profile='preparation_unfold',target=target.tolist(),model_id=self.backend.model.id))
+        prep.check_handoff(dict(table_mode='model_led',workspace=table))
+        with self.assertRaises(ValueError):prep.check_handoff(dict(table_mode='model_led',workspace=None))
+        self.assertEqual('interrupted',prep.stage)
 
     async def test_new_session_cannot_restore_carry_authority(self):
         await self.arms.release();await self.arms.claim()
@@ -311,7 +328,7 @@ class PreparationPositioningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preview_delivery_survives_other_events_and_is_sent_once(self):
         prep=await self.park()
-        packet=dict(preparation_profile="preparation_raise",preparation_preview=dict(duration=2.),id=str(uuid.uuid4()),epoch=self.arms.state.epoch,request_id=str(uuid.uuid4()))
+        packet=dict(carry_policy="forward_fold_v1",preparation_profile="preparation_raise",preparation_preview=dict(carry_policy="forward_fold_v1",duration=2.),id=str(uuid.uuid4()),epoch=self.arms.state.epoch,request_id=str(uuid.uuid4()))
         self.arms.policy_delivery=dict(kind="task_capabilities",version=1)
         prep.planned(packet)
         first=await self.arm("pulse",age_ms=0,can_move=True)
@@ -320,3 +337,49 @@ class PreparationPositioningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(packet["id"],second["policy"]["plan"]["id"])
         repeated=await self.arm("task_preparation_capabilities")
         self.assertNotIn("plan",repeated["policy"])
+
+
+    async def test_rear_pose_cannot_receive_carry_certificate(self):
+        await self.park()
+        left=np.radians([-75,-55,-90,100,0,0,0]);rear=np.r_[left,-left]
+        self.backend.q=rear.copy();self.arms.target=rear.copy();await self.arms.read_state()
+        self.arms.preparation.completed(dict(carry_policy="forward_fold_v1",preparation_profile="preparation_raise",target=rear.tolist(),model_id=self.backend.model.id,digest="b"*64,id=self.plan_id))
+        self.assertIsNone(self.arms.preparation.carry)
+        self.assertEqual("interrupted",self.arms.preparation.stage)
+        self.assertIn("Forward carry",self.arms.preparation.message)
+        self.assertTrue(self.backend.enabled)
+
+    async def test_stale_arrival_cannot_receive_carry_certificate(self):
+        await self.park();self.now+=.101
+        self.arms.preparation.completed(dict(carry_policy="forward_fold_v1",preparation_profile="preparation_raise",target=self.carry.tolist(),model_id=self.backend.model.id,digest="b"*64,id=self.plan_id))
+        self.assertIsNone(self.arms.preparation.carry)
+        self.assertEqual("interrupted",self.arms.preparation.stage)
+
+    async def test_policy_mismatch_cannot_arm_positioning(self):
+        reply=await self.base_command("positioning_prepare",**(self.binding|dict(carry_policy="rear_fold_v0")))
+        self.assertFalse(reply["ok"])
+        self.assertFalse(self.base.armed)
+
+    async def test_older_base_cannot_advertise_forward_preparation(self):
+        state=self.lock.read_snapshot(".base");state.pop("carry_policy")
+        self.lock.publish_snapshot(".base",state)
+        self.assertFalse(self.arms.preparation.supported())
+
+    async def test_defaults_reject_positioning_and_stale_scene(self):
+        fields=dict(default_pose_policy="compact_defaults_v1",profile="preparation_default_vr",request_id=str(uuid.uuid4()),location="away_from_table",scene_confirmed=True,base_generation=self.base.generation,base_epoch=self.base.epoch)
+        self.assertFalse((await self.arm("task_preparation_plan_default",**fields))["ok"])
+        self.assertEqual("holding",self.arms.state.phase)
+        self.assertTrue((await self.base_command("stop"))["ok"])
+        fields["base_epoch"]=self.base.epoch-1
+        self.assertFalse((await self.arm("task_preparation_plan_default",**fields))["ok"])
+        self.assertNotEqual("moving",self.arms.state.phase)
+
+    async def test_vr_default_arrival_never_grants_task_or_positioning_authority(self):
+        await self.park()
+        from preparation_geometry import default_pose_target
+        target=default_pose_target("preparation_default_vr")
+        self.backend.q=target.copy();self.arms.target=target.copy();await self.arms.read_state()
+        prep=self.arms.preparation
+        prep.completed(dict(default_pose_policy="compact_defaults_v1",carry_policy="forward_fold_v1",preparation_profile="preparation_default_vr",target=target.tolist(),model_id=self.backend.model.id))
+        self.assertEqual("default_reached",prep.stage);self.assertIsNone(prep.ready);self.assertIsNone(prep.carry)
+        self.assertFalse((await self.arm("task_preparation_enter_positioning"))["ok"])

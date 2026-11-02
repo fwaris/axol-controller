@@ -89,7 +89,7 @@ module TaskPlanner =
     let private geometry
         (model: MotionModel)
         (positions: float list list)
-        (table: TableBounds)
+        (table: TableBounds option)
         (token: CancellationToken)
         =
         positions
@@ -100,12 +100,32 @@ module TaskPlanner =
             if row[7] < 0. || row[7] > 1. || row[15] < 0. || row[15] > 1. then
                 invalidOp "Gripper interpolation exceeds native bounds"
 
-            MotionGeometry.check model (arms row) None None (Some table) |> ignore)
+            MotionGeometry.check model (arms row) None None table |> ignore)
 
     let plan (model: MotionModel) request (input: JsonElement) (token: CancellationToken) =
         let action = input.GetProperty "action"
         let kind = MotionJson.text (action.GetProperty "kind")
-        let table = MotionGeometry.table (action.GetProperty "workspace")
+
+        let tableMode =
+            MotionJson.optional "table_mode" action
+            |> Option.map MotionJson.text
+            |> Option.defaultValue "measured"
+
+        let workspace =
+            match MotionJson.optional "workspace" action with
+            | Some value when value.ValueKind <> JsonValueKind.Null -> Some(MotionGeometry.table value)
+            | _ -> None
+
+        let table =
+            match kind, tableMode, workspace with
+            | "task_policy", "model_led", _ ->
+                if (action.GetProperty "supervised").ValueKind <> JsonValueKind.True then
+                    invalidArg "supervised" "Model-led tasks require explicit operator supervision"
+
+                None
+            | _, "measured", Some table -> Some table
+            | _ -> invalidArg "table_mode" "Measured table geometry or a supported task mode is required"
+
         let start = validateNative model (action.GetProperty "state")
         let returning = kind = "task_return"
 
@@ -230,12 +250,15 @@ module TaskPlanner =
               "acceleration16", MotionResult.value (samples |> List.map _.Acceleration)
               "links", MotionResult.value links
               "preview_rate", MotionResult.value 10
-              "workspace", MotionResult.raw (action.GetProperty "workspace")
+              "table_mode", MotionResult.value tableMode
               "native_start", MotionResult.value positions.Head
               "native_target", MotionResult.value (List.last positions)
               "returning", MotionResult.value returning
               "rest_contact_threshold", MotionResult.value 6.
               "description", MotionResult.value "Validated task trajectory; contact is not simulated" ]
+            @ (workspace
+               |> Option.map (fun _ -> [ "workspace", MotionResult.raw (action.GetProperty "workspace") ])
+               |> Option.defaultValue [])
             @ (MotionJson.optional "observation_id" action
                |> Option.map (fun value -> [ "observation_id", MotionResult.raw value ])
                |> Option.defaultValue [])
@@ -308,7 +331,7 @@ module TaskPlanner =
                 build (attempt + 1) (scale * 0.8)
 
         let positions, scale = build 0 scale
-        geometry model positions table token
+        geometry model positions (Some table) token
 
         let extras =
             [ "policy", MotionResult.value true

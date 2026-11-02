@@ -94,6 +94,17 @@ class AppMotionTests(unittest.TestCase):
         self.assertIn('start_at',result)
         self.assertIsNone(result['start_at'])
 
+    def test_model_led_environment_metadata_cannot_be_substituted(self):
+        import test_tasks
+        request=test_tasks.request();request['action'].update(table_mode='model_led',supervised=True,workspace=None)
+        result=plan(request,True);text=json.dumps(request,separators=(',',':'))
+        result['collision_profile']='fixture-profile';result['digest']=bridge.digest(text,'fixture-profile',result)
+        self.assertIs(result,self.accept(request,text,result))
+        for changes in [dict(table_mode='measured'),dict(workspace=test_tasks.TABLE)]:
+            changed=dict(result,**changes)
+            with self.subTest(changes=changes),self.assertRaisesRegex(ValueError,'environment binding'):
+                self.accept(request,text,changed)
+
     def test_planning_configuration_is_authenticated_stdin_only(self):
         config=dict(port=12345,token='a'*64)
         stream=io.StringIO('AXOL_APP_PLANNER '+json.dumps(config)+'\nAXOL_START\n')

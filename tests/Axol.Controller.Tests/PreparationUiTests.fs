@@ -24,9 +24,9 @@ module PreparationUiTests =
         let dispatch message = messages <- message :: messages
 
         let render () =
-            match model.Workspace.Preparation.Plan with
-            | Some route -> canvas.UpdatePreparation(route, model.Workspace.PreviewPosition, [])
-            | None -> ()
+            match model.Workspace.Preview with
+            | Some preview -> canvas.Update(Some preview, model.Workspace.PreviewPosition, [])
+            | None -> canvas.UpdatePreparation(plan, model.Workspace.PreviewPosition, [])
 
             observation.Update(model, dispatch)
             let next = WorkspaceView.view model dispatch observation
@@ -37,220 +37,335 @@ module PreparationUiTests =
             Dispatcher.UIThread.RunJobs()
 
         let window = Window(Content = host, Width = 1360., Height = 940.)
-        let binding = PreparationFixtures.binding initial
-        let robot = initial.Runtime.Robot.Value
 
-        let stages =
-            [ ReviewingPreparation, "StartPreparationPlan"
-              PositioningHold binding, "StopAndParkPositioning"
-              ConfirmPreparationGeometry(robot.Generation, robot.Epoch), "PlanTrainingUnfold"
-              PreparationInterrupted, "PlanCompactRaise" ]
+        let button name =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as b when b.Name = name -> Some b
+                | _ -> None)
+
+        let click name =
+            (button name).RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+        let assertReachable name =
+            let control = button name
+            control.BringIntoView()
+            Dispatcher.UIThread.RunJobs()
+            let origin = control.TranslatePoint(Point(), window).Value
+            Assert.True(control.IsEffectivelyVisible, name)
+            Assert.True(control.Bounds.Width > 20. && control.Bounds.Height > 15., name)
+            Assert.InRange(origin.Y, 0., window.Bounds.Height - control.Bounds.Height)
+
+        let visual: VisualizationPreview =
+            { Generation = initial.Arms.Telemetry.Value.Generation
+              ModelId = plan.ModelId
+              Duration = plan.Duration
+              Links = plan.Links
+              GrippersMeasured = false }
+
+        let openAt tab stage =
+            { initial with
+                PosePanel =
+                    { PosePanelState.empty with
+                        IsOpen = true
+                        Tab = tab }
+                Workspace =
+                    { initial.Workspace with
+                        Visualization = VisualizationReady visual
+                        Preparation =
+                            { initial.Workspace.Preparation with
+                                Stage = stage
+                                Support = SupportAvailable } } }
+
+
+        let save name =
+            match Environment.GetEnvironmentVariable "AXOL_PREPARATION_UI_OUTPUT" |> Option.ofObj with
+            | Some directory ->
+                Directory.CreateDirectory directory |> ignore
+                AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+                use screenshot = window.CaptureRenderedFrame() |> Option.ofObj |> Option.get
+                screenshot.Save(Path.Combine(directory, name + ".png"))
+            | None -> ()
 
         try
             window.Show()
 
-            model <-
-                { initial with
-                    Workspace =
-                        { initial.Workspace with
-                            Preparation = Preparation.empty } }
-
-            render ()
-
-            let supportText () =
-                window.GetVisualDescendants()
-                |> Seq.pick (function
-                    | :? TextBlock as text when text.Name = "PreparationSupportStatus" -> Some text.Text
-                    | _ -> None)
-
-            Assert.Equal("Preparation support has not been checked.", supportText ())
-
-            for _ in 1..2 do
-                model <- PreparationState.update CheckPreparationSupport model |> fst
-                render ()
-                Assert.Equal("Checking preparation support…", supportText ())
-
-                let checkingButton =
-                    window.GetVisualDescendants()
-                    |> Seq.pick (function
-                        | :? Button as button when button.Name = "PreparationCheckSupport" -> Some button
-                        | _ -> None)
-
-                Assert.False checkingButton.IsEnabled
-
-                let reply =
-                    PreparationFixtures.feedback "idle" PreparationFixtures.absent PreparationFixtures.absent
-
-                model <- PreparationState.feedback reply model |> fst
-                render ()
-                Assert.Equal(PreparationIdle, model.Workspace.Preparation.Stage)
-                Assert.Equal("Supported · compact raise and positioning hold", supportText ())
-                Assert.True checkingButton.IsEnabled
-                model <- PreparationState.synchronize model |> fst
-                render ()
-                Assert.Equal("Supported · compact raise and positioning hold", supportText ())
-
-            let readonlyArms =
-                ArmsConnected
-                    { initial.Arms.Telemetry.Value with
-                        Phase = ReadOnlyArms
-                        Enabled = false
-                        Plan = None }
-
-            model <-
-                { model with
-                    Arms = readonlyArms
-                    ClearWorkspace = false }
-
-            render ()
-
-            let button name =
-                window.GetVisualDescendants()
-                |> Seq.pick (function
-                    | :? Button as control when control.Name = name -> Some control
-                    | _ -> None)
-
-            let nextStepText () =
-                window.GetVisualDescendants()
-                |> Seq.pick (function
-                    | :? TextBlock as text when text.Name = "PreparationNextStep" -> Some text.Text
-                    | _ -> None)
-
-            let clearance =
-                window.GetVisualDescendants()
-                |> Seq.pick (function
-                    | :? CheckBox as control when control.Name = "PreparationWorkspaceClear" -> Some control
-                    | _ -> None)
-
-            Assert.True clearance.IsVisible
-            Assert.False(clearance.IsChecked.GetValueOrDefault())
-            Assert.False((button "PreparationEnableArms").IsEnabled)
-            Assert.False((button "PlanCompactRaise").IsEnabled)
-            Assert.Equal("Recheck support", string (button "PreparationCheckSupport").Content)
-            Assert.Contains("Confirm the clear workspace", nextStepText ())
-            messages <- []
-            clearance.IsChecked <- true
-            Dispatcher.UIThread.RunJobs()
-            Assert.Contains(WorkspaceClearChanged true, messages)
-
-            let confirmed, confirmationEffects =
-                ControllerState.update (WorkspaceClearChanged true) model
-
-            Assert.Empty confirmationEffects
-            model <- confirmed
-            render ()
-            Assert.True((button "PreparationEnableArms").IsEnabled)
-            Assert.False((button "PlanCompactRaise").IsEnabled)
-            Assert.Contains("Enable arms", nextStepText ())
-            model <- { model with Arms = initial.Arms }
-            render ()
-            Assert.True((button "PlanCompactRaise").IsEnabled)
-            Assert.Contains("Plan compact raise", nextStepText ())
-
-            for width, height in [ 1360., 940.; 1000., 730.; 1600., 760. ] do
+            for width, height in [ 1000., 730.; 1099., 730.; 1100., 730.; 1360., 940.; 1600., 760. ] do
                 window.Width <- width
                 window.Height <- height
 
-                for stage, buttonName in stages do
-                    let visual: VisualizationPreview =
-                        { Generation = initial.Arms.Telemetry.Value.Generation
-                          ModelId = plan.ModelId
-                          Duration = plan.Duration
-                          Links = plan.Links
-                          GrippersMeasured = false }
+                model <-
+                    { initial with
+                        Arms =
+                            ArmsConnected
+                                { initial.Arms.Telemetry.Value with
+                                    Phase = HoldingArms
+                                    Plan = None }
+                        Workspace =
+                            { initial.Workspace with
+                                Preparation = Preparation.empty } }
 
-                    let work =
-                        { initial.Workspace with
-                            Visualization = VisualizationReady visual
-                            Compact = width < 1100.
-                            Preparation =
-                                { initial.Workspace.Preparation with
-                                    Stage = stage } }
+                render ()
+                assertReachable "OpenPosePanel"
+                Assert.DoesNotContain(window.GetVisualDescendants(), fun control -> control.Name = "SelectVrReady")
+                model <- ControllerState.update (PoseControls(OpenPosePanel None)) model |> fst
+                render ()
+                assertReachable "SelectVrReady"
+                assertReachable "SelectTableReady"
+                messages <- []
+                click "SelectVrReady"
+                Assert.Equal<Msg list>([ PoseControls(SelectDefaultPose Axol.Motion.VrReady) ], messages)
+                save (sprintf "poses-%dx%d" (int width) (int height))
 
-                    model <- { initial with Workspace = work }
+                let binding = PreparationFixtures.binding initial
+                let baseStatus = initial.Runtime.Robot.Value
+
+                for stage, tab, action in
+                    [ ReviewingPreparation, PositionRobotTab, "StartPreparationPlan"
+                      PositioningHold binding, PositionRobotTab, "StopAndParkPositioning"
+                      ConfirmPreparationGeometry(baseStatus.Generation, baseStatus.Epoch),
+                      PositionRobotTab,
+                      "PlanTrainingUnfold"
+                      PlanningPreparation RaiseToCarry, PositionRobotTab, "CancelPoseOperation"
+                      ExecutingPreparation RaiseToCarry, PositionRobotTab, "CancelPoseOperation"
+                      CarryReady, PositionRobotTab, "EnterPositioningHold"
+                      ParkingPositioning binding, PositionRobotTab, "RetryStopAndParkPositioning"
+                      DefaultPoseReached Axol.Motion.VrReady, PosesTab, "SelectTableReady"
+                      PreparationComplete, PositionRobotTab, "BackFromPoses" ] do
+                    model <- openAt tab stage
                     render ()
-                    let cameraParent = camera.Parent
-                    let canvasParent = canvas.Parent
+                    assertReachable action
 
-                    for step in 1..12 do
+                    if tab = PositionRobotTab then
+                        assertReachable "PreparePositioningWheels"
+                        assertReachable "ArmPositioningWheels"
+                        assertReachable "StopAndParkPositioning"
+
+                        if stage = ReviewingPreparation then
+                            Assert.False((button "PreparePositioningWheels").IsEnabled)
+                            Assert.False((button "ArmPositioningWheels").IsEnabled)
+
+                    let cameraParent, canvasParent = camera.Parent, canvas.Parent
+
+                    for position in [ 0.1; 0.5; 0.9 ] do
                         model <-
                             { model with
                                 Workspace =
                                     { model.Workspace with
-                                        PreviewPosition = float step / 20.
+                                        PreviewPosition = position
                                         MeasuredLinks = plan.Links.Head } }
 
                         render ()
                         Assert.Same(cameraParent, camera.Parent)
                         Assert.Same(canvasParent, canvas.Parent)
 
-                    let button =
-                        window.GetVisualDescendants()
-                        |> Seq.pick (function
-                            | :? Button as control when control.Name = buttonName -> Some control
-                            | _ -> None)
-
-                    button.BringIntoView()
-                    Dispatcher.UIThread.RunJobs()
-                    AvaloniaHeadlessPlatform.ForceRenderTimerTick()
-                    let position = button.TranslatePoint(Point(), window).Value
-                    Assert.True(button.Bounds.Width > 20. && button.Bounds.Height > 15.)
-                    Assert.InRange(position.Y, 0., window.Bounds.Height - 10.)
-
-                    for page in [ ManualPage; SetupPage; TasksPage ] do
-                        model <-
-                            { model with
-                                Workspace = { model.Workspace with Page = page } }
-
+                    for message in
+                        [ SelectPosePanelTab AdvancedPosesTab
+                          SelectPosePanelTab PosesTab
+                          ClosePosePanel
+                          OpenPosePanel None
+                          EditPoseTable
+                          ReturnToPosePanel ] do
+                        let next, effects = ControllerState.update (PoseControls message) model
+                        Assert.Empty effects
+                        model <- next
                         render ()
                         Assert.Same(cameraParent, camera.Parent)
                         Assert.Same(canvasParent, canvas.Parent)
 
-                    for visualization, raw in [ true, false; false, true; true, true; false, false; true, false ] do
-                        model <- TaskState.update (ShowVisualizationChanged visualization) model |> fst
-                        model <- TaskState.update (ShowRawActionsChanged raw) model |> fst
-                        render ()
-                        Assert.Same(cameraParent, camera.Parent)
-                        Assert.Same(canvasParent, canvas.Parent)
+                // A rejected task opens the actual workspace fields, without reconnecting.
+                model <- TaskFixtures.ready ReviewInference
 
-                match Environment.GetEnvironmentVariable "AXOL_PREPARATION_UI_OUTPUT" |> Option.ofObj with
-                | Some directory ->
-                    Directory.CreateDirectory directory |> ignore
+                model <-
+                    { model with
+                        Mode = RealRobot
+                        Policy =
+                            { model.Policy with
+                                TableHeight = "0.762"
+                                TableFootprint = "" } }
 
-                    model <-
-                        { initial with
-                            Workspace =
-                                { initial.Workspace with
-                                    Visualization =
-                                        VisualizationReady
-                                            { Generation = initial.Arms.Telemetry.Value.Generation
-                                              ModelId = plan.ModelId
-                                              Duration = plan.Duration
-                                              Links = plan.Links
-                                              GrippersMeasured = false } } }
+                model <- TaskState.update StartTaskFlow model |> fst
+                render ()
 
-                    render ()
-                    use screenshot = window.CaptureRenderedFrame() |> Option.ofObj |> Option.get
-                    screenshot.Save(Path.Combine(directory, sprintf "preparation-%dx%d.png" (int width) (int height)))
-                | None -> ()
+                let heightField =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? TextBox as t when t.Name = "WorkspaceTableHeight" -> Some t
+                        | _ -> None)
+
+                let footprintField =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? TextBox as t when t.Name = "WorkspaceTableFootprint" -> Some t
+                        | _ -> None)
+
+                Assert.Equal("0.762", heightField.Text)
+                footprintField.BringIntoView()
+                Dispatcher.UIThread.RunJobs()
+                let location = footprintField.TranslatePoint(Point(), window).Value
+                Assert.InRange(location.Y, 0., window.Bounds.Height - footprintField.Bounds.Height)
+
+                Assert.DoesNotContain(
+                    window.GetVisualDescendants(),
+                    fun c ->
+                        match c with
+                        | :? TextBox as t -> string t.Watermark = "Tailscale host"
+                        | _ -> false
+                )
+
+                save (sprintf "missing-footprint-%dx%d" (int width) (int height))
+
+                let taskModel = TaskFixtures.ready ReviewInference
+
+                model <-
+                    { taskModel with
+                        Policy =
+                            { taskModel.Policy with
+                                TableHeight = ""
+                                TableFootprint = "" }
+                        Workspace =
+                            { taskModel.Workspace with
+                                TableMode = ModelLed
+                                ModelLedSupported = true } }
+
+                render ()
+
+                let choice () =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? CheckBox as c when c.Name = "TaskMeasuredTableCheck" -> Some c
+                        | _ -> None)
+
+                Assert.False((choice ()).IsChecked.GetValueOrDefault())
+                Assert.True((choice ()).IsEnabled)
+                (choice ()).BringIntoView()
+                Dispatcher.UIThread.RunJobs()
+                let location = (choice ()).TranslatePoint(Point(), window).Value
+                Assert.InRange(location.Y, 0., window.Bounds.Height - (choice ()).Bounds.Height)
+                let cameraParent, canvasParent = camera.Parent, canvas.Parent
+                model <- TaskState.update StartTaskFlow model |> fst
+
+                model <-
+                    { model with
+                        Workspace =
+                            { model.Workspace with
+                                Preview =
+                                    Some
+                                        { TaskFixtures.preview with
+                                            TableMode = ModelLed
+                                            Workspace = None }
+                                ShowSimulation = true } }
+
+                render ()
+                Assert.False((choice ()).IsEnabled)
+                Assert.Same(cameraParent, camera.Parent)
+                Assert.Same(canvasParent, canvas.Parent)
+
+                Assert.Contains(
+                    window.GetVisualDescendants(),
+                    function
+                    | :? TextBlock as text ->
+                        text.IsEffectivelyVisible
+                        && text.Text = "Model-led task · no independent table collision check"
+                    | _ -> false
+                )
+
+                save (sprintf "model-led-%dx%d" (int width) (int height))
+
+                model <- openAt PositionRobotTab PreparationIdle
+
+                model <-
+                    { model with
+                        Arms =
+                            ArmsConnected
+                                { model.Arms.Telemetry.Value with
+                                    Phase = HoldingArms
+                                    Plan = None }
+                        Workspace =
+                            { model.Workspace with
+                                Preparation =
+                                    { model.Workspace.Preparation with
+                                        Plan = None } } }
+
+                render ()
+                Assert.Equal("Preview arm fold", string (button "PlanCompactRaise").Content)
+                Assert.False((button "PreparePositioningWheels").IsEnabled)
+                Assert.False((button "ArmPositioningWheels").IsEnabled)
+                save (sprintf "prepare-arms-%dx%d" (int width) (int height))
+
+                model <- openAt PositionRobotTab (PositioningHold binding)
+
+                model <-
+                    { model with
+                        Arms =
+                            ArmsConnected
+                                { model.Arms.Telemetry.Value with
+                                    Phase = PositioningHoldingArms
+                                    Plan = None } }
+
+                render ()
+                Assert.True((button "ArmPositioningWheels").IsEnabled)
+                Assert.True((button "StopAndParkPositioning").IsEnabled)
+                messages <- []
+                click "ArmPositioningWheels"
+                Assert.Equal<Msg list>([ Work(Preparation ArmPositioningWheels) ], messages)
+                save (sprintf "manual-driving-%dx%d" (int width) (int height))
+
+                model <- openAt PosesTab ReviewingPreparation
+                render ()
+                Assert.False((button "StartPreparationPlan").IsEnabled)
+
+                Assert.DoesNotContain(
+                    window.GetVisualDescendants(),
+                    fun control -> control.Name = "StartManualPosePlan"
+                )
+
+                model <-
+                    { model with
+                        Workspace =
+                            { model.Workspace with
+                                Preparation =
+                                    { model.Workspace.Preparation with
+                                        EnvelopeClear = true } } }
+
+                render ()
+                messages <- []
+                click "StartPreparationPlan"
+                Assert.Contains(Work(Preparation StartPreparationPlan), messages)
+                save (sprintf "review-%dx%d" (int width) (int height))
+
+                model <-
+                    { openAt AdvancedPosesTab PreparationIdle with
+                        Policy =
+                            { initial.Policy with
+                                Stage = PolicyDisconnected }
+                        Workspace =
+                            { initial.Workspace with
+                                Preparation = Preparation.empty } }
+
+                render ()
+                Assert.True((button "StartManualPosePlan").IsEnabled)
+                messages <- []
+                click "StartManualPosePlan"
+                Assert.Contains(StartReviewedPlan, messages)
+
+            let native = MotionCanvas()
+            native.UpdatePreparation(plan, 0., [])
+            let clockWindow = Window(Content = native, Width = 700., Height = 500.)
+
+            try
+                clockWindow.Show()
+                native.SetPlayback(true, System.Diagnostics.Stopwatch.GetTimestamp(), 1., 2., 0.)
+                System.Threading.Thread.Sleep 80
+                Dispatcher.UIThread.RunJobs()
+                Assert.True(native.PlaybackPosition > 0.)
+                let held = native.PlaybackPosition
+                native.SetPlayback(false, 0L, 1., 2., held)
+                System.Threading.Thread.Sleep 30
+                Dispatcher.UIThread.RunJobs()
+                Assert.Equal(held, native.PlaybackPosition)
+                Assert.False native.IsPlaying
+            finally
+                clockWindow.Close()
         finally
             window.Close()
-
-        let native = MotionCanvas()
-        native.UpdatePreparation(plan, 0., [])
-        let clockWindow = Window(Content = native, Width = 700., Height = 500.)
-
-        try
-            clockWindow.Show()
-            native.SetPlayback(true, System.Diagnostics.Stopwatch.GetTimestamp(), 1., 2., 0.)
-            System.Threading.Thread.Sleep 80
-            Dispatcher.UIThread.RunJobs()
-            Assert.True(native.PlaybackPosition > 0.)
-            let held = native.PlaybackPosition
-            native.SetPlayback(false, 0L, 1., 2., held)
-            System.Threading.Thread.Sleep 30
-            Dispatcher.UIThread.RunJobs()
-            Assert.Equal(held, native.PlaybackPosition)
-            Assert.False native.IsPlaying
-        finally
-            clockWindow.Close()

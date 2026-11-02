@@ -53,12 +53,22 @@ type PolicyTrial =
       Message: string }
 
 module PolicyTrial =
+    /// Operator-selected starting estimate: 30 inches above the modeled floor.
+    [<Literal>]
+    let defaultTableHeight = "0.762"
+
+    let tableHeightOrDefault (height: string) : string =
+        if String.IsNullOrWhiteSpace height then
+            defaultTableHeight
+        else
+            height
+
     let empty =
         { Stage = PolicyDisconnected
           Task =
             "Use the left gripper to pick up the single empty paper cup, lift it 2 cm, and place it upright on the marked target 10 cm away. Keep the right arm parked."
           Endpoint = "http://127.0.0.1:8011"
-          TableHeight = ""
+          TableHeight = defaultTableHeight
           TableFootprint = ""
           Repeat = true
           SceneClear = false
@@ -76,24 +86,56 @@ module PolicyTrial =
             value.TableFootprint.Split([| ' '; ','; ';' |], StringSplitOptions.RemoveEmptyEntries)
             |> Array.map parse
 
-        match parse value.TableHeight, footprint with
-        | Some h, [| Some n; Some f; Some r; Some l |] when
-            h > -1.
-            && h < 2.
-            && n >= -0.5
-            && n < f
-            && f <= 2.
-            && r >= -2.
-            && r < l
-            && l <= 2.
-            ->
-            Ok
-                { Height = h
-                  Near = n
-                  Far = f
-                  Right = r
-                  Left = l }
-        | _ -> Error "Enter measured tabletop z and footprint: near far right left, in robot-root metres."
+        let location = "Setup → Workspace and preparation"
+
+        match parse value.TableHeight with
+        | None ->
+            Error(
+                "Enter tabletop height in "
+                + location
+                + ". The 30-inch starting estimate is 0.762 m."
+            )
+        | Some height when height <= -1. || height >= 2. ->
+            Error("Tabletop height must be between −1 and 2 metres. Edit it in " + location + ".")
+        | Some height ->
+            let acceptedHeight =
+                height.ToString("0.###", Globalization.CultureInfo.InvariantCulture)
+
+            if String.IsNullOrWhiteSpace value.TableFootprint then
+                Error(
+                    "Table height is set ("
+                    + acceptedHeight
+                    + " m). Enter the table footprint—near, far, right, left—in "
+                    + location
+                    + "."
+                )
+            else
+                match footprint with
+                | [| Some near; Some far; Some right; Some left |] when near < -0.5 || near >= far || far > 2. ->
+                    Error(
+                        "Table footprint: near/far edges must satisfy −0.5 ≤ near < far ≤ 2 metres. Edit them in "
+                        + location
+                        + "."
+                    )
+                | [| Some near; Some far; Some right; Some left |] when right < -2. || right >= left || left > 2. ->
+                    Error(
+                        "Table footprint: right/left edges must satisfy −2 ≤ right < left ≤ 2 metres. Edit them in "
+                        + location
+                        + "."
+                    )
+                | [| Some near; Some far; Some right; Some left |] ->
+                    Ok
+                        { Height = height
+                          Near = near
+                          Far = far
+                          Right = right
+                          Left = left }
+                | _ ->
+                    Error(
+                        "Table footprint needs four finite numbers: near, far, right, left (metres). Enter them in "
+                        + location
+                        + "."
+                    )
 
     let plan (value: JsonElement) =
         let id =

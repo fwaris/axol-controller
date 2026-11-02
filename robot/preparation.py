@@ -4,6 +4,7 @@ import math
 import uuid
 from dataclasses import replace
 import numpy as np
+from preparation_geometry import CARRY_POLICY, require_carry_policy, validate_forward_carry
 
 class Preparation:
     def __init__(self,controller):
@@ -32,11 +33,11 @@ class Preparation:
     def supported(self):
         try:
             base=self.c.interlock.read_snapshot(".base")
-            return base.get("positioning_version")==1 and type(base.get("frame_epoch")) is int
+            return base.get("positioning_version")==1 and base.get("carry_policy")==CARRY_POLICY and type(base.get("frame_epoch")) is int
         except (OSError,ValueError,KeyError,AttributeError):return False
     def feedback(self,force=False):
         if not self.engaged:return None
-        data=dict(kind="task_preparation",supported=self.supported(),stage=self.stage,message=self.message,carry_available=self.carry is not None)
+        data=dict(kind="task_preparation",default_pose_policy="compact_defaults_v1",carry_policy=CARRY_POLICY,supported=self.supported(),stage=self.stage,message=self.message,carry_available=self.carry is not None)
         if self.binding is not None:data["binding"]=self.binding
         if self.geometry is not None:data["geometry_id"]=self.geometry["id"]
         key=(data["supported"],self.stage,self.message,str(self.binding),self.preview["id"] if self.preview else None,self.geometry["id"] if self.geometry else None)
@@ -47,7 +48,9 @@ class Preparation:
             self.sent_preview=self.preview["id"]
         return data
     def planned(self,plan):
-        self.stage="review_raise" if plan["preparation_profile"]=="preparation_raise" else "review_unfold"
+        require_carry_policy(plan.get("carry_policy"))
+        require_carry_policy(plan["preparation_preview"].get("carry_policy"))
+        self.stage="review_default" if plan["preparation_profile"].startswith("preparation_default_") else "review_raise" if plan["preparation_profile"]=="preparation_raise" else "review_unfold"
         self.preview=dict(plan["preparation_preview"],id=plan["id"],epoch=plan["epoch"],request_id=plan["request_id"])
         self.message="Review the actual route and clearance envelope, then explicitly Start."
         normalization = plan["preparation_preview"].get("normalization", {})
@@ -60,9 +63,26 @@ class Preparation:
             self.message += f" Encoder-boundary reference: {details}; modeled hand-height interval change L/R {heights} mm."
         # Deliver from the next reply, so another small policy event cannot overwrite the geometry.
     def completed(self,plan):
+        try:
+            require_carry_policy(plan.get("carry_policy"))
+            if plan["preparation_profile"].startswith("preparation_default_"):
+                from preparation_geometry import DEFAULT_POSE_POLICY,default_pose_target
+                if plan.get("default_pose_policy")!=DEFAULT_POSE_POLICY or not np.allclose(plan["target"],default_pose_target(plan["preparation_profile"]),atol=1e-10,rtol=0):
+                    raise ValueError("Default pose identity changed; hold retained")
+            if self.c.state.fault or self.c.clock()-self.c.state.seen>.100 or np.max(np.abs(np.asarray(self.c.state.measured)-plan["target"]))>math.radians(2):
+                raise ValueError("Fresh verified preparation arrival required; hold retained")
+            if plan["preparation_profile"]=="preparation_raise":
+                validate_forward_carry(self.c.backend.model,np.asarray(self.c.state.measured))
+        except ValueError as error:
+            self.carry=None;self.ready=None
+            self.c.stop(str(error));self.failed(str(error))
+            return
         if plan["preparation_profile"]=="preparation_raise":
-            self.carry=dict(target=plan["target"],digest=plan["digest"],plan_id=plan["id"],generation=self.c.state.generation,model_id=plan["model_id"])
+            self.carry=dict(carry_policy=CARRY_POLICY,target=plan["target"],digest=plan["digest"],plan_id=plan["id"],generation=self.c.state.generation,model_id=plan["model_id"])
             self.stage="carry";self.message="Carry pose reached. Enter positioning hold before preparing wheels."
+        elif plan["preparation_profile"].startswith("preparation_default_") and (not self.geometry or plan["preparation_profile"]=="preparation_default_vr"):
+            self.carry=None;self.ready=None
+            self.stage="default_reached";self.message="Default pose reached; arm hold retained."
         else:
             self.ready=dict(target=plan["target"],model_id=plan["model_id"],generation=self.c.state.generation)
             self.stage="complete";self.message="Recorded ready pose reached; base parked. Task Start remains separate."
@@ -137,6 +157,7 @@ class Preparation:
             self.stage="idle";self.preview=None;self.carry=None;self.park=None;self.geometry=None;self.park_frame=None;self.ready=None
             self.message="Preparation cancelled."
             return
+        require_carry_policy(message.get("carry_policy"))
         if not self.supported():raise ValueError("Preparation requires matching arm and base adapter capabilities")
         if c.tasks.run is not None:
             raise ValueError("Finish the task session before preparation")
@@ -157,11 +178,21 @@ class Preparation:
             self.geometry=dict(id=str(uuid.UUID(message["geometry_id"])),workspace=table,binding=self.park_frame)
             self.message="New parked-frame table geometry confirmed. Plan the unfold explicitly."
             return
-        if kind in ("task_preparation_plan_raise","task_preparation_plan_unfold"):
+        if kind in ("task_preparation_plan_raise","task_preparation_plan_unfold","task_preparation_plan_default"):
             if c.state.phase not in ("holding","ready") or not c.backend.enabled or c.state.fault:
                 raise ValueError("Enable arms explicitly and wait for fault-free stationary hold")
             if c.clock()-c.state.seen>.100:raise ValueError("Fresh measured joints required")
             base=self.stationary()
+            default=kind.endswith("_default")
+            if default:
+                from preparation_geometry import DEFAULT_POSE_POLICY, DEFAULT_PROFILES
+                if message.get("default_pose_policy")!=DEFAULT_POSE_POLICY or message.get("profile") not in DEFAULT_PROFILES:
+                    raise ValueError("Matching compact default-pose support required")
+                if message.get("scene_confirmed") is not True or message.get("base_generation")!=base["generation"] or message.get("base_epoch")!=base["epoch"]:
+                    raise ValueError("Confirm the workspace in the current stationary robot frame")
+                location=message.get("location")
+                if location not in ("away_from_table","at_table") or (location=="at_table")!=(message.get("workspace") is not None):
+                    raise ValueError("Choose away from table or confirm current table geometry")
             unfold=kind.endswith("_unfold")
             if unfold:
                 if self.stage not in ("parked","interrupted","review_unfold","complete") or self.park_frame is None:raise ValueError("Stop and park positioning before unfold")
@@ -173,12 +204,21 @@ class Preparation:
                     raise ValueError("Fresh table confirmation is missing or changed; confirm geometry again")
             else:
                 self.carry=None;self.park=None;self.park_frame=None;self.geometry=None;self.ready=None;table=None
+            if default:
+                from native_actions import workspace
+                table=workspace(message["workspace"]) if location=="at_table" else None
+                self.park_frame=(base["generation"],base["frame_epoch"])
+                self.park=(base["generation"],base["epoch"])
+                if table is not None:self.geometry=dict(id=message["request_id"],workspace=table,binding=self.park_frame)
             if unfold:self.park=(base["generation"],base["epoch"])
             c.stop("New preparation plan; previous motion discarded")
-            self.stage="planning_unfold" if unfold else "planning_raise";self.preview=None
+            self.stage="planning_default" if default else "planning_unfold" if unfold else "planning_raise";self.preview=None
             action=dict(kind="preparation_unfold" if unfold else "preparation_raise",model_id=c.backend.model.id,request_id=str(uuid.UUID(message["request_id"])),
-                        side_limit=1.,rear_limit=.9)
-            action["preparation_binding"]=dict(base_generation=base["generation"],base_epoch=base["epoch"],base_frame_epoch=base["frame_epoch"],arm_generation=c.state.generation,arm_epoch=c.state.epoch)
+                        side_limit=1.,rear_limit=.9,carry_policy=CARRY_POLICY)
+            action["preparation_binding"]=dict(carry_policy=CARRY_POLICY,base_generation=base["generation"],base_epoch=base["epoch"],base_frame_epoch=base["frame_epoch"],arm_generation=c.state.generation,arm_epoch=c.state.epoch)
+            if default:
+                action.update(kind=message["profile"],default_pose_policy=DEFAULT_POSE_POLICY)
+                action["preparation_binding"].update(default_pose_policy=DEFAULT_POSE_POLICY,location=location)
             if table is not None:
                 action["workspace"]=table
                 action["preparation_binding"]["geometry_id"]=self.geometry["id"]
@@ -189,6 +229,8 @@ class Preparation:
             plan=c.state.plan
             if c.state.phase!="ready" or not plan or not plan.get("preparation_profile") or message.get("plan_id")!=plan["id"] or message.get("digest")!=plan["digest"] or message.get("scene_clear") is not True:
                 raise ValueError("Review and confirm this exact preparation plan before Start")
+            require_carry_policy(plan.get("carry_policy"))
+            require_carry_policy(plan.get("preparation_binding",{}).get("carry_policy"))
             age=message.get("age_ms")
             if type(age) not in (int,float) or not math.isfinite(age) or not 0<=age<=100 or message.get("can_move") is not True:
                 raise ValueError("Preparation Start requires fresh focused operator authority")
@@ -198,26 +240,28 @@ class Preparation:
             if plan["preparation_profile"]=="preparation_unfold":
                 base=self.stationary()
                 if self.park!=(base["generation"],base["epoch"]) or not self.geometry or plan["preparation_binding"]["geometry_id"]!=self.geometry["id"]:raise ValueError("Table geometry binding expired")
+            if plan["preparation_profile"].startswith("preparation_default_"):
+                from preparation_geometry import DEFAULT_POSE_POLICY
+                if plan.get("default_pose_policy")!=DEFAULT_POSE_POLICY:raise ValueError("Default pose policy changed")
+                if plan.get("rest_contact_threshold") is not None:c.backend.begin_rest_guard(plan["rest_contact_threshold"])
             c.remote_authority.begin(message)
             self.motion_started=c.clock();self.motion_stage=0;self.motion_wait=None
             c.state=replace(c.state,phase="moving",started=c.clock(),last_authority=c.clock(),reason="Executing explicitly reviewed preparation")
-            self.stage="raising" if plan["preparation_profile"]=="preparation_raise" else "unfolding"
+            self.stage="moving_default" if plan["preparation_profile"].startswith("preparation_default_") else "raising" if plan["preparation_profile"]=="preparation_raise" else "unfolding"
             self.preview=None
         elif kind=="task_preparation_enter_positioning":
             self.stationary()
-            if not self.carry or self.carry["generation"]!=c.state.generation or self.carry["model_id"]!=c.backend.model.id:
+            if not self.carry or self.carry.get("carry_policy")!=CARRY_POLICY or self.carry["generation"]!=c.state.generation or self.carry["model_id"]!=c.backend.model.id:
                 raise ValueError("Reach the reviewed carry pose in this session first")
             if c.state.phase!="holding" or c.state.fault or getattr(c.backend,"gravity_hold",False) or c.clock()-c.state.seen>.100 or np.max(np.abs(np.asarray(c.state.measured)-self.carry["target"]))>math.radians(2):
                 raise ValueError("Fresh verified carry hold required")
             import hashlib
             c.target=np.asarray(c.state.measured).copy()
-            frames=c.backend.model.transforms(c.target)
-            if min(t[2] for t in c.backend.model.tips(c.target))<.67 or min(frames[s+"_e2"][2,3] for s in ("left","right"))<.65:
-                raise ValueError("Measured carry height is below the required hand/elbow clearance; plan again")
+            validate_forward_carry(c.backend.model,c.target)
             pose_digest=hashlib.sha256(c.backend.model.id.encode()+c.target.astype("<f8").tobytes()).hexdigest()
             c.state=replace(c.state,epoch=c.state.epoch+1,phase="positioning",plan=None,reason="Fixed carry hold; explicit supervised positioning only")
             self.binding=dict(token=str(uuid.uuid4()),arm_generation=c.state.generation,arm_epoch=c.state.epoch,
-                              model_id=c.backend.model.id,pose_digest=pose_digest,plan_id=self.carry["plan_id"])
+                              carry_policy=CARRY_POLICY,model_id=c.backend.model.id,pose_digest=pose_digest,plan_id=self.carry["plan_id"])
             self.stage="positioning";self.park=None;self.park_frame=None;self.geometry=None;self.ready=None
             self.message="Prepare wheels, release all keys, then Arm. Shift + drive keys at 25% manual demand."
             self.publish()

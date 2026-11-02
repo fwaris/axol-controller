@@ -8,8 +8,15 @@ open Axol.Client
 module PreparationState =
     let private now () = Stopwatch.GetTimestamp()
 
-    let private set preparation (model: Model) =
+    let private set (preparation: Axol.Client.PreparationState) (model: Model) =
         { model with
+            PosePanel =
+                { model.PosePanel with
+                    PreparationPlanId =
+                        preparation.Plan
+                        |> Option.orElse model.Workspace.Preparation.Plan
+                        |> Option.map _.Id
+                        |> Option.orElse model.PosePanel.PreparationPlanId }
             Workspace =
                 { model.Workspace with
                     Preparation = preparation
@@ -24,7 +31,15 @@ module PreparationState =
         []
 
     let private command kind payload =
-        SendTaskCommand(Guid.Empty, "task_preparation_" + kind, JsonSerializer.Serialize payload)
+        let fields =
+            (JsonSerializer.SerializeToElement payload).EnumerateObject()
+            |> Seq.map (fun property -> property.Name, property.Value)
+            |> Map.ofSeq
+            |> Map.add
+                "carry_policy"
+                (JsonSerializer.SerializeToElement(Axol.Motion.CarryPolicy.identifier Axol.Motion.ForwardFoldV1))
+
+        SendTaskCommand(Guid.Empty, "task_preparation_" + kind, JsonSerializer.Serialize fields)
 
     let private change stage text (model: Model) =
         { model.Workspace.Preparation with
@@ -49,7 +64,7 @@ module PreparationState =
         { model with
             Policy =
                 { model.Policy with
-                    TableHeight = ""
+                    TableHeight = PolicyTrial.tableHeightOrDefault model.Policy.TableHeight
                     TableFootprint = "" } }
 
     let update message (model: Model) : Model * WorkspaceEffect list =
@@ -60,13 +75,20 @@ module PreparationState =
 
         match message with
         | CheckPreparationSupport when model.Session.Stage = Ready ->
-            let generation = model.Arms.Telemetry |> Option.map _.Generation
+            match model.Arms.Telemetry with
+            | Some arm ->
+                let next =
+                    { prep with
+                        Support = SupportChecking(arm.Generation, now ())
+                        Failure = None
+                        Generation = Some arm.Generation }
 
-            set
-                { change CheckingPreparation "Checking robot preparation support…" model with
-                    Generation = generation }
-                model,
-            [ command "capabilities" {| |} ]
+                { model with
+                    Workspace =
+                        { model.Workspace with
+                            Preparation = next } },
+                [ command "capabilities" {| |} ]
+            | None -> model, []
         | ConfirmPreparationEnvelope(id, value) ->
             set
                 { prep with
@@ -114,15 +136,115 @@ module PreparationState =
                 [ command "forget_geometry" {| |} ]
             | _, _, Error error -> notice error model
             | _ -> notice "Park the base before confirming table geometry." model
+        | ConfirmDefaultLocation location ->
+            match model.Runtime.Robot with
+            | Some robot when
+                (model.Arms.Telemetry
+                 |> Option.exists (fun arm -> List.contains arm.Phase [ ReadOnlyArms; HoldingArms; ReadyArmPlan ]))
+                && not robot.Armed
+                && (not robot.Enabled || robot.Parked)
+                && robot.Fault.IsNone
+                ->
+                let table =
+                    if location = DefaultAtTable then
+                        PolicyTrial.workspace model.Policy |> Result.map Some
+                    else
+                        Ok None
+
+                match table with
+                | Error error -> notice error model
+                | Ok value ->
+                    let discard =
+                        prep.Plan
+                        |> Option.exists (fun plan ->
+                            match plan.Kind with
+                            | MoveToDefault _ -> true
+                            | _ -> false)
+
+                    set
+                        { prep with
+                            Plan = if discard then None else prep.Plan
+                            Stage = if discard then PreparationIdle else prep.Stage
+                            EnvelopeClear = false
+                            DefaultContext =
+                                Some
+                                    { BaseGeneration = robot.Generation
+                                      BaseEpoch = robot.Epoch
+                                      Table = value }
+                            Notice = "Default-pose workspace confirmed in the current stationary robot frame." }
+                        model,
+                    (if discard then [ command "cancel" {| |} ] else [])
+            | _ -> notice "Stop and park the base before confirming the default-pose workspace." model
+        | PlanDefaultPose target ->
+            let model =
+                { model with
+                    Workspace =
+                        { model.Workspace with
+                            Page = model.Workspace.Page } }
+
+            match prep.DefaultContext, model.Runtime.Robot with
+            | Some scene, Some robot when
+                ready model
+                && prep.DefaultsSupported
+                && List.contains model.Policy.Stage [ PolicyDisconnected; PolicyIdle ]
+                && scene.BaseGeneration = robot.Generation
+                && scene.BaseEpoch = robot.Epoch
+                && (scene.Table.IsNone || PolicyTrial.workspace model.Policy = Ok scene.Table.Value)
+                ->
+                let id = Guid.NewGuid()
+
+                let fields =
+                    (JsonSerializer.SerializeToElement
+                        {| request_id = string id
+                           profile = Axol.Motion.DefaultPose.profile target
+                           default_pose_policy = Axol.Motion.DefaultPose.policy
+                           location = (if scene.Table.IsSome then "at_table" else "away_from_table")
+                           scene_confirmed = true
+                           base_generation = string scene.BaseGeneration
+                           base_epoch = scene.BaseEpoch |})
+                        .EnumerateObject()
+                    |> Seq.map (fun p -> p.Name, p.Value)
+                    |> Map.ofSeq
+
+                let fields =
+                    match scene.Table with
+                    | None -> fields
+                    | Some table ->
+                        fields
+                        |> Map.add
+                            "workspace"
+                            (JsonSerializer.SerializeToElement
+                                {| height = table.Height
+                                   near = table.Near
+                                   far = table.Far
+                                   left = table.Left
+                                   right = table.Right |})
+
+                set
+                    { change
+                          (PlanningPreparation(MoveToDefault target))
+                          ("Planning compact route to " + Axol.Motion.DefaultPose.name target + "…")
+                          model with
+                        RequestId = Some id
+                        Generation = model.Arms.Telemetry |> Option.map _.Generation
+                        Plan = None
+                        HasCarry = false
+                        GeometryConfirmed = false
+                        ConfirmedTable = None
+                        GeometryId = None
+                        ParkedFrame = None }
+                    model,
+                [ CancelTaskRequests; command "plan_default" fields ]
+            | _ ->
+                notice
+                    "Check default-pose support, enable stationary arms, and confirm the current workspace before planning."
+                    model
         | PlanCompactRaise when ready model && prep.Supported = Some true ->
             let id = Guid.NewGuid()
             let generation = model.Arms.Telemetry |> Option.map _.Generation
 
             set
-                { change
-                      (PlanningPreparation RaiseToCarry)
-                      "Planning the compact raise from fresh measured joints…"
-                      model with
+                { change (PlanningPreparation RaiseToCarry) "Planning front carry from fresh measured joints…" model with
                     RequestId = Some id
                     Generation = generation
                     Plan = None
@@ -185,7 +307,10 @@ module PreparationState =
                 let id = Guid.NewGuid()
 
                 set
-                    { change (PlanningPreparation UnfoldToReady) "Planning a fresh table-aware unfold…" model with
+                    { change
+                          (PlanningPreparation UnfoldToReady)
+                          "Planning a fresh table-aware route to the recorded operating pose…"
+                          model with
                         RequestId = Some id
                         Plan = None }
                     model,
@@ -262,10 +387,23 @@ module PreparationState =
                         | "idle" -> PreparationIdle
                         | "planning_raise" -> PlanningPreparation RaiseToCarry
                         | "planning_unfold" -> PlanningPreparation UnfoldToReady
+                        | "planning_default" ->
+                            match prep.Stage with
+                            | PlanningPreparation(MoveToDefault _) -> prep.Stage
+                            | _ -> PreparationInterrupted
                         | "review_raise"
-                        | "review_unfold" when plan.IsSome || cachedReview -> ReviewingPreparation
+                        | "review_unfold"
+                        | "review_default" when plan.IsSome || cachedReview -> ReviewingPreparation
                         | "raising" -> ExecutingPreparation RaiseToCarry
                         | "unfolding" -> ExecutingPreparation UnfoldToReady
+                        | "moving_default" ->
+                            prep.Plan
+                            |> Option.map (fun plan -> ExecutingPreparation plan.Kind)
+                            |> Option.defaultValue PreparationInterrupted
+                        | "default_reached" ->
+                            match prep.Plan |> Option.map _.Kind with
+                            | Some(MoveToDefault pose) -> DefaultPoseReached pose
+                            | _ -> PreparationInterrupted
                         | "carry" -> CarryReady
                         | "positioning" when validBinding.IsSome ->
                             match prep.Stage with
@@ -279,7 +417,30 @@ module PreparationState =
                         | "complete" -> PreparationComplete
                         | _ -> PreparationInterrupted
 
-                if reply.Plan.IsSome && plan.IsNone then
+                let checking =
+                    match prep.Support with
+                    | SupportChecking(generation, _) -> generation = arm.Generation
+                    | _ -> false
+
+                if checking && reply.Plan.IsNone && (reply.Stage = "idle" || stage = prep.Stage) then
+                    let support =
+                        if reply.Supported then
+                            SupportAvailable
+                        else
+                            SupportUnavailable "Update the robot adapter and reconnect."
+
+                    let next =
+                        { prep with
+                            Support = support
+                            Supported = Some reply.Supported
+                            DefaultsSupported = reply.DefaultsSupported }
+
+                    { model with
+                        Workspace =
+                            { model.Workspace with
+                                Preparation = next } },
+                    []
+                elif reply.Plan.IsSome && plan.IsNone then
                     model, [] // Late/replaced plans never become reviewable.
                 else
                     let geometryCurrent =
@@ -290,10 +451,16 @@ module PreparationState =
 
                     let next =
                         { prep with
+                            Support =
+                                if reply.Supported then
+                                    SupportAvailable
+                                else
+                                    SupportUnavailable "Update the robot adapter and reconnect."
                             Stage = stage
                             Supported = Some reply.Supported
+                            DefaultsSupported = reply.DefaultsSupported
                             Generation = Some arm.Generation
-                            HasCarry = reply.HasCarry
+                            HasCarry = reply.Supported && reply.HasCarry
                             GeometryConfirmed = geometryCurrent
                             GeometryId = (if geometryCurrent then prep.GeometryId else None)
                             ConfirmedTable = (if geometryCurrent then prep.ConfirmedTable else None)
@@ -357,7 +524,45 @@ module PreparationState =
     let synchronize (model: Model) : Model * WorkspaceEffect list =
         let prep = model.Workspace.Preparation
 
+        let sceneChanged =
+            prep.DefaultContext
+            |> Option.exists (fun scene ->
+                (model.Runtime.Robot
+                 |> Option.forall (fun robot ->
+                     robot.Generation <> scene.BaseGeneration || robot.Epoch <> scene.BaseEpoch))
+                || (scene.Table
+                    |> Option.exists (fun table -> PolicyTrial.workspace model.Policy <> Ok table)))
+
         match prep.Stage, model.Arms.Telemetry with
+        | _, _ when sceneChanged ->
+            let defaultActive =
+                prep.Plan
+                |> Option.exists (fun plan ->
+                    match plan.Kind with
+                    | MoveToDefault _ -> true
+                    | _ -> false)
+
+            let planning =
+                match prep.Stage with
+                | PlanningPreparation(MoveToDefault _) -> true
+                | _ -> false
+
+            set
+                { prep with
+                    DefaultContext = None
+                    Plan = if defaultActive then None else prep.Plan
+                    Stage =
+                        if defaultActive || planning then
+                            PreparationInterrupted
+                        else
+                            prep.Stage
+                    EnvelopeClear = false
+                    Notice = "Default-pose workspace changed; confirm it again and plan from fresh joints." }
+                model,
+            (if defaultActive || planning then
+                 [ command "cancel" {| |} ]
+             else
+                 [])
         | _, _ when
             prep.ConfirmedTable.IsSome
             && PolicyTrial.workspace model.Policy <> Ok prep.ConfirmedTable.Value
@@ -450,4 +655,28 @@ module PreparationState =
                     Notice = "New robot session; prepare again." }
                 model,
             [ StopPositioningBase ]
+        | _ -> model, []
+
+    let synchronizeSupport (model: Model) : Model * WorkspaceEffect list =
+        let prep = model.Workspace.Preparation
+
+        match model.Session.Stage, model.Arms.Telemetry, prep.Support with
+        | Ready, Some arm, SupportUnchecked when
+            model.Workspace.RobotReady
+            && Stopwatch.GetElapsedTime(arm.CapturedAt).TotalMilliseconds < 500.
+            ->
+            update CheckPreparationSupport model
+        | Ready, Some arm, SupportChecking(generation, started) when
+            generation = arm.Generation
+            && Stopwatch.GetElapsedTime(started).TotalSeconds > 8.
+            ->
+            let next =
+                { prep with
+                    Support = SupportUnavailable "Support check timed out. Retry when connected." }
+
+            { model with
+                Workspace =
+                    { model.Workspace with
+                        Preparation = next } },
+            []
         | _ -> model, []

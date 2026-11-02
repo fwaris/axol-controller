@@ -173,6 +173,25 @@ class AuthorityWireTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def test_ui_staleness_has_its_own_stop_diagnostic(self):
+        self.begin()
+        await self.socket.incoming.put(self.message(1,age_ms=140,can_move=False))
+        await self.until(lambda:bool(self.stops))
+        self.assertIn('UI authority snapshot stale',self.stops[0])
+        self.assertIn('100 ms',self.stops[0])
+
+    async def test_remote_expiry_reports_the_500ms_input_deadline(self):
+        self.begin();self.now+=.501
+        await self.socket.incoming.put(self.message(1))
+        await self.until(lambda:bool(self.stops))
+        self.assertIn('500 ms input deadline',self.stops[0])
+
+    async def test_explicit_revocation_is_distinct_from_expiry(self):
+        self.begin()
+        await self.socket.incoming.put(self.message(1,can_move=False))
+        await self.until(lambda:bool(self.stops))
+        self.assertIn('explicitly revoked',self.stops[0])
+
 class TaskAuthorityBindingTests(unittest.IsolatedAsyncioTestCase):
     async def test_task_setup_epoch_change_keeps_original_heartbeat_binding(self):
         import importlib
