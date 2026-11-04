@@ -128,8 +128,13 @@ module OperatorControls =
         let request = Guid.NewGuid()
 
         { model with
+            Error = None
             Operator =
                 { model.Operator with
+                    Stage =
+                        (match model.Operator.Stage with
+                         | OperatorProblem _ -> OperatorInactive
+                         | stage -> stage)
                     Request = Some request
                     Notice = if execute then "Planning…" else "Preparing preview…" } },
         [ command
@@ -137,6 +142,16 @@ module OperatorControls =
               {| operator_token = model.Operator.Token |> Option.map string |> Option.defaultValue ""
                  request_id = string request
                  destination = destination
+                 pose_retraction_policy =
+                  if destination = "table_ready" && model.Operator.RetractionSupported then
+                      Some Axol.Motion.SurfaceRecovery.retractionPolicy
+                  else
+                      None
+                 surface_recovery_policy =
+                  if destination = "lift_clear" then
+                      Axol.Motion.SurfaceRecovery.policy
+                  else
+                      ""
                  minimum_tip_height =
                   TaskWorkspace.minimumTipHeight model.Workspace model.Policy
                   |> Result.defaultWith invalidOp
@@ -186,6 +201,7 @@ module OperatorControls =
             | NotChecked, _ -> model, [ DispatchWorkspace CheckTaskServices ]
             | _ -> model, []
         | Some(FoldOperatorArms true) -> pose true "fold" model
+        | Some(LiftForClearance true) -> pose true "lift_clear" model
         | _ ->
             { model with
                 Operator = { model.Operator with Intent = None } },
@@ -231,6 +247,19 @@ module OperatorControls =
                 | _ -> "Waiting for the arm connection. Reconnect if arm feedback does not return."
 
             lostArmConnection reason model
+        | RequestOperator(MoveOperatorPose Axol.Motion.TableReady | PreviewOperatorPose Axol.Motion.TableReady) when
+            model.Workspace.TipHeightEnabled && not model.Operator.RetractionSupported
+            ->
+            fail "Reconnect the matching adapter for lift-first Table ready movement." model
+        | RequestOperator(LiftForClearance _) when
+            not model.Workspace.TipHeightEnabled || not model.Operator.RecoverySupported
+            ->
+            fail
+                "Upward recovery requires enabled surface clearance and a matching adapter. Reconnect or use Details."
+                model
+        | RequestOperator(LiftForClearance _) when not (poseActionsAvailable model) ->
+            fail "Wait for stationary, connected arms before recovery." model
+        | RequestOperator(LiftForClearance false) -> pose false "lift_clear" model
         | RequestOperator(PreviewOperatorPose _) when model.Session.Stage <> Ready ->
             fail "Connect to preview a pose." model
         | RequestOperator(PreviewOperatorPose target) ->
@@ -348,12 +377,26 @@ module OperatorControls =
                                         $" · upward detour ≤ {lift:F1} mm"
                                     | _ -> ""
 
+                                let adjustment =
+                                    if (root.GetProperty("preview").TryGetProperty "pose_retraction" |> fst) then
+                                        " · lifts clear first"
+                                    else
+                                        adjustment
+
                                 { model with
                                     Operator =
                                         { model.Operator with
                                             Request = None
                                             Intent = None
-                                            Notice = (if moving then "Moving…" else "Preview ready") + adjustment }
+                                            Notice =
+                                                if
+                                                    moving
+                                                    && (root.GetProperty("preview").TryGetProperty "pose_retraction"
+                                                        |> fst)
+                                                then
+                                                    $"Moving to Table ready · ~{plan.Duration:F0} s · lifts clear first"
+                                                else
+                                                    (if moving then "Moving…" else "Preview ready") + adjustment }
                                     Workspace =
                                         { model.Workspace with
                                             Preparation =

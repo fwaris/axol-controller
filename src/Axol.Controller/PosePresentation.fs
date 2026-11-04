@@ -29,6 +29,7 @@ module PosePresentation =
         | MoveToDefault pose -> Axol.Motion.DefaultPose.name pose
         | RaiseToCarry -> "Folded arms for driving"
         | UnfoldToReady -> "Table ready"
+        | LiftClearance -> "Lift clear"
 
     let startLabel (kind: PreparationKind) : string =
         match kind with

@@ -64,10 +64,11 @@ module MotionPlanning =
                   Total = 1 }
 
             match kind with
+            | "surface_recovery" -> return RecoveryPlanner.plan model request input context token
+            | "preparation_default_table" -> return! PosePlanner.plan options model request input context report token
             | "preparation_raise"
             | "preparation_unfold"
-            | "preparation_default_vr"
-            | "preparation_default_table" ->
+            | "preparation_default_vr" ->
                 return! PreparationPlanner.plan options model request input context report token
             | "task_policy"
             | "task_return" -> return TaskPlanner.plan model request input token

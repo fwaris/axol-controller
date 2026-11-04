@@ -15,6 +15,7 @@ type DefaultPoseContext =
 type PreparationKind =
     | RaiseToCarry
     | UnfoldToReady
+    | LiftClearance
     | MoveToDefault of Axol.Motion.DefaultPose
 
 type PreparationBounds =
@@ -258,6 +259,7 @@ module Preparation =
                         (match text "profile" item with
                          | "preparation_raise" -> RaiseToCarry
                          | "preparation_unfold" -> UnfoldToReady
+                         | "surface_recovery" -> LiftClearance
                          | value when (Axol.Motion.DefaultPose.parse value).IsSome ->
                              MoveToDefault(Axol.Motion.DefaultPose.parse value |> Option.get)
                          | _ -> invalidArg "profile" "Unknown preparation profile")
@@ -288,6 +290,8 @@ module Preparation =
                           Rear = number "rear" limits } }
 
                 match result.Kind with
+                | LiftClearance when text "surface_recovery_policy" item <> Axol.Motion.SurfaceRecovery.policy ->
+                    invalidArg "surface_recovery_policy" "Matching upward recovery support required"
                 | MoveToDefault _ when text "default_pose_policy" item <> Axol.Motion.DefaultPose.policy ->
                     invalidArg "default_pose_policy" "Matching default-pose support required"
                 | _ -> ()

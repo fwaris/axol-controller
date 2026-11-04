@@ -104,6 +104,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     from preparation_kinematics import validate,validate_measurement_span,all_tips
     from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table,task_workspace,policy_target,policy_commands,projected_task_target,GRIPPER_TARGET_POLICY,TASK_EXECUTION_POLICY,JOINT_TARGET_POLICY,TASK_OBSERVATION_TIMEOUT,TASK_OBSERVATION_RESERVE
     action=request['action'];kind=action['kind']
+    if kind!='surface_recovery' and isinstance(plan,dict) and ('surface_recovery_policy' in plan or plan.get('preparation_profile')=='surface_recovery'):
+        raise ValueError('Recovery metadata is forbidden on ordinary motion')
     if not isinstance(plan,dict) or plan.get('model_id')!=model.id:
         raise ValueError('App planning model identity mismatch')
     if kind=='task_visualization':
@@ -130,7 +132,14 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     path=_rows(plan.get('path'),14,maximum)
     from tip_height import height_floor, require_binding, check_path, verify_repair
     require_binding(plan, action)
-    check_path(model, path, height_floor(action))
+    if kind=='surface_recovery':
+        from surface_recovery import validate_path,require_binding as require_recovery
+        require_recovery(plan,action)
+        validate_path(model,path,action)
+    elif plan.get('pose_retraction') is not None:
+        from pose_retraction import validate as validate_retraction
+        validate_retraction(model,path,action,plan)
+    else:check_path(model, path, height_floor(action))
     if plan.get('rate')!=RATE or abs(float(plan.get('duration',-1))-(len(path)-1)/RATE)>1e-9:
         raise ValueError('App trajectory timing mismatch')
     if np.any(path<model.limits[:,0]-1e-5) or np.any(path>model.limits[:,1]+1e-5):
@@ -156,6 +165,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         if not np.array_equal(path[0],start):raise ValueError('App preparation begins at another pose')
         goal=path[-1]
         table=None
+        if plan.get('pose_retraction') is not None and (kind!='preparation_default_table' or plan.get('rest_contact_threshold')!=context.get('default_contact_threshold') or not context.get('default_contact_threshold',0)>0):
+            raise ValueError('Lift-first retraction contact guard mismatch')
         if kind=='preparation_raise':
             validate_forward_carry(model,goal)
         elif default:
@@ -334,6 +345,26 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             if not np.allclose(goal,target,atol=1e-10,rtol=0.) or plan.get('baseline')!='vr_settled_rest':raise ValueError('App rest target mismatch')
             if plan.get('rest_contact_threshold')!=context['rest_contact_threshold'] or plan.get('native_reset')!=context.get('native_reset',False):raise ValueError('App reset contact guard mismatch')
             if context.get('native_reset') and (plan.get('reset_profile')!=context['reset_profile'] or plan['duration']>30.):raise ValueError('App reset configuration/playback limit mismatch')
+        elif kind=='surface_recovery':
+            if plan.get('rest_contact_threshold')!=context.get('default_contact_threshold') or not context.get('default_contact_threshold',0)>0:
+                raise ValueError('Recovery SDK contact guard mismatch')
+            preview=plan.get('preparation_preview',{})
+            if (preview.get('profile')!='surface_recovery' or preview.get('start')!=path[0].tolist()
+                or preview.get('target')!=goal.tolist() or preview.get('duration')!=plan['duration']
+                or preview.get('stages')!=[plan['duration']]):raise ValueError('Recovery preview/timing mismatch')
+            if preview.get('workspace')!=action.get('workspace'):raise ValueError('Recovery table binding mismatch')
+            envelope=Envelope(model)
+            limits=dict(forward=3.,side=.98,rear=.88)
+            bounds=validate(model,envelope,path,limits,None,table)
+            limits['forward']=bounds['forward']+.000001
+            preview.update(bounds=bounds,limits=limits)
+            links=np.asarray(preview.get('links'),dtype=float)
+            expected=[]
+            for index in range(33):
+                q=path[round(index*(len(path)-1)/32)]
+                frames=model.transforms(q);tips=model.tips(q)
+                expected.append([frames[n][:3,3].tolist() for n in LINKS[:8]]+[tips[0].tolist()]+[frames[n][:3,3].tolist() for n in LINKS[8:]]+[tips[1].tolist()])
+            if links.shape!=(33,18,3) or not np.allclose(links,expected,atol=1e-6,rtol=0.):raise ValueError('Recovery preview geometry mismatch')
         elif kind=='translate':
             from arm_validation import validate_translation_path
             validate_translation_path(plan['path'],model,start,action,request.get('extra_checks',True))
@@ -353,7 +384,7 @@ def plan_on_app(request,simulate=False):
     bundle=model_bundle(simulate)
     model_ready=time.perf_counter()
     context={}
-    if request.get("action",{}).get("kind")=="preparation_default_vr":
+    if request.get("action",{}).get("kind")in ("preparation_default_vr","preparation_default_table","surface_recovery"):
         from sdk_reset import configured_rest_pose
         context["default_contact_threshold"]=configured_rest_pose(simulate)[1]
     if request.get('action',{}).get('kind')=='rest':

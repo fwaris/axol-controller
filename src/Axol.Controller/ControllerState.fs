@@ -143,6 +143,7 @@ type OperatorIntent =
     | MoveOperatorPose of Axol.Motion.DefaultPose
     | PreviewOperatorPose of Axol.Motion.DefaultPose
     | FoldOperatorArms of execute: bool
+    | LiftForClearance of execute: bool
     | StartOperatorTask of Guid
 
 type OperatorStage =
@@ -156,6 +157,8 @@ type OperatorStage =
 
 type OperatorState =
     { Supported: bool
+      RecoverySupported: bool
+      RetractionSupported: bool
       Stage: OperatorStage
       Token: Guid option
       Intent: OperatorIntent option
@@ -166,6 +169,8 @@ type OperatorState =
 module OperatorStateDefaults =
     let empty =
         { Supported = false
+          RecoverySupported = false
+          RetractionSupported = false
           Stage = OperatorInactive
           Token = None
           Intent = None

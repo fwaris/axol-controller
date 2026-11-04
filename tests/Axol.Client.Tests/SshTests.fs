@@ -282,7 +282,7 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(29, first)
+            Assert.Equal(31, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 
@@ -291,6 +291,8 @@ module SshTests =
 
             Assert.True(File.Exists(Path.Combine(directory, "remote_link.py")))
             Assert.True(File.Exists(Path.Combine(directory, "tip_height.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "surface_recovery.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "pose_retraction.py")))
             let planner = Path.Combine(directory, "planning_worker.py")
             let original = File.ReadAllBytes planner
             File.WriteAllBytes(planner, original[..31])

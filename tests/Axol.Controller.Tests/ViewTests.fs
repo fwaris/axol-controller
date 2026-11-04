@@ -1453,7 +1453,9 @@ module ViewTests =
 
             server.Kill true
             server.WaitForExit()
-            let deadline = System.DateTime.UtcNow.AddSeconds 3.0
+            // Preserve the last picture as stale during bounded link recovery;
+            // the terminal failure clears it when recovery is exhausted.
+            let deadline = System.DateTime.UtcNow.AddSeconds 12.0
 
             while (images () |> List.exists (fun image -> not (isNull image.Source)))
                   && System.DateTime.UtcNow < deadline do

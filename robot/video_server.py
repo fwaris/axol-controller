@@ -363,7 +363,7 @@ async def serve(args):
             if socket.request.path == "/stream":
                 if owner is not None:
                     raise ValueError("Camera viewer already connected")
-                await socket.send(json.dumps(dict(supported=not args.simulate, version=2, clock=time.monotonic())))
+                await socket.send(json.dumps(dict(supported=not args.simulate, version=2, clock_version=1, clock=time.monotonic())))
                 if args.simulate:
                     return
                 owner = socket
@@ -373,10 +373,9 @@ async def serve(args):
                 except Exception as error:
                     await socket.close(1011, str(error)[:120])
                 finally:
-                    for capture in native_captures:
-                        await asyncio.to_thread(capture.stop)
+                    # Physical capture belongs to the exclusive robot session,
+                    # so a transient viewer reconnect never reopens the cameras.
                     owner = None
-                    native_captures = []
                 return
             if socket.request.path == "/policy":
                 if not captures:

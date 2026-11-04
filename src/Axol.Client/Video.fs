@@ -228,7 +228,10 @@ module private VideoTransport =
                         |> Option.ofObj
                         |> Option.defaultValue "invalid packet"
 
-                    raise (InvalidDataException("Camera stream ended: " + reason))
+                    if result.MessageType = WebSocketMessageType.Close then
+                        raise (IOException("Camera stream ended: " + reason))
+                    else
+                        raise (InvalidDataException("Camera stream ended: " + reason))
 
                 if message.Length + int64 result.Count > int64 VideoProtocol.maxPacket then
                     raise (InvalidDataException "Camera packet exceeds size limit.")
@@ -294,7 +297,9 @@ module private VideoTransport =
             let token = job.Cancellation.Token
             use socket = new ClientWebSocket()
             let endpoint = UriBuilder(access.Endpoint, Path = "/stream").Uri
-            do! socket.ConnectAsync(endpoint, token)
+            use connectionBudget = CancellationTokenSource.CreateLinkedTokenSource token
+            connectionBudget.CancelAfter(TimeSpan.FromSeconds 2.)
+            do! socket.ConnectAsync(endpoint, connectionBudget.Token)
 
             let send value =
                 socket
@@ -317,7 +322,7 @@ module private VideoTransport =
             let! hello = socket.ReceiveAsync(greeting.AsMemory(), budget.Token)
 
             if hello.MessageType <> WebSocketMessageType.Text then
-                invalidOp "H.265 support negotiation failed"
+                raise (IOException "H.265 channel closed during negotiation")
 
             use capabilities = JsonDocument.Parse(greeting.AsMemory(0, hello.Count))
 
@@ -326,6 +331,21 @@ module private VideoTransport =
                 do! legacy access job report
             else
                 let robotClock = capabilities.RootElement.GetProperty("clock").GetDouble()
+
+                if
+                    (match capabilities.RootElement.TryGetProperty "clock_version" with
+                     | true, v -> v.GetInt32() <> 1
+                     | _ -> true)
+                then
+                    invalidOp "Matching refreshed video clock support required; reconnect the updated adapter"
+
+                let seconds stamp = float stamp / float Stopwatch.Frequency
+
+                let mutable clocks =
+                    StreamClock.observe (seconds (Stopwatch.GetTimestamp())) (seconds helloSent) robotClock []
+
+                let mutable probes: Map<int64, float> = Map.empty
+                let mutable lastProof = 0L
                 StreamFrames.register access
 
                 try
@@ -340,6 +360,11 @@ module private VideoTransport =
                     let mutable byteCount = 0L
                     let mutable maxAge = 0.
                     let mutable lastReport = began
+
+                    let inspectionPath =
+                        Environment.GetEnvironmentVariable "AXOL_VIDEO_INSPECTION_PATH" |> Option.ofObj
+
+                    let mutable inspectionWritten = false
 
                     let diagnosticPath =
                         Environment.GetEnvironmentVariable "AXOL_VIDEO_DIAGNOSTICS_PATH" |> Option.ofObj
@@ -371,6 +396,32 @@ module private VideoTransport =
 
                         if generation <> Some current then
                             StreamFrames.register access
+                            probes <- Map.empty
+                            lastProof <- 0L
+
+                            clocks <-
+                                StreamClock.observe
+                                    (seconds (Stopwatch.GetTimestamp()))
+                                    (seconds helloSent)
+                                    robotClock
+                                    []
+
+                        let sentAt = root.GetProperty("sent_at").GetDouble()
+
+                        match root.TryGetProperty "clock_proof" with
+                        | true, proof when proof.ValueKind = JsonValueKind.Object ->
+                            let id = proof.GetProperty("frame_id").GetInt64()
+                            let stamp = proof.GetProperty("clock").GetDouble()
+
+                            if not (Double.IsFinite stamp) || stamp > sentAt then
+                                invalidOp "Invalid video clock proof"
+
+                            match Map.tryFind id probes with
+                            | Some sent when id > lastProof ->
+                                clocks <- StreamClock.observe (seconds (Stopwatch.GetTimestamp())) sent stamp clocks
+                                lastProof <- id
+                            | _ -> ()
+                        | _ -> ()
 
                         if generation <> Some current || sequence <> previous + 1L then
                             decoder.Reset()
@@ -402,10 +453,6 @@ module private VideoTransport =
                                      | _ -> "H.265 continuous stream") })
                             |> Map.ofSeq
 
-                        if feeds <> Some states then
-                            feeds <- Some states
-                            report (VideoStreaming states)
-
                         if keyframe then
                             waitingKeyframe <- false
 
@@ -430,17 +477,51 @@ module private VideoTransport =
                                     |> Seq.map (fun c -> c.GetProperty("seen").GetDouble())
                                     |> Seq.toList
 
-                                let age =
-                                    match cameraTimes with
-                                    | [] -> 0.
-                                    | times ->
-                                        robotClock + Stopwatch.GetElapsedTime(helloSent).TotalSeconds - List.min times
+                                let packetSent = value.GetProperty("sent_at").GetDouble()
 
-                                if age < 0. || age > 5. then
-                                    invalidOp "HEVC source timestamp invalid"
+                                for camera in value.GetProperty("cameras").EnumerateArray() do
+                                    let seen = camera.GetProperty("seen").GetDouble()
+                                    let latest = camera.GetProperty("latest_seen").GetDouble()
+
+                                    if
+                                        not (Double.IsFinite seen && Double.IsFinite latest)
+                                        || seen <= 0.
+                                        || latest < seen
+                                        || latest > packetSent
+                                    then
+                                        invalidOp "HEVC camera capture timestamp invalid"
+
+                                let ageEstimate =
+                                    match cameraTimes with
+                                    | [] -> None
+                                    | times ->
+                                        StreamClock.ageUpper
+                                            (seconds (Stopwatch.GetTimestamp()))
+                                            packetSent
+                                            (List.min times)
+                                            clocks
+
+                                let age = ageEstimate |> Option.defaultValue 10.
+
+                                let presentedStates =
+                                    if age > 0.9 then
+                                        states
+                                        |> Map.map (fun _ feed ->
+                                            if feed.Condition = LiveCamera then
+                                                { feed with
+                                                    Condition = StaleCamera
+                                                    Detail = "Waiting for fresh video clock/frame" }
+                                            else
+                                                feed)
+                                    else
+                                        states
+
+                                if feeds <> Some presentedStates then
+                                    feeds <- Some presentedStates
+                                    report (VideoStreaming presentedStates)
 
                                 decodedCount <- decodedCount + 1L
-                                maxAge <- max age maxAge
+                                ageEstimate |> Option.iter (fun value -> maxAge <- max value maxAge)
 
                                 if Stopwatch.GetElapsedTime(lastReport).TotalSeconds >= 1. then
                                     diagnosticPath
@@ -451,7 +532,8 @@ module private VideoTransport =
                                                 {| frames = decodedCount
                                                    seconds = Stopwatch.GetElapsedTime(began).TotalSeconds
                                                    bytes = byteCount
-                                                   age_ms = age * 1000.
+                                                   age_ms = ageEstimate |> Option.map (fun value -> value * 1000.)
+                                                   clock_trusted = ageEstimate.IsSome
                                                    max_age_ms = maxAge * 1000.
                                                    fps =
                                                     (match value.TryGetProperty "fps" with
@@ -462,6 +544,29 @@ module private VideoTransport =
                                     lastReport <- Stopwatch.GetTimestamp()
 
                                 StreamFrames.publish access raw pixels age identity
+
+                                if
+                                    not inspectionWritten
+                                    && age <= 0.9
+                                    && cameraTimes.Length = 3
+                                    && List.max cameraTimes - List.min cameraTimes <= 0.15
+                                    && (value.GetProperty("cameras").EnumerateArray()
+                                        |> Seq.exists (fun c ->
+                                            c.GetProperty("slot").GetString() = "overhead"
+                                            && c.GetProperty("latest_seen").GetDouble()
+                                               - c.GetProperty("seen").GetDouble()
+                                               <= 0.001))
+                                then
+                                    inspectionPath
+                                    |> Option.iter (fun directory ->
+                                        inspectionWritten <- true
+
+                                        Task.Run(fun () ->
+                                            try
+                                                StreamFrames.exportInspection directory raw pixels
+                                            with error ->
+                                                eprintfn "Video inspection export failed: %s" error.Message)
+                                        |> ignore)
 
                                 for slot, index in [ Head, 0; LeftWrist, 2; RightWrist, 3 ] do
                                     let camera =
@@ -488,12 +593,18 @@ module private VideoTransport =
                                               Bgra = Some(StreamFrames.crop pixels index) }
                                     | None -> ()
 
+                                probes <- Map.add identity (seconds (Stopwatch.GetTimestamp())) probes
+
+                                if probes.Count > 32 then
+                                    probes <- probes |> Map.remove (probes |> Map.toSeq |> Seq.head |> fst)
+
                                 do!
                                     send (
                                         JsonSerializer.Serialize
                                             {| kind = "video_ack"
                                                generation = current
-                                               frame_id = identity |}
+                                               frame_id = identity
+                                               inspect_native = inspectionPath.IsSome && identity = 1L |}
                                     )
                 finally
                     StreamFrames.remove access
@@ -545,9 +656,54 @@ type VideoRuntime() =
                                         let! result =
                                             task {
                                                 try
-                                                    do!
-                                                        VideoTransport.run access job (fun value ->
-                                                            inbox.Post(ReportVideo(job.Id, value)))
+                                                    let mutable lastFeeds: Map<CameraSlot, CameraFeed> = Map.empty
+
+                                                    let report value =
+                                                        match value with
+                                                        | VideoStreaming f -> lastFeeds <- f
+                                                        | _ -> ()
+
+                                                        inbox.Post(ReportVideo(job.Id, value))
+
+                                                    let mutable attempt = 0
+                                                    let mutable completed = false
+
+                                                    while not completed do
+                                                        try
+                                                            do! VideoTransport.run access job report
+                                                            completed <- true
+                                                        with error ->
+                                                            let transient =
+                                                                error :? WebSocketException
+                                                                || error :? IOException
+                                                                || error :? OperationCanceledException
+
+                                                            if
+                                                                not job.Cancellation.IsCancellationRequested
+                                                                && transient
+                                                                && attempt < 3
+                                                            then
+                                                                attempt <- attempt + 1
+
+                                                                let stale =
+                                                                    CameraSlot.all
+                                                                    |> List.map (fun slot ->
+                                                                        let previous = Map.tryFind slot lastFeeds
+
+                                                                        slot,
+                                                                        { Serial =
+                                                                            previous
+                                                                            |> Option.map _.Serial
+                                                                            |> Option.defaultValue ""
+                                                                          Condition = StaleCamera
+                                                                          Detail =
+                                                                            $"Reconnecting video ({attempt}/3): {error.Message}" })
+                                                                    |> Map.ofList
+
+                                                                report (VideoStreaming stale)
+                                                                do! Task.Delay(500 * attempt, job.Cancellation.Token)
+                                                            else
+                                                                raise error
 
                                                     return Ok()
                                                 with error ->

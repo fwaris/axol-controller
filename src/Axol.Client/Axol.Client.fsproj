@@ -18,6 +18,7 @@
     <Compile Include="LocalSimulationSession.fs" />
     <Compile Include="ManagedConnection.fs" />
     <Compile Include="HevcDecoder.fs" />
+    <Compile Include="StreamClock.fs" />
     <Compile Include="StreamFrames.fs" />
     <Compile Include="Video.fs" />
     <Compile Include="PolicyImages.fs" />
@@ -40,6 +41,8 @@
     <EmbeddedResource Include="../../robot/sdk_collision.py" LogicalName="Axol.Robot.sdk_collision.py" />
     <EmbeddedResource Include="../../robot/preparation_geometry.py" LogicalName="Axol.Robot.preparation_geometry.py" />
     <EmbeddedResource Include="../../robot/tip_height.py" LogicalName="Axol.Robot.tip_height.py" />
+    <EmbeddedResource Include="../../robot/surface_recovery.py" LogicalName="Axol.Robot.surface_recovery.py" />
+    <EmbeddedResource Include="../../robot/pose_retraction.py" LogicalName="Axol.Robot.pose_retraction.py" />
     <EmbeddedResource Include="../../robot/native_actions.py" LogicalName="Axol.Robot.native_actions.py" />
     <EmbeddedResource Include="../../robot/task_trajectory.py" LogicalName="Axol.Robot.task_trajectory.py" />
     <EmbeddedResource Include="../../robot/continuous_trajectory.py" LogicalName="Axol.Robot.continuous_trajectory.py" />

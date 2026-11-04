@@ -2,6 +2,7 @@ namespace Axol.Client
 
 open System
 open System.Diagnostics
+open System.IO
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -161,3 +162,32 @@ module internal StreamFrames =
                 use image = SKImage.FromBitmap bitmap
                 use png = image.Encode(SKEncodedImageFormat.Png, 100)
                 name, Convert.ToBase64String(png.ToArray())))
+
+
+    /// Explicit diagnostics only, off the decode/UI threads and never per inference.
+    let exportInspection (directory: string) (metadata: string) (pixels: byte array) =
+        use document = JsonDocument.Parse metadata
+        let root = document.RootElement
+
+        let directory =
+            Path.Combine(
+                directory,
+                root.GetProperty("generation").GetGuid().ToString("N")
+                + "-"
+                + string (root.GetProperty("frame_id").GetInt64())
+            )
+
+        Directory.CreateDirectory directory |> ignore
+
+        for index, name in [ 0, "head_left"; 1, "head_right"; 2, "left_wrist"; 3, "right_wrist" ] do
+            let rgba = crop pixels index
+
+            use bitmap =
+                new SKBitmap(SKImageInfo(960, 600, SKColorType.Bgra8888, SKAlphaType.Opaque))
+
+            System.Runtime.InteropServices.Marshal.Copy(rgba, 0, bitmap.GetPixels(), rgba.Length)
+            use image = SKImage.FromBitmap bitmap
+            use png = image.Encode(SKEncodedImageFormat.Png, 100)
+            File.WriteAllBytes(Path.Combine(directory, name + ".png"), png.ToArray())
+
+        File.WriteAllText(Path.Combine(directory, "frame.json"), metadata)

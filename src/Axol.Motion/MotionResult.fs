@@ -85,7 +85,32 @@ module MotionResult =
         let start, target = List.head path, List.last path
 
         if model.MinimumTipHeight.IsSome then
-            SurfaceClearance.checkPath model path System.Threading.CancellationToken.None
+            match extras |> List.tryFind (fun (name, _) -> name = "surface_recovery_policy") with
+            | Some(_, policy) ->
+                use document = JsonDocument.Parse(request: string)
+                let action = document.RootElement.GetProperty "action"
+
+                if
+                    MotionJson.text (action.GetProperty "kind") <> "surface_recovery"
+                    || MotionJson.text (action.GetProperty "surface_recovery_policy")
+                       <> SurfaceRecovery.policy
+                    || policy.GetValue<string>() <> SurfaceRecovery.policy
+                then
+                    invalidArg "request" "Recovery cannot override an ordinary plan's surface guard"
+
+                SurfaceRecovery.checkPath model path System.Threading.CancellationToken.None
+            | None ->
+                match extras |> List.tryFind (fun (name, _) -> name = "pose_retraction") with
+                | Some(_, metadata) ->
+                    use document = JsonDocument.Parse(request: string)
+
+                    PoseRetraction.checkPath
+                        model
+                        (document.RootElement.GetProperty "action")
+                        (JsonSerializer.SerializeToElement metadata)
+                        path
+                        System.Threading.CancellationToken.None
+                | None -> SurfaceClearance.checkPath model path System.Threading.CancellationToken.None
 
         let positions (points: FsIK.Vec3 list) =
             points |> List.map (fun p -> [ p.X; p.Y; p.Z ])

@@ -395,6 +395,123 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('SDK collision fixture',self.c.state.reason)
         self.assertEqual('task_failed',self.c.policy_delivery['kind'])
 
+
+    async def recovery_fixture(self,execute):
+        from test_surface_recovery import START
+        from test_tip_height import binding
+        from surface_recovery import POLICY
+        self.backend.q=np.asarray(START).copy()
+        await self.c.read_state()
+        if execute:await self.prepare('arms')
+        message=dict(operator_token=self.c.operator.token,request_id=str(uuid.uuid4()),destination='lift_clear',
+            table_mode='model_led',workspace=None,surface_recovery_policy=POLICY,**binding(.451))
+        reply=await self.send('task_operator_pose' if execute else 'task_operator_preview',**message)
+        self.assertTrue(reply['ok'],reply['error'])
+        await self.c.operation
+        self.assertEqual('pose_preview',self.c.policy_delivery['stage'],self.c.policy_delivery)
+        return message
+
+    async def test_upward_recovery_preview_never_enables_or_initializes_grippers(self):
+        before=self.backend.grippers.copy()
+        self.backend.enable=AsyncMock();self.backend.enable_policy=AsyncMock()
+        await self.recovery_fixture(False)
+        self.backend.enable.assert_not_awaited();self.backend.enable_policy.assert_not_awaited()
+        self.assertEqual('readonly',self.c.state.phase)
+        self.assertIsNone(self.c.state.plan)
+        np.testing.assert_array_equal(before,self.backend.grippers)
+
+    async def test_upward_recovery_executes_then_holds_without_task_or_jaw_movement(self):
+        from surface_recovery import complete
+        from test_surface_recovery import START
+        jaws=self.backend.grippers.copy()
+        await self.recovery_fixture(True)
+        self.assertEqual('moving',self.c.state.phase)
+        plan=self.c.state.plan
+        for _ in range(1300):
+            self.now+=1/120;self.base.tick();await self.c.read_state()
+            self.c.state=replace(self.c.state,last_authority=self.now)
+            await self.c.tick()
+            if self.c.state.phase!='moving':break
+        self.assertEqual('holding',self.c.state.phase,self.c.state.reason)
+        self.assertEqual('pose_complete',self.c.policy_delivery['stage'])
+        self.assertTrue(complete(self.backend.model,self.backend.q,plan))
+        np.testing.assert_array_equal(START[:7],self.backend.q[:7])
+        np.testing.assert_array_equal(jaws,self.backend.grippers)
+        self.assertFalse(self.c.policy_initialized);self.assertIsNone(self.c.tasks.run)
+
+    async def test_upward_recovery_preserves_watchdog_freshness_and_remote_expiry(self):
+        from arm_authority import RemoteAuthority
+        for failure in ('watchdog','feedback','authority'):
+            if self.c.state.phase=='moving':self.c.stop('Fixture stop')
+            self.c.remote_authority=RemoteAuthority(lambda:self.now,False,500)
+            await self.recovery_fixture(True)
+            self.backend.command=AsyncMock()
+            if failure=='watchdog':self.now+=.051
+            elif failure=='feedback':self.c.state=replace(self.c.state,seen=self.now-.101)
+            else:self.c.state=replace(self.c.state,last_authority=self.now-.501)
+            await self.c.tick()
+            self.assertEqual('holding',self.c.state.phase,self.c.state.reason)
+            self.assertIsNone(self.c.state.plan)
+            self.assertIsNone(self.c.operator.token)
+            self.assertTrue(any(term in self.c.state.reason for term in ('50 ms','100 ms','500 ms')))
+            # Stop may reissue the retained measured hold, but never a recovery target.
+            for call in self.backend.command.await_args_list:
+                np.testing.assert_array_equal(self.c.state.measured,call.args[0])
+
+
+    async def retraction_fixture(self,execute):
+        from test_pose_retraction import START
+        from test_tip_height import binding
+        from pose_retraction import POLICY
+        self.backend.q=np.asarray(START).copy();await self.c.read_state()
+        if execute:await self.prepare('arms')
+        request=dict(operator_token=self.c.operator.token,request_id=str(uuid.uuid4()),destination='table_ready',
+                     pose_retraction_policy=POLICY,table_mode='model_led',workspace=None,**binding(.451))
+        reply=await self.send('task_operator_pose' if execute else 'task_operator_preview',**request)
+        self.assertTrue(reply['ok'],reply['error']);await self.c.operation
+        self.assertEqual('pose_preview',self.c.policy_delivery['stage'],self.c.policy_delivery)
+        return request
+
+    async def test_table_ready_preview_includes_entry_without_enabling_or_moving(self):
+        self.backend.enable=AsyncMock();self.backend.enable_policy=AsyncMock();before=self.backend.grippers.copy()
+        await self.retraction_fixture(False)
+        self.backend.enable.assert_not_awaited();self.backend.enable_policy.assert_not_awaited()
+        self.assertEqual('readonly',self.c.state.phase);self.assertIsNone(self.c.state.plan)
+        self.assertIn('pose_retraction',self.c.policy_delivery['preview'])
+        np.testing.assert_array_equal(before,self.backend.grippers)
+
+    async def test_table_ready_retraction_executes_both_stages_and_holds_exact_destination(self):
+        from preparation_geometry import default_pose_target
+        jaws=self.backend.grippers.copy();await self.retraction_fixture(True)
+        plan=self.c.state.plan;n=plan['pose_retraction']['prefix_samples'];passed_entry=False
+        for _ in range(15000):
+            self.now+=1/120;self.base.tick();await self.c.read_state()
+            self.c.state=replace(self.c.state,last_authority=self.now)
+            await self.c.tick()
+            passed_entry=passed_entry or self.c.preparation.motion_stage>0
+            if self.c.state.phase!='moving':break
+        self.assertEqual('holding',self.c.state.phase,self.c.state.reason)
+        self.assertTrue(passed_entry)
+        self.assertEqual('pose_complete',self.c.policy_delivery['stage'])
+        np.testing.assert_allclose(self.backend.q,default_pose_target('preparation_default_table'),atol=.00001,rtol=0)
+        np.testing.assert_array_equal(jaws,self.backend.grippers)
+        self.assertFalse(self.c.policy_initialized);self.assertIsNone(self.c.tasks.run)
+
+    async def test_table_ready_cannot_leave_entry_until_measured_surface_clears(self):
+        from test_pose_retraction import START
+        await self.retraction_fixture(True);plan=self.c.state.plan
+        boundary=plan['pose_retraction']['prefix_duration'];index=round(boundary*120)
+        self.now=self.c.state.started+boundary+.01
+        self.c.state=replace(self.c.state,measured=tuple(START),seen=self.now,last_authority=self.now)
+        self.base.tick()
+        self.assertEqual(index,self.c.preparation.path_index(plan))
+        self.now+=.3;self.base.tick()
+        self.assertEqual(index,self.c.preparation.path_index(plan))
+        self.assertEqual(0,self.c.preparation.motion_stage)
+        self.c.state=replace(self.c.state,measured=tuple(plan['path'][index]),seen=self.now)
+        self.assertEqual(index,self.c.preparation.path_index(plan))
+        self.assertEqual(1,self.c.preparation.motion_stage)
+
 if __name__=='__main__':unittest.main()
 
 

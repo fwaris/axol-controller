@@ -140,6 +140,7 @@ module PreparationFixtures =
                 (match plan.Kind with
                  | RaiseToCarry -> "preparation_raise"
                  | UnfoldToReady -> "preparation_unfold"
+                 | LiftClearance -> "surface_recovery"
                  | MoveToDefault pose -> Axol.Motion.DefaultPose.profile pose)
                default_pose_policy = Axol.Motion.DefaultPose.policy
                duration = plan.Duration

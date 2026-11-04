@@ -109,19 +109,24 @@ class Preparation:
             c.stop("Preparation reached its 600-second execution bound");return None
         elapsed=now-c.state.started
         stages=plan["preparation_preview"]["stages"]
-        if self.motion_stage<len(stages)-1 and elapsed>=stages[self.motion_stage]:
+        if self.motion_stage<len(stages)-1 and (self.motion_wait is not None or elapsed>=stages[self.motion_stage]):
             boundary=stages[self.motion_stage]
             index=int(round(boundary*plan["rate"]))
             target=np.asarray(plan["path"][index])
             error=float(np.max(np.abs(np.asarray(c.state.measured)-target)))
             if self.motion_wait is None:self.motion_wait=now
             if now-self.motion_wait>5:
-                c.stop("Preparation intermediate waypoint was not reached; inspect tracking");return None
-            if error<=math.radians(2) and now-self.motion_wait>=.2:
+                c.stop("Lift-first entry did not achieve measured clearance; inspect locally" if plan.get('pose_retraction') is not None and self.motion_stage==0 else "Preparation intermediate waypoint was not reached; inspect tracking");return None
+            cleared=True
+            if plan.get('pose_retraction') is not None and self.motion_stage==0:
+                from pose_retraction import complete
+                cleared=complete(c.backend.model,c.state.measured,plan)
+            if error<=math.radians(2) and cleared and now-self.motion_wait>=.2:
                 self.motion_stage+=1;self.motion_wait=None
             c.state=replace(c.state,started=now-boundary)
             return index
-        return min(int(elapsed*plan["rate"]),len(plan["path"])-1)
+        completed=int(round(stages[self.motion_stage-1]*plan["rate"])) if self.motion_stage else 0
+        return min(max(completed,int(elapsed*plan["rate"])),len(plan["path"])-1)
 
     def check_plan_base(self,plan):
         base=self.stationary()

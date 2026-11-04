@@ -1902,3 +1902,231 @@ module RaisedPoseRouteTests =
             SurfaceClearance.raiseRoute model [ start; finish ] CancellationToken.None
             |> ignore)
         |> ignore
+
+
+module SurfaceRecoveryTests =
+    let start =
+        [ -0.1804543734
+          -0.5473414063
+          -0.04701113701
+          1.921001196
+          0.2206647396
+          -0.3192242384
+          -0.4218411446
+          0.7813827395
+          0.2324963212
+          0.2106940746
+          -2.124634266
+          0.001014471054
+          0.2421661615
+          0.06783187389 ]
+
+    let model =
+        { Fixture.model with
+            MinimumTipHeight = Some 0.451 }
+
+    let route () =
+        let goal = SurfaceRecovery.target model start CancellationToken.None
+        BasicPlanner.tableReadyTiming model [ start; goal ] 10. CancellationToken.None
+
+    [<Fact>]
+    let ``Reported start remains rejected for ordinary movement`` () =
+        Assert.InRange(SurfaceRecovery.heights model start |> List.min, 0.45755, 0.45757)
+
+        Assert.Throws<SurfaceRejected>(fun () -> SurfaceClearance.checkPose model start)
+        |> ignore
+
+    [<Fact>]
+    let ``Explicit recovery lifts only the affected arm and certifies the full path`` () =
+        let timed = route ()
+        SurfaceRecovery.checkPath model timed.Positions CancellationToken.None
+
+        MotionGeometry.checkPath
+            { model with MinimumTipHeight = None }
+            timed.Positions
+            None
+            None
+            None
+            CancellationToken.None
+        |> ignore
+
+        Assert.InRange(timed.Duration, 1., 10.)
+        Assert.All(timed.Positions, fun q -> Assert.Equal<float list>(List.take 7 start, List.take 7 q))
+
+        Assert.True(
+            SurfaceRecovery.heights model (List.last timed.Positions)
+            |> List.forall (fun h -> h >= 0.462)
+        )
+
+    [<Fact>]
+    let ``Recovery rejects disabled guard, already-clear and below-table starts`` () =
+        let goal = List.last (route ()).Positions
+
+        for changed, pose in
+            [ { model with MinimumTipHeight = None }, start
+              model, goal
+              { model with
+                  MinimumTipHeight = Some 0.457 },
+              start ] do
+            Assert.Throws<InvalidOperationException>(fun () -> SurfaceRecovery.entry changed pose |> ignore)
+            |> ignore
+
+    [<Fact>]
+    let ``Recovery cannot lower a hand, move the clear arm, or use an incomplete route`` () =
+        let path = (route ()).Positions
+
+        let bad =
+            path
+            |> List.mapi (fun i q ->
+                if i = path.Length / 2 then
+                    q |> List.mapi (fun j v -> if j = 0 then v + 0.001 else v)
+                else
+                    q)
+
+        Assert.Throws<InvalidOperationException>(fun () -> SurfaceRecovery.checkPath model bad CancellationToken.None)
+        |> ignore
+
+        Assert.Throws<InvalidOperationException>(fun () ->
+            SurfaceRecovery.checkPath model (List.rev path) CancellationToken.None)
+        |> ignore
+
+        Assert.Throws<InvalidOperationException>(fun () ->
+            SurfaceRecovery.checkPath model [ start; start ] CancellationToken.None)
+        |> ignore
+
+        Assert.Throws<ArgumentException>(fun () -> SurfaceRecovery.checkPath model [ start ] CancellationToken.None)
+        |> ignore
+
+    [<Fact>]
+    let ``Recovery cancellation is respected without producing a route`` () =
+        use cts = new CancellationTokenSource()
+        cts.Cancel()
+
+        Assert.Throws<OperationCanceledException>(fun () -> SurfaceRecovery.target model start cts.Token |> ignore)
+        |> ignore
+
+
+module PoseRetractionTests =
+    let start =
+        [ -0.1812212467
+          -0.5599966049
+          -0.04509353638
+          1.912564516
+          0.225266695
+          -0.3112132549
+          -0.4016228914
+          0.7802322507
+          0.2305788994
+          0.2106940746
+          -2.103158951
+          0.001014471054
+          0.2383514643
+          0.07546138763 ]
+
+    let model =
+        { Fixture.model with
+            MinimumTipHeight = Some 0.451 }
+
+    let request policy =
+        Fixture.json
+            {| start = start
+               action =
+                {| kind = "preparation_default_table"
+                   model_id = model.Id
+                   request_id = "retraction"
+                   carry_policy = "forward_fold_v1"
+                   default_pose_policy = DefaultPose.policy
+                   pose_retraction_policy = policy
+                   operator_direct = true
+                   minimum_tip_height = 0.451
+                   tip_height_version = 2
+                   gripper_surface_margin = SurfacePolicy.Margin
+                   gripper_surface_geometry = SurfacePolicy.GeometryId
+                   preparation_binding =
+                    {| carry_policy = "forward_fold_v1"
+                       default_pose_policy = DefaultPose.policy
+                       location = "unmodeled_scene" |} |} |}
+
+    let plan text token =
+        MotionPlanning.plan
+            MotionPlanning.defaults
+            model
+            text
+            (Fixture.element {| default_contact_threshold = 6. |})
+            ignore
+            token
+        |> Async.RunSynchronously
+
+    [<Fact>]
+    let ``Lift-first route preserves the original start and exact recorded destination`` () =
+        let text = request SurfaceRecovery.retractionPolicy
+        let result = plan text CancellationToken.None
+        let rows = Fixture.rows "path" result
+        use doc = JsonDocument.Parse text
+
+        PoseRetraction.checkPath
+            model
+            (doc.RootElement.GetProperty "action")
+            (result.GetProperty "pose_retraction")
+            rows
+            CancellationToken.None
+
+        Assert.Equal<float list>(start, rows.Head)
+        Assert.Equal<float list>(model.TrainingReady, List.last rows)
+
+        let n =
+            result.GetProperty("pose_retraction").GetProperty("prefix_samples").GetInt32()
+
+        Assert.All(List.take n rows, fun q -> Assert.Equal<float list>(List.take 7 start, List.take 7 q))
+        SurfaceClearance.checkPath model (List.skip (n - 1) rows) CancellationToken.None
+
+        MotionGeometry.checkPath { model with MinimumTipHeight = None } rows None None None CancellationToken.None
+        |> ignore
+
+    [<Fact>]
+    let ``Lift-first entry is bounded and cancellation does not produce a plan`` () =
+        Assert.Throws<InvalidOperationException>(fun () ->
+            SurfaceRecovery.entryFor
+                TableRetraction
+                { model with
+                    MinimumTipHeight = Some 0.454 }
+                start
+            |> ignore)
+        |> ignore
+
+        Assert.Throws<InvalidOperationException>(fun () -> plan (request "old") CancellationToken.None |> ignore)
+        |> ignore
+
+        use cts = new CancellationTokenSource()
+        cts.Cancel()
+
+        Assert.Throws<OperationCanceledException>(fun () ->
+            plan (request SurfaceRecovery.retractionPolicy) cts.Token |> ignore)
+        |> ignore
+
+
+    [<Fact>]
+    let ``Latest low start reports measured side and limit without approving recovery`` () =
+        let measured =
+            [ -0.1804671288
+              -0.5560619235
+              -0.04450583458
+              1.909564734
+              0.2281146049
+              -0.3070169687
+              -0.3959008455
+              0.7785913944
+              0.230034411
+              0.2111847401
+              -2.09352231
+              0.001221656799
+              0.2372069359
+              0.08232796192 ]
+
+        let error =
+            Assert.Throws<InvalidOperationException>(fun () ->
+                SurfaceRecovery.entryFor TableRetraction model measured |> ignore)
+
+        Assert.Contains("right gripper 0.4437 m", error.Message)
+        Assert.Contains("starting limit 0.4460 m", error.Message)
+        Assert.Contains("supervised recovery required", error.Message)

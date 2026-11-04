@@ -358,6 +358,8 @@ type SshRobotSession
                       "preparation_geometry.py"
                       "native_actions.py"
                       "tip_height.py"
+                      "surface_recovery.py"
+                      "pose_retraction.py"
                       "task_trajectory.py"
                       "continuous_trajectory.py"
                       "planning_worker.py"

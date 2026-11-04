@@ -193,7 +193,10 @@ module VideoTests =
                 let! second = awaitFrames ()
                 Assert.NotEqual(generation, second[Head].Session)
                 simulator.Terminate()
-                let deadline = DateTime.UtcNow.AddSeconds 5.0
+                // Retries may retain a stale image; they cannot keep it inference-eligible.
+                do! Task.Delay 1000
+                Assert.Empty(video.PeekFrames())
+                let deadline = DateTime.UtcNow.AddSeconds 12.0
 
                 while (fst (video.Snapshot) |> Option.isSome) && DateTime.UtcNow < deadline do
                     do! Task.Delay 50
@@ -263,6 +266,92 @@ module VideoTests =
                 let frames = video.PeekFrames()
                 Assert.True(frames.Count = 3, sprintf "%A" video.Snapshot)
                 Assert.All(frames.Values, fun frame -> Assert.True(frame.Sequence >= 10L))
+            finally
+                video.StopAsync().GetAwaiter().GetResult()
+        }
+
+
+module StreamClockTests =
+    [<Fact>]
+    let ``Clock observations expire and renewed bounds recover without making stale images fresh`` () =
+        let initial = StreamClock.observe 0.2 0. 100. []
+        Assert.Equal(Some 0.5, StreamClock.ageUpper 0.5 100.4 100. initial)
+        Assert.Equal(None, StreamClock.ageUpper 6. 105.9 105.8 initial)
+        let renewed = StreamClock.observe 6. 5.8 105.85 initial
+        let age = StreamClock.ageUpper 6. 105.95 105.9 renewed |> Option.get
+        Assert.InRange(age, 0.149999, 0.150001)
+        Assert.True((StreamClock.ageUpper 6. 105.95 100. renewed |> Option.get) > 5.)
+
+    [<Fact>]
+    let ``A shifted handshake is not trusted and the next echoed probe reanchors the stream`` () =
+        let old = StreamClock.observe 0.1 0. 100. []
+        Assert.Equal(None, StreamClock.ageUpper 0.1 110.05 110. old)
+        let clocks = StreamClock.observe 0.3 0.15 110.2 old
+        Assert.InRange(StreamClock.ageUpper 0.3 110.3 110.2 clocks |> Option.get, 0.149999, 0.150001)
+
+        Assert.Throws<ArgumentException>(fun () -> StreamClock.ageUpper 0.3 110.3 110.4 clocks |> ignore)
+        |> ignore
+
+        Assert.Throws<ArgumentException>(fun () -> StreamClock.observe 0.3 0.15 Double.NaN clocks |> ignore)
+        |> ignore
+
+    [<Fact>]
+    let ``HEVC clock shift recovers and then supplies only a fresh synchronized observation`` () =
+        task {
+            use simulator = new VideoSimulator(hevc = true)
+            let video = VideoRuntime()
+
+            let access =
+                { simulator.Access with
+                    Token = "clock_drift" }
+
+            try
+                video.Start access
+                let deadline = DateTime.UtcNow.AddSeconds 8.
+
+                while video.PeekFrames().Count < 3 && DateTime.UtcNow < deadline do
+                    do! Task.Delay 20
+
+                Assert.Equal(3, video.PeekFrames().Count)
+
+                let! captured =
+                    PolicyClient.captureWithCancellation (Some access) false Threading.CancellationToken.None
+
+                Assert.True(Result.isOk captured, sprintf "%A" video.Snapshot)
+            finally
+                video.StopAsync().GetAwaiter().GetResult()
+        }
+
+
+    [<Fact>]
+    let ``HEVC transport reconnects without replacing the video job or granting motion`` () =
+        task {
+            use simulator = new VideoSimulator(hevc = true)
+            let video = VideoRuntime()
+
+            let access =
+                { simulator.Access with
+                    Token = "disconnect_once" }
+
+            let failures = System.Collections.Concurrent.ConcurrentQueue<string>()
+
+            video.Changed.Add (function
+                | VideoFailed reason -> failures.Enqueue reason
+                | _ -> ())
+
+            try
+                video.Start access
+                let before = fst video.Snapshot
+                let deadline = DateTime.UtcNow.AddSeconds 10.
+
+                while (video.PeekFrames() |> Map.forall (fun _ frame -> frame.Sequence < 8L))
+                      && DateTime.UtcNow < deadline do
+                    do! Task.Delay 20
+
+                Assert.True(video.PeekFrames().Count = 3, sprintf "%A; failures %A" video.Snapshot (failures.ToArray()))
+                Assert.All(video.PeekFrames().Values, fun frame -> Assert.True(frame.Sequence >= 8L))
+                Assert.Equal(before, fst video.Snapshot)
+                Assert.Empty failures
             finally
                 video.StopAsync().GetAwaiter().GetResult()
         }

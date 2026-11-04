@@ -25,7 +25,16 @@ module PreparationUiTests =
                 Operator =
                     { OperatorStateDefaults.empty with
                         Supported = true
-                        Stage = OperatorReady ArmsMode } }
+                        RecoverySupported = true
+                        RetractionSupported = true
+                        Stage = OperatorReady ArmsMode }
+                Workspace =
+                    { initial.Workspace with
+                        TipHeightEnabled = true
+                        TipHeightSupported = true }
+                Policy =
+                    { initial.Policy with
+                        TableHeight = "0.451" } }
 
         let mutable previous = None
         let mutable messages = []
@@ -102,6 +111,13 @@ module PreparationUiTests =
                 reachable "PreviewOperatorPose"
                 reachable "MoveOperatorPose"
                 reachable "BackFromPoses"
+                reachable "FreezeRobot"
+
+                Assert.DoesNotContain(
+                    window.GetVisualDescendants(),
+                    fun c -> c.Name = "PreviewClearanceLift" || c.Name = "MoveClearanceLift"
+                )
+
                 messages <- []
                 (button "PreviewOperatorPose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
                 Assert.Contains(Operator(RequestOperator(PreviewOperatorPose Axol.Motion.VrReady)), messages)

@@ -2672,6 +2672,9 @@ module FingertipFloorUiTests =
 
         let model =
             { initial with
+                Operator =
+                    { initial.Operator with
+                        RetractionSupported = true }
                 Workspace =
                     { initial.Workspace with
                         TipHeightEnabled = true
@@ -2739,6 +2742,9 @@ module FingertipFloorFailureTests =
 
         let model =
             { initial with
+                Operator =
+                    { initial.Operator with
+                        RetractionSupported = true }
                 Workspace =
                     { initial.Workspace with
                         TipHeightEnabled = true
@@ -2858,3 +2864,120 @@ module PoseFailureDetailsTests =
         Assert.Equal(SetupPage, changed.Workspace.Page)
         Assert.Contains("OperatorDiagnostics", changed.PosePanel.Expanded)
         Assert.Empty effects
+
+
+module SurfaceRecoveryUiTests =
+    let ready () =
+        let m = TaskFixtures.ready ReviewInference
+
+        { m with
+            Operator =
+                { m.Operator with
+                    RecoverySupported = true
+                    Supported = true }
+            Workspace =
+                { m.Workspace with
+                    TipHeightEnabled = true
+                    TipHeightSupported = true }
+            Policy = { m.Policy with TableHeight = "0.451" } }
+
+    [<Fact>]
+    let ``Recovery preview never parks enables or starts movement`` () =
+        let m = ready ()
+        let _, effects = OperatorControls.update (RequestOperator(LiftForClearance false)) m
+        Assert.Single effects |> ignore
+
+        match effects.Head with
+        | SendTaskCommand(_, kind, raw) ->
+            Assert.Equal("task_operator_preview", kind)
+            use doc = JsonDocument.Parse raw
+            Assert.Equal("lift_clear", doc.RootElement.GetProperty("destination").GetString())
+
+            Assert.Equal(
+                Axol.Motion.SurfaceRecovery.policy,
+                doc.RootElement.GetProperty("surface_recovery_policy").GetString()
+            )
+        | other -> failwithf "Unexpected preview effect %A" other
+
+    [<Fact>]
+    let ``Recovery move is an explicit park and arms-only preparation intent`` () =
+        let changed, effects =
+            OperatorControls.update (RequestOperator(LiftForClearance true)) (ready ())
+
+        Assert.Equal(Some(LiftForClearance true), changed.Operator.Intent)
+
+        Assert.Contains(
+            effects,
+            function
+            | ParkForOperator _ -> true
+            | _ -> false
+        )
+
+        Assert.DoesNotContain(
+            effects,
+            function
+            | SendTaskCommand(_, kind, _) -> kind = "task_operator_pose"
+            | _ -> false
+        )
+
+    [<Fact>]
+    let ``Old adapters and disabled guards cannot request recovery`` () =
+        let m = ready ()
+
+        for changed in
+            [ { m with
+                  Operator =
+                      { m.Operator with
+                          RecoverySupported = false } }
+              { m with
+                  Workspace =
+                      { m.Workspace with
+                          TipHeightEnabled = false } } ] do
+            let blocked, effects =
+                OperatorControls.update (RequestOperator(LiftForClearance true)) changed
+
+            Assert.True blocked.Error.IsSome
+            Assert.Empty effects
+
+
+module PoseRetractionUiTests =
+    [<Fact>]
+    let ``Table ready explicitly negotiates lift-first support without enabling in Preview`` () =
+        let m = TaskFixtures.ready ReviewInference
+
+        let model =
+            { m with
+                Operator =
+                    { m.Operator with
+                        Supported = true
+                        RetractionSupported = true }
+                Workspace =
+                    { m.Workspace with
+                        TipHeightEnabled = true
+                        TipHeightSupported = true }
+                Policy = { m.Policy with TableHeight = "0.451" } }
+
+        let _, effects =
+            OperatorControls.update (RequestOperator(PreviewOperatorPose Axol.Motion.TableReady)) model
+
+        match Assert.Single effects with
+        | SendTaskCommand(_, kind, raw) ->
+            Assert.Equal("task_operator_preview", kind)
+            use doc = JsonDocument.Parse raw
+
+            Assert.Equal(
+                Axol.Motion.SurfaceRecovery.retractionPolicy,
+                doc.RootElement.GetProperty("pose_retraction_policy").GetString()
+            )
+        | other -> failwithf "Unexpected preview effect %A" other
+
+        let blocked, effects =
+            OperatorControls.update
+                (RequestOperator(MoveOperatorPose Axol.Motion.TableReady))
+                { model with
+                    Operator =
+                        { model.Operator with
+                            RetractionSupported = false } }
+
+        Assert.Empty effects
+        Assert.Contains("matching adapter", blocked.Error.Value)

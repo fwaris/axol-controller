@@ -18,6 +18,19 @@ NAMES = ("head_left", "head_right", "left_wrist", "right_wrist")
 MAX_PACKET = 8 * 1024 * 1024
 
 
+def stereo_calibration(camera):
+    """Rectified SDK parameters for these exact LEFT/RIGHT pixel buffers; no new camera open."""
+    info=camera.zed.get_camera_information()
+    parameters=info.camera_configuration.calibration_parameters
+    baseline=abs(float(parameters.stereo_transform.get_translation().get()[0]))*.001
+    def intrinsic(cam):return [float(cam.fx),float(cam.fy),float(cam.cx),float(cam.cy)]
+    left,right=intrinsic(parameters.left_cam),intrinsic(parameters.right_cam)
+    if not .02<=baseline<=.3 or not all(math.isfinite(x) for x in left+right) or min(left[:2]+right[:2])<=0:
+        raise ValueError('Invalid rectified stereo calibration')
+    return dict(version=1,serial=str(info.serial_number),width=960,height=600,rectified=True,
+                baseline_m=baseline,left=left,right=right,coordinate_frame='left_optical_x_right_y_down_z_forward')
+
+
 def raw_worker(spec, simulate):
     import numpy as np
     if not simulate:
@@ -36,6 +49,10 @@ def raw_worker(spec, simulate):
             camera = (ZedSdkStereoCamera if stereo else ZedSdkCamera)(config)
             camera.connect()
             views = [camera.left_view, camera.right_view] if stereo else [camera]
+        calibration=None
+        if not simulate and spec['slot']=='overhead':
+            try:calibration=stereo_calibration(camera)
+            except Exception as error:print('Stereo calibration unavailable: '+str(error),file=sys.stderr)
         sequence = 0
         while True:
             began = time.monotonic()
@@ -71,7 +88,7 @@ def raw_worker(spec, simulate):
             payload = b"".join(image.tobytes() for image in images)
             header = dict(source_id=source_id, sequence=sequence, seen=min(times),
                 latest_seen=max(times), timestamp_basis="sdk_capture_perf_robot_monotonic",
-                length=len(payload))
+                stereo_calibration=calibration,length=len(payload))
             output.write(json.dumps(header).encode() + b"\n" + payload)
             output.flush()
             time.sleep(max(0, .1 - (time.monotonic() - began)))
@@ -81,6 +98,18 @@ def raw_worker(spec, simulate):
     finally:
         if camera is not None:
             camera.disconnect()
+
+
+def save_native_inspection(header, image):
+    """Explicit one-shot diagnostic cache, never a per-inference capture/transfer."""
+    from pathlib import Path
+    from PIL import Image
+    root=Path(__file__).resolve().parent/'video-inspection'
+    root.mkdir(exist_ok=True)
+    for index,name in enumerate(NAMES):
+        x,y=(index%2)*960,(index//2)*600
+        Image.fromarray(image[y:y+600,x:x+960,:3][:,:,::-1]).save(root/(name+'.png'))
+    (root/'frame.json').write_text(json.dumps(header,allow_nan=False),encoding='utf-8')
 
 
 class NativeCapture:
@@ -166,10 +195,11 @@ class Encoder:
         self.Gst = Gst
         self.deliver = deliver
         self.metadata = {}
-        # Bounded QP preserves detail. Lower capture cadence absorbs congestion.
+        # Rate control must be able to meet the link budget; a tight QP ceiling
+        # can force multi-megabyte frames regardless of the requested bitrate.
         codec = ("x265enc tune=zerolatency speed-preset=ultrafast key-int-max=5 qp=22" if simulate else
             "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h265enc "
-            "copy-timestamp=true bitrate=4000000 control-rate=0 qp-range=20,24:20,24:20,24 "
+            "copy-timestamp=true bitrate=4000000 control-rate=1 vbv-size=800000 "
             "iframeinterval=5 idrinterval=5 insert-sps-pps=true num-B-Frames=0")
         self.pipeline = Gst.parse_launch(
             "appsrc name=input is-live=true format=time block=true max-bytes=18432000 "
@@ -213,6 +243,7 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
     import numpy as np
     from arm_interlock import Interlock
     generation = str(uuid.uuid4())
+    retained = bool(existing)
     captures = existing or [NativeCapture(spec, simulate, lock_fd) for spec in specs if spec["status"] == "opening"]
     health = Interlock()
     histories = {spec["slot"]: deque(maxlen=128) for spec in specs}
@@ -234,15 +265,20 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
     try:
         encoder = Encoder(lambda header, payload: loop.call_soon_threadsafe(offer, header, payload), simulate)
     except Exception:
-        for capture in captures:
-            await asyncio.to_thread(capture.stop)
+        if not retained:
+            for capture in captures:
+                await asyncio.to_thread(capture.stop)
         raise
     tuner = Congestion()
     emitted = {}
     latest_ack = time.monotonic()
+    clock_proof = None
+    acknowledged = asyncio.Event()
+    inspection = None
+    inspection_task = None
 
     async def acknowledgments():
-        nonlocal latest_ack
+        nonlocal latest_ack, clock_proof, inspection_task, inspection
         async for raw in socket:
             value = json.loads(raw)
             if value.get("kind") != "video_ack" or value.get("generation") != generation:
@@ -250,9 +286,15 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
             stamp = emitted.pop(value.get("frame_id"), None)
             if stamp is not None:
                 latest_ack = time.monotonic()
+                clock_proof=dict(frame_id=value['frame_id'],clock=latest_ack)
+                acknowledged.set()
                 tuner.update(latest_ack - stamp, latest_ack)
+                if value.get('inspect_native') is True and inspection is not None and inspection_task is None:
+                    inspection_task=asyncio.create_task(asyncio.to_thread(save_native_inspection,*inspection))
+                inspection=None
 
     async def produce():
+        nonlocal inspection
         frame_id = 0
         while True:
             began = time.monotonic()
@@ -272,6 +314,8 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
                         seen=header["seen"], latest_seen=header["latest_seen"],
                         native_sequence=header["sequence"], stream_generation=generation,
                         frame_id=frame_id, timestamp_basis=header["timestamp_basis"])
+                    if slot=='overhead' and header.get('stereo_calibration') is not None:
+                        camera['stereo_calibration']=header['stereo_calibration']
                     cameras.append(camera)
                     if slot == "overhead":
                         image[:600, :960] = images[0]
@@ -291,6 +335,8 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
             header = dict(version=2, codec="hevc", generation=generation,
                 frame_id=frame_id, width=WIDTH, height=HEIGHT, fps=tuner.fps,
                 cameras=cameras, feeds=feeds, simulation=simulate)
+            if frame_id == 1:
+                inspection=(dict(header),image)
             await asyncio.to_thread(encoder.push, header, image)
             if time.monotonic() - latest_ack > .6:
                 tuner.update(1., time.monotonic())
@@ -298,8 +344,15 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
 
     async def transmit():
         while True:
+            # A successful socket.send only reaches a TCP buffer, not the decoder.
+            # Bound delivered-but-unacknowledged frames as well as the encode queue.
+            while len(emitted) >= 2:
+                acknowledged.clear()
+                await asyncio.wait_for(acknowledged.wait(), 2.)
             header, payload = await ready.get()
             now = time.monotonic()
+            header["sent_at"] = now
+            header["clock_proof"] = clock_proof
             header["age_ms"] = int(1000 * max((now - c["seen"] for c in header["cameras"]), default=0))
             data = json.dumps(header, allow_nan=False, separators=(",", ":")).encode()
             if len(data) > 32768 or len(payload) > MAX_PACKET:
@@ -319,8 +372,12 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
         await asyncio.to_thread(encoder.close)
-        for capture in captures:
-            await asyncio.to_thread(capture.stop)
+        if inspection_task is not None:
+            result=await asyncio.gather(inspection_task,return_exceptions=True)
+            if isinstance(result[0],Exception):print('Video inspection export failed: '+str(result[0]),file=sys.stderr)
+        if not retained:
+            for capture in captures:
+                await asyncio.to_thread(capture.stop)
         for spec in specs:
             health.publish_snapshot(".camera-" + spec["slot"], dict(live=False))
 

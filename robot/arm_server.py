@@ -576,7 +576,11 @@ class ArmController:
                     finished = False
                 if finished:
                     error = float(np.max(np.abs(np.asarray(self.state.measured)-plan["target"])))
-                    if error <= math.radians(2):
+                    recovery_ready = True
+                    if plan.get('surface_recovery_policy') is not None:
+                        from surface_recovery import complete
+                        recovery_ready = complete(self.backend.model,self.state.measured,plan)
+                    if error <= math.radians(2) and recovery_ready:
                         self.state = replace(self.state, phase="holding", plan=None,
                                              baseline=tuple(plan["target"]) if plan.get("baseline") == "vr_settled_rest" else self.state.baseline,
                                              reason=f"Target reached; holding (max error {math.degrees(error):.2f}°)")
@@ -585,7 +589,9 @@ class ArmController:
                             self.operator.event('pose_complete',plan_id=plan['id'])
                         elif plan.get("preparation_profile"): self.preparation.completed(plan)
                     elif now-self.state.started > plan["duration"]+5:
-                        self.stop("Target not reached within 2° tolerance; inspect measured error")
+                        self.stop("Recovery did not achieve measured clearance and 8 mm lift; hold retained; inspect locally"
+                                  if plan.get('surface_recovery_policy') is not None else
+                                  "Target not reached within 2° tolerance; inspect measured error")
         if self.state.phase == 'navigation':
             error = float(np.max(np.abs(np.asarray(self.state.measured)-self.target)))
             if self.state.fault or now-self.state.seen > .100 or error > math.radians(2):
@@ -597,7 +603,13 @@ class ArmController:
             if self.state.phase == "moving":
                 self.backend.model.validate(self.target)
                 try:
-                    check_rows(self.backend.model,[self.state.measured,self.target],height_floor(self.state.plan or {}))
+                    if (self.state.plan or {}).get('surface_recovery_policy') is not None:
+                        from surface_recovery import check_live
+                        check_live(self,self.state.plan,self.target)
+                    elif (self.state.plan or {}).get('pose_retraction') is not None:
+                        from pose_retraction import check_live
+                        check_live(self,self.state.plan,self.target)
+                    else:check_rows(self.backend.model,[self.state.measured,self.target],height_floor(self.state.plan or {}))
                 except ValueError as error:
                     self.tasks.diagnostic('tip_height_violation',reason=str(error))
                     self.stop(str(error))

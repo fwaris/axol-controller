@@ -367,8 +367,9 @@ including dips between otherwise-clear waypoints. Corrections preserve each
 anchor's horizontal position within 1 mm and orientation within 1°, with at most
 30 mm upward correction relative to the immutable original route. Extra interior
 anchors are inserted where needed. The measured start and requested final pose
-stay exact; an already-low start still requires supervised recovery, and an
-unsafe destination is reported rather than silently changed.
+stay exact. Table ready can use the separately bound lift-first entry below;
+other already-low starts require supervised recovery. An unsafe destination is
+reported rather than silently changed.
 
 The complete adjusted route is retimed and checked again against joint, SDK
 body-collision, cross-arm, swept-corridor, measured-table (when selected), surface
@@ -377,3 +378,138 @@ independent. Failed correction candidates are skipped without aborting the other
 parallel candidates. Pose Preview shows the accepted route and reports an upward
 detour when the selected route uses one. Move remains explicit; jaw commands and
 local safety/authority limits are unchanged.
+
+
+Validation of pose-height detours: 404 F# and 349 Python tests passed, with
+Fantomas and the benchmark consumer build passing. Independent read-only SDK
+acceptance validated the 40.6-second Table ready replay (4,873 samples, lowest
+surface 0.476125 m) and a repaired low route (241 samples, lowest surface
+0.463100 m). Both clear 0.461 m. No physical movement was commanded by these
+checks. Reports: `temp/height-detour-fsharp-suite.log`,
+`temp/height-detour-python-suite.log`, `temp/height-detour-sdk-validation.log`.
+
+The updated Debug app was reconnected read-only and Table ready Preview completed
+successfully from fresh live measurements. The panel shows the 0.461 m surface
+minimum and "Preview ready". No Move, task Start or gripper initialization was
+invoked during this rollout check.
+
+
+### Table ready: one lift-first move
+
+**Set pose** contains the two preset cards and **Preview / Move**. Select
+**Table ready** and use either action. If the current gripper surface starts
+inside the clearance margin, the same planned route first lifts only the low
+hand, stops and verifies measured clearance, then moves to the exact recorded
+Table ready pose. A separate Lift clear action is no longer part of the main UI.
+Preview shows the complete route and never enables motors. Move replans from
+fresh feedback and explicitly authorizes both stages; it never initializes or
+commands the jaws, starts a task, or automatically resumes after a stop.
+
+The negotiated `lift_first_v1` policy is restricted to the exact Table ready
+destination. It permits a bounded, non-lowering entry from at most **5 mm below
+the estimated tabletop**; this is an explicit starting-pose escape exception,
+not a reduction of the normal **0.461 m** surface minimum. It is intended for
+supervised, observed non-contact starts near the table edge. A lower starting
+pose, contact, an obstruction, or failed geometry validation still requires
+local inspection. Camera views help assess the situation but do not supply a
+calibrated table footprint or prove underside clearance.
+
+The entry raises affected hands at most 30 mm, preserving horizontal position
+within 1 mm and orientation within 1 degree. Already-clear arms remain fixed.
+Its complete interpolation is certified above the starting surface envelope,
+with only a 1 micrometre numerical allowance. It aims 5 mm above the normal
+surface minimum. Before the second stage, measured feedback must clear the
+normal floor plus 1 mm and show at least 8 mm lift. This internal waypoint check
+needs no extra checkbox or operator action. A 5-second settling failure holds
+and reports that measured clearance was not reached. After escape, the normal
+strict surface guard latches and cannot reopen during that move.
+
+F# composes and retimes both stopped stages. The adapter independently verifies
+the complete path, SDK body geometry, cross-arm clearance, unchanged endpoint,
+policy, request, model/session epochs, operator token, parked base frame, table
+mode and surface identity. Measured table mode retains all full-link tabletop
+checks. Off retains no independent footprint collision check. Ordinary tasks,
+manual moves and other pose requests retain their original starting-floor rule.
+Contact checks, the 2-degree tracking limit, 100 ms local feedback deadline,
+50 ms watchdog and configured remote authority budget remain in force.
+
+Read-only replay of the latest reported pose produced 4,749 samples over
+39.567 seconds. The right-hand entry takes 3.725 seconds and raises its lowest
+surface from 0.448068 m to 0.466100 m. Every subsequent sample clears 0.466100 m;
+the exact Table ready endpoint's lowest surface is 0.506670 m. The installed SDK
+accepted the complete path without motor drivers or movement. The Jetson live
+guard measured p95 1.19 ms and maximum 1.30 ms over 1,000 checks.
+
+
+Lift-first rollout checks: 415 F# tests and 369 Python tests passed, including
+complete simulated two-stage execution, the measured-clearance waypoint barrier,
+old-adapter rejection, unchanged ordinary-start rejection, stale bindings and
+no gripper initialization in Preview. Fantomas, the benchmark consumer build,
+and five fixed-size UI checks passed. Matching adapter source hashes were
+verified after deployment. The live **Table ready → Preview** succeeded from
+fresh robot measurements and showed **Preview ready · lifts clear first** with
+all three camera tiles live. Physical Move was left to the operator; physical
+completion has not yet been verified. Logs: `temp/retraction-fsharp-suite.log`,
+`temp/retraction-python-suite.log`, `temp/retraction-final-ui-suite.log`,
+`temp/retraction-sdk-validation.log`, `temp/retraction-deployment-verification.log`.
+
+
+### Camera recovery and image-based clearance diagnostics
+
+The video link renews short-lived robot-clock bounds from decoder acknowledgments.
+A stale/uncertain clock makes frames ineligible for inference; it no longer ends
+an otherwise healthy stream. Temporary transport failures receive three bounded
+retries and retain a visibly stale image. Capture processes belong to the exclusive
+session and stay open across these video reconnects. Disconnect still releases
+cameras before restoring the robot service. The 900 ms inference age limit, 150 ms
+inter-camera skew, motion authority and robot-local deadlines are unchanged.
+
+The sender now limits delivered-but-unacknowledged packets to two, in addition to
+its two-frame encoder queue. Socket writes alone do not establish delivery. Dropped
+encoded work recovers at a keyframe. The Jetson uses 4 Mb/s constant bitrate with a
+small virtual buffer; the previous QP ceiling forced roughly 1 MB packets on the
+noisy live scene and overwhelmed the remote connection. Cadence still adjusts from
+10 toward 5 fps. No high-rate work passes through Elmish.
+
+Explicit diagnostics (`AXOL_VIDEO_INSPECTION_PATH`) export one synchronized native
+four-view frame from the existing decoder and request a one-shot original-pixel
+cache on the robot. This is disabled in ordinary launches and does not capture,
+encode or transfer separate images for inference. The fixed robot cache is
+`video-inspection` beside the adapter, overwritten on the next explicit inspection.
+Live rectified stereo intrinsics and baseline accompany the same frame identity.
+The SDK reports millimetres for the baseline; metadata converts that to metres.
+
+The read-only November 3 check restored all three tiles, approximately 9–10 fps,
+about 3.7 Mb/s and typical conservative frame ages around 300–400 ms, with zero
+blank transitions. See `temp/vision-video-native.json` and its `.display.json`.
+Matched originals prove the heavy image noise exists before compression. The
+head stereo pair has a 49.980 mm baseline, but only 0.47% of the selected tabletop
+region passed left/right consistency and only one point survived in the visible
+tool region. The plane candidate was rejected. These images cannot certify a
+10 mm full-gripper clearance, and no camera-to-robot registration was found.
+Hidden surfaces and unreliable depth remain unknown. Improve/check illumination
+and exposure, then repeat the synchronized depth audit and register camera/root
+coordinates before using vision to authorize a complete swept route. The audit is
+`temp/AnalyzeStereoClearance.py`; results are in `temp/vision-analysis`.
+
+Fresh measured joints now put the right gripper's conservative lowest surface at
+0.443677 m: 7.323 mm below the 0.451 m table estimate. This is below the unchanged
+0.446 m lift-first starting bound, so Table ready Preview rejects before motion.
+The error now identifies the side, measured surface height and starting limit.
+The earlier accepted 0.448068 m fixture and its complete validated route remain
+regressions; they do not authorize the changed current start. No guard is loosened
+from an uncertain image, and no physical Move was performed during this check.
+
+Validation for the camera/clearance diagnostic update: 420 F# tests passed;
+373 Python tests passed in the complete adapter suite, followed by all 7 final
+retraction regressions including the new 0.443677 m start. Fantomas, diff whitespace
+checks and the benchmark consumer build passed. The extra Python rerun initially
+hit the concurrent planner test-host DLL lock; it passed after the complete suite
+released that host. No physical movement was part of these checks.
+
+Final matching sources were hash-verified after read-only reconnection, with
+one-shot image export disabled. A 15-second sampled live check delivered 9.62 fps
+at 3.92 Mb/s; sampled conservative frame-age p50/p95 were 308/416 ms, with zero
+blank transitions and a maximum observed presentation gap of 329 ms. This is a
+sampled idle-video check, not a per-frame percentile or physical-motion trial.
+See `temp/vision-final-live-verification.json` and `temp/vision-deployment-final.log`.

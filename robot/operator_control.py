@@ -78,9 +78,17 @@ class OperatorControl:
                 if c.state.phase not in ('readonly','holding','ready'):raise ValueError('Wait for stationary arms before preview')
                 if c.clock()-c.state.seen>.100 or c.state.fault:raise ValueError('Fresh fault-free feedback required')
             table=self.environment(message)
-            check_rows(c.backend.model,[c.state.measured],height_floor(message))
             target=message.get('destination')
-            if target not in ('vr_ready','table_ready','fold'):raise ValueError('Unknown pose destination')
+            if target=='lift_clear':
+                from surface_recovery import entry
+                entry(c.backend.model,c.state.measured,message)
+            elif target=='table_ready' and message.get('pose_retraction_policy') is not None:
+                try:check_rows(c.backend.model,[c.state.measured],height_floor(message))
+                except ValueError:
+                    from pose_retraction import entry
+                    entry(c.backend.model,c.state.measured,message)
+            else:check_rows(c.backend.model,[c.state.measured],height_floor(message))
+            if target not in ('vr_ready','table_ready','fold','lift_clear'):raise ValueError('Unknown pose destination')
             if c.operation is not None and not c.operation.done():raise ValueError('An operator operation is already running')
             request=str(uuid.UUID(message.get('request_id','')))
             if execute:
@@ -144,12 +152,19 @@ class OperatorControl:
             binding=dict(carry_policy=CARRY_POLICY,base_generation=base['generation'],base_epoch=base['epoch'],
                 base_frame_epoch=base['frame_epoch'],arm_generation=generation,arm_epoch=epoch)
             binding['operator_token']=token
-            action=dict(kind='preparation_raise' if target=='fold' else 'preparation_default_vr' if target=='vr_ready' else 'preparation_default_table',
+            action=dict(kind='surface_recovery' if target=='lift_clear' else 'preparation_raise' if target=='fold' else 'preparation_default_vr' if target=='vr_ready' else 'preparation_default_table',
                 carry_policy=CARRY_POLICY,model_id=c.backend.model.id,request_id=request,side_limit=1.,rear_limit=.9,
                 preparation_binding=binding,operator_direct=True)
-            if target!='fold':
+            if target=='lift_clear':
+                from surface_recovery import POLICY
+                action['surface_recovery_policy']=POLICY
+            elif target!='fold':
                 action['default_pose_policy']=DEFAULT_POSE_POLICY
                 binding.update(default_pose_policy=DEFAULT_POSE_POLICY,location='at_table' if table is not None else 'unmodeled_scene')
+            if target=='table_ready' and message.get('pose_retraction_policy') is not None:
+                from pose_retraction import POLICY
+                if message['pose_retraction_policy']!=POLICY:raise ValueError('Matching lift-first Table ready support required')
+                action['pose_retraction_policy']=POLICY
             bind_height(action,message)
             if table is not None:action['workspace']=table
             if execute:c.state=replace(c.state,phase='planning',plan=None,reason='Planning requested pose')
@@ -162,7 +177,14 @@ class OperatorControl:
             self.event('pose_preview',request_id=request,preview=preview,execute=execute)
             if execute:
                 self.require(message)
-                check_rows(c.backend.model,[c.state.measured],height_floor(message))
+                if target=='lift_clear':
+                    from surface_recovery import entry,check_live
+                    entry(c.backend.model,c.state.measured,message)
+                    check_live(c,plan,plan['start'])
+                elif plan.get('pose_retraction') is not None:
+                    from pose_retraction import check_live
+                    check_live(c,plan,plan['start'])
+                else:check_rows(c.backend.model,[c.state.measured],height_floor(message))
                 if self.environment(message)!=table:raise ValueError('Environment changed during planning')
                 if c.remote_authority.expired(c.state.last_authority):raise ValueError(c.remote_authority.failure_reason())
                 if np.max(np.abs(np.asarray(c.state.measured)-plan['start']))>math.radians(2):raise ValueError('Measured pose changed during planning; Move again')

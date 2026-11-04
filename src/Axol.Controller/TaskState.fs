@@ -508,6 +508,16 @@ module TaskState =
                     { model with
                         Operator =
                             { model.Operator with
+                                RetractionSupported =
+                                    supported
+                                    && (match value.TryGetProperty "pose_retraction_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
+                                RecoverySupported =
+                                    supported
+                                    && (match value.TryGetProperty "surface_recovery_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
                                 Supported =
                                     supported
                                     && (match value.TryGetProperty "operator_modes_version" with
