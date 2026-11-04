@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from remote_link import parse_timeout_ms, DEFAULT_TIMEOUT_MS
 import contextlib
 import json
 import os
@@ -297,7 +298,8 @@ def run_session(args):
                 raise RuntimeError("Session interrupted before adapter startup")
             if wheel_processes():
                 raise RuntimeError("A Rust controller remained after service stop")
-            environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1", AXOL_CONTROLLER_INTERLOCK=str(interlock))
+            environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1", AXOL_CONTROLLER_INTERLOCK=str(interlock),
+                               AXOL_CONTROLLER_REMOTE_TIMEOUT_MS=str(getattr(args,'remote_timeout_ms',DEFAULT_TIMEOUT_MS)))
             if args.port <= 65533:
                 arm_token = secrets.token_hex(32)
                 arms = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("arm_server.py")), "--port", str(args.port + 2)],
@@ -357,6 +359,7 @@ def main():
     parser.add_argument("--sdk-python")
     parser.add_argument("--almond-home")
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--remote-timeout-ms",type=parse_timeout_ms,default=DEFAULT_TIMEOUT_MS)
     parser.add_argument("--stdin-control", action="store_true")
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() != 0:

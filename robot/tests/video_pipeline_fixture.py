@@ -16,6 +16,9 @@ async def handle(socket):
         if hello != {"version": 1, "kind": "hello", "token": "simulation"}:
             await socket.close(1008, "Invalid test handshake")
             return
+        if socket.request.path == "/stream":
+            await socket.send(json.dumps(dict(supported=False)))
+            return
         sequence = 0
         while True:
             # A sequential client stalls here. No fourth request is allowed

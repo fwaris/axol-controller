@@ -18,21 +18,19 @@ type private ArmJob =
 type private ArmSession =
     | ArmIdle of string
     | ArmOpening of ArmJob
-    | ArmOnline of ArmJob * ArmTelemetry * ArmCommand option * ArmAuthority
+    | ArmOnline of ArmJob * ArmTelemetry * ArmCommand option
     | ArmClosing of ArmJob * AsyncReplyChannel<unit> list
 
 type private ArmMessage =
-    | OpenArms of ArmAccess * bool * AsyncReplyChannel<unit>
+    | OpenArms of ArmAccess * bool * RemoteLinkTimeout * AsyncReplyChannel<unit>
     | ArmFeedback of Guid * ArmTelemetry * string option
     | ArmEnded of Guid * string
     | QueueArmCommand of ArmCommand
     | TryQueueArmCommand of ArmCommand * AsyncReplyChannel<Result<unit, string>>
     | RevokeArmMovementAuthority
-    | CaptureArmAuthority of ArmAuthority
     | NextArmCommand of
         Guid *
         AsyncReplyChannel<(ArmTelemetry * ArmCommand * ArmAuthority * ArmRemoteGrant option) option>
-    | ReadArmSnapshot of AsyncReplyChannel<ArmSnapshot>
     | CloseArms of AsyncReplyChannel<unit>
 
 module private ArmWire =
@@ -41,7 +39,13 @@ module private ArmWire =
         | StartArmPlan _
         | PolicyCommand(ExecutePolicySegment _) -> true
         | TaskCommand(kind, _) ->
-            List.contains kind [ "task_preparation_start"; "task_begin"; "task_return"; "task_execute" ]
+            List.contains
+                kind
+                [ "task_preparation_start"
+                  "task_begin"
+                  "task_return"
+                  "task_execute"
+                  "task_operator_pose" ]
         | _ -> false
 
     // As with the base handshake, validate outside the resumable continuation
@@ -52,7 +56,7 @@ module private ArmWire =
             raise (IOException message)
 
         if reply.RemoteAuthorityVersion <> Some 1 then
-            raise (IOException "Matching adapter with independent 500 ms arm authority is required")
+            raise (IOException "Matching adapter with negotiated independent arm authority is required")
 
         if reply.Status.Simulation <> simulation then
             raise (IOException "Arm adapter mode does not match this app session.")
@@ -81,6 +85,11 @@ module private ArmWire =
             | Error error -> return raise (IOException error)
         }
 
+type private ArmLiveFeed =
+    { Snapshot: ArmSnapshot
+      Input: ArmAuthority
+      Remote: ArmRemoteAuthority option }
+
 /// Serialized DU lifecycle; mutable sockets remain entirely at this IO boundary.
 type ArmRuntime() =
     let changed = Event<ArmSnapshot>()
@@ -91,8 +100,44 @@ type ArmRuntime() =
         function
         | ArmIdle reason -> ArmsOffline reason
         | ArmOpening _ -> ArmsConnecting
-        | ArmOnline(_, value, _, _) -> ArmsConnected value
+        | ArmOnline(_, value, _) -> ArmsConnected value
         | ArmClosing _ -> ArmsOffline "Ending arm connection; torque is retained"
+
+    // Latest immutable presentation/input values at the transport boundary.
+    // Neither the dispatcher nor the independent heartbeat waits for the command mailbox.
+    let feedGate = obj ()
+
+    let mutable feed =
+        { Snapshot = snapshot (ArmIdle "Connect to read arm positions; wheels and arms stay disarmed")
+          Input = ArmAuthority.empty
+          Remote = None }
+
+    let publish state =
+        let remote =
+            match state with
+            | ArmOpening job
+            | ArmOnline(job, _, _) -> Some job.Remote
+            | _ -> None
+
+        lock feedGate (fun () ->
+            if feed.Remote <> remote then
+                feed.Remote |> Option.iter (fun value -> value.Revoke())
+                remote |> Option.iter (fun value -> value.Capture feed.Input)
+
+            feed <-
+                { feed with
+                    Snapshot = snapshot state
+                    Remote = remote })
+
+    let revoke () =
+        lock feedGate (fun () ->
+            let input = { feed.Input with CanMove = false }
+            feed <- { feed with Input = input }
+
+            feed.Remote
+            |> Option.iter (fun remote ->
+                remote.Capture input
+                remote.Revoke()))
 
     let agent =
         MailboxProcessor.Start(fun inbox ->
@@ -156,13 +201,13 @@ type ArmRuntime() =
                                             CancellationTokenSource.CreateLinkedTokenSource job.Cancellation.Token
 
                                         // Stationary planning/status can be delayed by SDK startup.
-                                        // Never extend the acknowledgement budget for moving arms or Start.
+                                        // Movement/Start replies have a bounded allowance tied to the negotiated remote timeout.
                                         let timeout =
                                             match state.Phase, command with
                                             | MovingArms, _
-                                            | _, ArmPulse -> TimeSpan.FromMilliseconds 750.0
+                                            | _, ArmPulse -> job.Remote.AcknowledgementTimeout
                                             | _, command when ArmWire.starts command ->
-                                                TimeSpan.FromMilliseconds 750.0
+                                                job.Remote.AcknowledgementTimeout
                                             | _ -> TimeSpan.FromSeconds 3.0
 
                                         budget.CancelAfter timeout
@@ -234,78 +279,75 @@ type ArmRuntime() =
 
                     let next =
                         match state, message with
-                        | _, ReadArmSnapshot reply ->
-                            reply.Reply(snapshot state)
-                            state
-                        | ArmIdle _, OpenArms(access, simulation, reply) ->
+                        | ArmIdle _, OpenArms(access, simulation, timeout, reply) ->
                             let job =
                                 { Id = Guid.NewGuid()
                                   Cancellation = new CancellationTokenSource()
                                   Socket = new ClientWebSocket()
-                                  Remote = new ArmRemoteAuthority(access) }
+                                  Remote =
+                                    new ArmRemoteAuthority(
+                                        access,
+                                        remoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds timeout
+                                    ) }
 
                             run job access simulation
                             reply.Reply()
                             ArmOpening job
-                        | _, OpenArms(_, _, reply) ->
+                        | _, OpenArms(_, _, _, reply) ->
                             reply.Reply()
                             state
-                        | ArmOpening job, ArmFeedback(id, value, _) when id = job.Id ->
-                            ArmOnline(job, value, None, ArmAuthority.empty)
-                        | ArmOnline(job, _, pending, authority), ArmFeedback(id, value, error) when id = job.Id ->
+                        | ArmOpening job, ArmFeedback(id, value, _) when id = job.Id -> ArmOnline(job, value, None)
+                        | ArmOnline(job, _, pending), ArmFeedback(id, value, error) when id = job.Id ->
                             let value =
                                 match error with
                                 | Some text -> { value with Reason = text }
                                 | None -> value
 
-                            ArmOnline(job, value, pending, authority)
-                        | ArmOnline(job, value, _, authority), TryQueueArmCommand(StopArmMovement, reply) ->
+                            ArmOnline(job, value, pending)
+                        | ArmOnline(job, value, _), TryQueueArmCommand(StopArmMovement, reply) ->
                             job.Remote.Revoke()
                             reply.Reply(Ok())
-                            ArmOnline(job, value, Some StopArmMovement, { authority with CanMove = false })
-                        | ArmOnline(_, _, Some StopArmMovement, _), TryQueueArmCommand(_, reply) ->
+                            ArmOnline(job, value, Some StopArmMovement)
+                        | ArmOnline(_, _, Some StopArmMovement), TryQueueArmCommand(_, reply) ->
                             reply.Reply(
                                 Error "Stop is pending. Wait for holding status, then apply the proposal again."
                             )
 
                             state
-                        | ArmOnline(job, value, Some(TaskCommand("task_pulse", _)), authority),
-                          TryQueueArmCommand(command, reply) ->
+                        | ArmOnline(job, value, Some(TaskCommand("task_pulse", _))), TryQueueArmCommand(command, reply) ->
                             reply.Reply(Ok())
-                            ArmOnline(job, value, Some command, authority)
-                        | ArmOnline(_, _, Some _, _), TryQueueArmCommand(_, reply) ->
+                            ArmOnline(job, value, Some command)
+                        | ArmOnline(_, _, Some _), TryQueueArmCommand(_, reply) ->
                             reply.Reply(Error "Another arm command is pending. Wait for its status, then try again.")
                             state
-                        | ArmOnline(job, value, None, authority), TryQueueArmCommand(command, reply) ->
+                        | ArmOnline(job, value, None), TryQueueArmCommand(command, reply) ->
                             reply.Reply(Ok())
-                            ArmOnline(job, value, Some command, authority)
+                            ArmOnline(job, value, Some command)
                         | _, TryQueueArmCommand(_, reply) ->
                             reply.Reply(
                                 Error "The arm connection is not ready. Reconnect and wait for measured joints."
                             )
 
                             state
-                        | ArmOnline(job, value, _, authority), QueueArmCommand StopArmMovement ->
+                        | ArmOnline(job, value, _), QueueArmCommand StopArmMovement ->
                             job.Remote.Revoke()
-                            ArmOnline(job, value, Some StopArmMovement, { authority with CanMove = false })
-                        | ArmOnline(_, _, Some StopArmMovement, _), QueueArmCommand _ -> state
-                        | ArmOnline(job, value, _, authority), QueueArmCommand command ->
-                            ArmOnline(job, value, Some command, authority)
-                        | ArmOnline(job, value, pending, _), RevokeArmMovementAuthority when
+                            ArmOnline(job, value, Some StopArmMovement)
+                        | ArmOnline(_, _, Some StopArmMovement), QueueArmCommand _ -> state
+                        | ArmOnline(job, value, _), QueueArmCommand command -> ArmOnline(job, value, Some command)
+                        | ArmOnline(job, value, pending), RevokeArmMovementAuthority when
                             value.Phase <> MovingArms && value.Phase <> EnablingArms
                             ->
                             // Idle previews and numerical work cannot move the robot. Drop pending movement,
                             // revoke authority, and retain an explicit operator Stop.
                             job.Remote.Revoke()
                             let pending = if pending = Some StopArmMovement then pending else None
-                            ArmOnline(job, value, pending, ArmAuthority.empty)
-                        | ArmOnline(job, value, _, _), RevokeArmMovementAuthority ->
+                            ArmOnline(job, value, pending)
+                        | ArmOnline(job, value, _), RevokeArmMovementAuthority ->
                             job.Remote.Revoke()
-                            ArmOnline(job, value, Some StopArmMovement, ArmAuthority.empty)
-                        | ArmOnline(job, value, pending, _), CaptureArmAuthority authority ->
-                            job.Remote.Capture authority
-                            ArmOnline(job, value, pending, authority)
-                        | ArmOnline(job, value, pending, authority), NextArmCommand(id, reply) when id = job.Id ->
+                            ArmOnline(job, value, Some StopArmMovement)
+                        | ArmOnline(job, value, pending), NextArmCommand(id, reply) when id = job.Id ->
+                            let authority = lock feedGate (fun () -> feed.Input)
+
                             let command =
                                 match pending with
                                 | Some command -> command
@@ -330,7 +372,7 @@ type ArmRuntime() =
                                     command, None
 
                             reply.Reply(Some(value, command, authority, grant))
-                            ArmOnline(job, value, None, authority)
+                            ArmOnline(job, value, None)
                         | _, NextArmCommand(_, reply) ->
                             reply.Reply None
                             state
@@ -338,12 +380,12 @@ type ArmRuntime() =
                             reply.Reply()
                             state
                         | ArmOpening job, CloseArms reply
-                        | ArmOnline(job, _, _, _), CloseArms reply ->
+                        | ArmOnline(job, _, _), CloseArms reply ->
                             job.Cancellation.Cancel()
                             ArmClosing(job, [ reply ])
                         | ArmClosing(job, waiters), CloseArms reply -> ArmClosing(job, reply :: waiters)
                         | ArmOpening job, ArmEnded(id, reason)
-                        | ArmOnline(job, _, _, _), ArmEnded(id, reason) when id = job.Id ->
+                        | ArmOnline(job, _, _), ArmEnded(id, reason) when id = job.Id ->
                             job.Cancellation.Dispose()
                             ArmIdle reason
                         | ArmClosing(job, waiters), ArmEnded(id, reason) when id = job.Id ->
@@ -356,6 +398,7 @@ type ArmRuntime() =
                         | _ -> state
                     // UI telemetry is sampled at 10 Hz by the caller; reads never emit.
                     let current = snapshot next
+                    publish next
 
                     // Retain every status transition, including a rejection immediately
                     // followed by Stop. Joint samples still reach the UI at only 10 Hz.
@@ -382,24 +425,40 @@ type ArmRuntime() =
     member _.Changed = changed.Publish
     member _.StatusChanged = statusChanged.Publish
     member _.PolicyReceived = policyReceived.Publish
-    member _.Snapshot = agent.PostAndReply ReadArmSnapshot
+    member _.Snapshot = lock feedGate (fun () -> feed.Snapshot)
 
-    member _.Connect(access, simulation) =
-        agent.PostAndReply(fun reply -> OpenArms(access, simulation, reply))
+    member _.Connect(access, simulation, ?remoteTimeoutMilliseconds: int) =
+        let timeout = RemoteLinkTimeout.require (defaultArg remoteTimeoutMilliseconds 500)
+        agent.PostAndReply(fun reply -> OpenArms(access, simulation, timeout, reply))
 
-    member _.Submit command = agent.Post(QueueArmCommand command)
+    member _.Submit command =
+        if command = StopArmMovement then
+            revoke ()
+
+        agent.Post(QueueArmCommand command)
 
     /// Queue acceptance is distinct from robot acknowledgement; Stop always wins.
     member _.TrySubmitAsync command =
-        agent.PostAndAsyncReply(fun reply -> TryQueueArmCommand(command, reply))
+        async {
+            if command = StopArmMovement then
+                revoke ()
+
+            return! agent.PostAndAsyncReply(fun reply -> TryQueueArmCommand(command, reply))
+        }
 
     member _.CaptureAuthority authority =
-        agent.Post(CaptureArmAuthority authority)
+        lock feedGate (fun () ->
+            feed <- { feed with Input = authority }
+            feed.Remote |> Option.iter (fun remote -> remote.Capture authority))
 
-    member _.SuspendMovement() = agent.Post RevokeArmMovementAuthority
+    member _.SuspendMovement() =
+        revoke ()
+        agent.Post RevokeArmMovementAuthority
 
     member _.Stop() =
+        revoke ()
         agent.Post(QueueArmCommand StopArmMovement)
 
     member _.DisconnectAsync() =
+        revoke ()
         agent.PostAndAsyncReply CloseArms |> Async.StartAsTask :> Task

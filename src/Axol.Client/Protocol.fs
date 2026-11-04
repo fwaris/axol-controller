@@ -10,6 +10,8 @@ type RobotReply =
       Accepted: bool
       Error: string option
       ServerTime: float option
+      OperatorModesVersion: int option
+      RemoteTimeout: RemoteLinkTimeout option
       Status: RobotStatus }
 
 module Protocol =
@@ -36,6 +38,13 @@ module Protocol =
             writer.WriteString("model_id", binding.ModelId)
             writer.WriteString("pose_digest", binding.PoseDigest)
 
+        let held (binding: HeldPoseBinding) =
+            writer.WriteString("token", string binding.Token)
+            writer.WriteString("arm_generation", string binding.ArmGeneration)
+            writer.WriteNumber("arm_epoch", binding.ArmEpoch)
+            writer.WriteString("model_id", binding.ModelId)
+            writer.WriteString("pose_digest", binding.PoseDigest)
+
         let sample (kind: string) (scale: float) (input: InputSnapshot) =
             deadline
             |> Option.iter (fun (value: float) -> writer.WriteNumber("input_deadline", value))
@@ -48,6 +57,16 @@ module Protocol =
             writer.WriteNumber("counterclockwise", scale * motion.Counterclockwise)
 
         match command with
+        | ControlCommand.OperatorPrepare binding ->
+            writer.WriteString("kind", "operator_prepare")
+            held binding
+        | ControlCommand.OperatorArm binding ->
+            writer.WriteString("kind", "operator_arm")
+            writer.WriteBoolean("neutral", true)
+            held binding
+        | ControlCommand.OperatorSample(binding, input) ->
+            held binding
+            sample "operator_sample" 0.25 input
         | ControlCommand.PositioningPrepare binding ->
             writer.WriteString("kind", "positioning_prepare")
             positioning binding
@@ -136,6 +155,9 @@ module Protocol =
         : byte array =
         encodeWithDeadline (Some deadline) status sequence (ControlCommand.Sample input)
 
+    let encodeTimedOperatorSample deadline status sequence binding input =
+        encodeWithDeadline (Some deadline) status sequence (ControlCommand.OperatorSample(binding, input))
+
     let encodeTimedPositioningSample deadline status sequence binding input =
         encodeWithDeadline (Some deadline) status sequence (ControlCommand.PositioningSample(binding, input))
 
@@ -188,6 +210,20 @@ module Protocol =
                   Accepted = root.GetProperty("ok").GetBoolean()
                   Error = optionalText root "error"
                   ServerTime = serverTime
+                  RemoteTimeout =
+                    (match root.TryGetProperty "remote_timeout_ms" with
+                     | false, _ -> None
+                     | true, value ->
+                         if root.GetProperty("remote_timeout_version").GetInt32() <> 1 then
+                             raise (FormatException "Unsupported remote link timeout negotiation")
+
+                         match RemoteLinkTimeout.create (value.GetInt32()) with
+                         | Ok timeout -> Some timeout
+                         | Error reason -> raise (FormatException reason))
+                  OperatorModesVersion =
+                    (match status.TryGetProperty "operator_modes_version" with
+                     | true, value when value.ValueKind = JsonValueKind.Number -> Some(value.GetInt32())
+                     | _ -> None)
                   Status =
                     { Generation = Guid.Parse(text status "generation")
                       Epoch = status.GetProperty("epoch").GetInt64()

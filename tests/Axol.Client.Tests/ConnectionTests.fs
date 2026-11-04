@@ -19,8 +19,10 @@ module ConnectionTests =
             Assert.True(predicate (), "Connection lifecycle condition timed out")
         }
 
-    [<Fact>]
-    let ``visualization transport returns display geometry with arms and wheels disabled`` () =
+    [<Theory>]
+    [<InlineData(500)>]
+    [<InlineData(1000)>]
+    let ``visualization transport returns display geometry with arms and wheels disabled`` timeoutMilliseconds =
         task {
             use runtime = new ControllerRuntime()
 
@@ -29,7 +31,10 @@ module ConnectionTests =
                     runtime,
                     (fun _ _ _ -> failwith "No SSH in this test"),
                     None,
-                    simulationFactory = (fun () -> LocalSimulationSession() :> IRobotSession)
+                    simulationFactory =
+                        (fun settings ->
+                            LocalSimulationSession(remoteTimeoutMilliseconds = settings.RemoteTimeoutMilliseconds)
+                            :> IRobotSession)
                 )
 
             let arms = ArmRuntime()
@@ -55,7 +60,12 @@ module ConnectionTests =
             try
                 Assert.Equal(
                     Ok(),
-                    connection.Connect(ConnectionSettings.defaults, LoginSecrets("", ""), mode = SimulatedRobot)
+                    connection.Connect(
+                        { ConnectionSettings.defaults with
+                            RemoteTimeoutMilliseconds = timeoutMilliseconds },
+                        LoginSecrets("", ""),
+                        mode = SimulatedRobot
+                    )
                 )
 
                 do! waitFor (fun () -> connection.Snapshot.Stage = Ready)
@@ -66,8 +76,13 @@ module ConnectionTests =
                     | _ -> failwith "Missing video"
 
                 video.Start access
-                arms.Connect(connection.ArmAccess.Value, true)
-                do! waitFor (fun () -> arms.Snapshot.Telemetry.IsSome && video.PeekFrames().Count = 3)
+                arms.Connect(connection.ArmAccess.Value, true, remoteTimeoutMilliseconds = timeoutMilliseconds)
+
+                try
+                    do! waitFor (fun () -> arms.Snapshot.Telemetry.IsSome && video.PeekFrames().Count = 3)
+                with error ->
+                    failwith $"{error.Message}; arms={arms.Snapshot}; camera frames={video.PeekFrames().Count}"
+
                 let! captured = PolicyClient.capture (Some access) true
 
                 let cameras =
@@ -176,7 +191,10 @@ module ConnectionTests =
                     runtime,
                     (fun _ _ _ -> failwith "Simulation must never open SSH"),
                     None,
-                    simulationFactory = (fun () -> LocalSimulationSession() :> IRobotSession)
+                    simulationFactory =
+                        (fun settings ->
+                            LocalSimulationSession(remoteTimeoutMilliseconds = settings.RemoteTimeoutMilliseconds)
+                            :> IRobotSession)
                 )
 
             let video = VideoRuntime()

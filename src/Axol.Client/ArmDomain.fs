@@ -132,6 +132,7 @@ type ArmPhase =
     | EnablingArms
     | HoldingArms
     | NavigationHoldingArms
+    | OperatorWheelHold
     | PositioningHoldingArms
     | PlanningArms
     | ReadyArmPlan
@@ -206,7 +207,16 @@ type FsIKChecks =
     | RequiredChecks
     | FullChecks
 
+type OperatorArmPlanRequest =
+    { Action: ArmAction
+      Workspace: PolicyWorkspace option
+      MinimumTipHeight: float option
+      Token: Guid
+      Planner: ArmPlanner
+      Checks: FsIKChecks }
+
 type ArmCommand =
+    | PlanOperatorAction of OperatorArmPlanRequest
     | TaskCommand of operation: string * payload: string
     | PolicyCommand of PolicyArmCommand
     | EnableArmJoints

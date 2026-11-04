@@ -1,0 +1,32 @@
+"""Recorded, real HEVC access units with capture-time metadata."""
+import asyncio,json,struct,sys,time
+from pathlib import Path
+from websockets.asyncio.server import serve
+ROOT=Path(__file__).resolve().parents[2]/"tests/Axol.Client.Tests/Assets/Video"
+DATA=(ROOT/"stream.hevc").read_bytes()
+PACKETS=json.loads((ROOT/"packets.json").read_text())
+GEN="00000000-0000-0000-0000-000000000010"
+async def handle(socket):
+    hello=json.loads(await socket.recv())
+    skip=hello.get("token")=="skip"
+    await socket.send(json.dumps(dict(supported=True,version=2,clock=time.monotonic())))
+    async def drain():
+        async for _ in socket:
+            pass
+    receiver=asyncio.create_task(drain())
+    frame_id=0
+    while True:
+        for packet in PACKETS:
+            frame_id+=1
+            if skip and frame_id==3:
+                frame_id+=1
+            seen=time.monotonic()
+            cameras=[dict(slot=slot,source_id=f"00000000-0000-0000-0000-{index:012d}",sequence=frame_id,seen=seen,latest_seen=seen,stream_generation=GEN,frame_id=frame_id,native_sequence=frame_id) for index,slot in enumerate(("overhead","left_arm","right_arm"),1)]
+            header=json.dumps(dict(version=2,codec="hevc",width=1920,height=1200,generation=GEN,frame_id=frame_id,keyframe="K" in packet['flags'],cameras=cameras,feeds=[dict(slot=c['slot'],serial=str(i),status="live") for i,c in enumerate(cameras)],age_ms=0)).encode()
+            await socket.send(struct.pack('<I',len(header))+header+DATA[int(packet['pos']):int(packet['pos'])+int(packet['size'])])
+            await asyncio.sleep(.1)
+async def main():
+    async with serve(handle,"127.0.0.1",int(sys.argv[1])):
+        print("VIDEO_READY HEVC fixture",flush=True)
+        await asyncio.Future()
+asyncio.run(main())

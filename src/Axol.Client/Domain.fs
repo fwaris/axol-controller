@@ -3,6 +3,33 @@ namespace Axol.Client
 open System
 open System.Diagnostics
 
+/// Session-bound remote delivery tolerance; independent of robot-local guards.
+type RemoteLinkTimeout = private RemoteLinkTimeout of int
+
+module RemoteLinkTimeout =
+    let defaults = RemoteLinkTimeout 500
+
+    let milliseconds (RemoteLinkTimeout value) : int = value
+
+    let seconds (value: RemoteLinkTimeout) : float = float (milliseconds value) / 1000.
+
+    let create (value: int) : Result<RemoteLinkTimeout, string> =
+        if value >= 100 && value <= 1000 then
+            Ok(RemoteLinkTimeout value)
+        else
+            Error "Remote link timeout must be between 100 and 1,000 ms."
+
+    let require (value: int) : RemoteLinkTimeout =
+        match create value with
+        | Ok timeout -> timeout
+        | Error reason -> invalidArg (nameof value) reason
+
+    let outstandingCapacity (value: RemoteLinkTimeout) : int =
+        max 32 ((milliseconds value + 19) / 20 + 7)
+
+    let acknowledgementTimeout (value: RemoteLinkTimeout) : TimeSpan =
+        TimeSpan.FromMilliseconds(float (max 750 (milliseconds value + 250)))
+
 type RobotConnectionMode =
     | RealRobot
     | SimulatedRobot
@@ -120,11 +147,21 @@ type PositioningBinding =
       ModelId: string
       PoseDigest: string }
 
+type HeldPoseBinding =
+    { Token: Guid
+      ArmGeneration: Guid
+      ArmEpoch: int64
+      ModelId: string
+      PoseDigest: string }
+
 [<RequireQualifiedAccess>]
 type ControlCommand =
     | Arm
     | Stop
     | Sample of InputSnapshot
+    | OperatorPrepare of HeldPoseBinding
+    | OperatorArm of HeldPoseBinding
+    | OperatorSample of HeldPoseBinding * InputSnapshot
     | PositioningPrepare of PositioningBinding
     | PositioningArm of PositioningBinding
     | PositioningSample of PositioningBinding * InputSnapshot

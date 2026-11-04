@@ -51,8 +51,6 @@ type private PendingControlRequest =
 type private RobotClockObservation = { RobotTime: float; ReceivedAt: int64 }
 
 module private WheelInputClock =
-    let private manualInputTimeoutSeconds = 0.500
-
     let observe now robotTime previous =
         { RobotTime = robotTime
           ReceivedAt = now }
@@ -60,7 +58,7 @@ module private WheelInputClock =
             |> List.filter (fun value -> Stopwatch.GetElapsedTime(value.ReceivedAt, now).TotalSeconds < 5.)
             |> List.truncate 255)
 
-    let deadline now capturedAt observations =
+    let deadline timeout now capturedAt observations =
         // A reply's timestamp is a lower bound on robot time at local receipt.
         // Retain recent observations so a delayed reply cannot move that bound back.
         // The 5 ms reserve covers clock-rate error within the five-second window.
@@ -69,7 +67,7 @@ module private WheelInputClock =
         |> List.map (fun value ->
             value.RobotTime
             + Stopwatch.GetElapsedTime(value.ReceivedAt, capturedAt).TotalSeconds
-            + manualInputTimeoutSeconds
+            + RemoteLinkTimeout.seconds timeout
             - 0.005)
         |> function
             | [] -> raise (IOException "Robot clock feedback expired; wheel input stopped.")
@@ -135,6 +133,10 @@ type ControllerRuntime(?diagnosticPath: string) =
     let mutable snapshot = RuntimeSnapshot.offline
     let mutable input = InputSnapshot.empty
     let mutable navigation = NoNavigation
+    let mutable operatorSupported = false
+    let mutable operatorHold: HeldPoseBinding option = None
+    let mutable pendingOperator: HeldPoseBinding option = None
+    let mutable operatorNeutral = false
     let mutable positioning: PositioningBinding option = None
     let mutable pendingPositioning: PositioningBinding option = None
     let mutable parking: TaskCompletionSource<Result<RobotStatus, string>> option = None
@@ -166,6 +168,9 @@ type ControllerRuntime(?diagnosticPath: string) =
 
                 navigation <- NoNavigation
                 positioning <- None
+                operatorHold <- None
+                pendingOperator <- None
+                operatorNeutral <- false
                 pendingPositioning <- None
                 pendingStop <- pendingStop || revoke
                 pendingArm <- false
@@ -194,7 +199,14 @@ type ControllerRuntime(?diagnosticPath: string) =
 
     let stop () = stopWith ExplicitWheelStop
 
-    let run identity (socket: ClientWebSocket) (cancellation: CancellationTokenSource) endpoint expectedSimulation =
+    let run
+        identity
+        (socket: ClientWebSocket)
+        (cancellation: CancellationTokenSource)
+        endpoint
+        expectedSimulation
+        remoteTimeout
+        =
         task {
             let mutable lastError = None
             let mutable receiving: Task option = None
@@ -202,7 +214,8 @@ type ControllerRuntime(?diagnosticPath: string) =
             use receiveCancellation =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token)
 
-            let requests = Channel.CreateBounded<PendingControlRequest>(32)
+            let requests =
+                Channel.CreateBounded<PendingControlRequest>(RemoteLinkTimeout.outstandingCapacity remoteTimeout)
 
             let timedOut request =
                 TimeoutException
@@ -226,6 +239,15 @@ type ControllerRuntime(?diagnosticPath: string) =
                     raise (
                         IOException
                             "The adapter mode does not match this app session. Real robot mode cannot connect to a simulator."
+                    )
+
+                match hello.RemoteTimeout with
+                | Some actual when actual = remoteTimeout -> ()
+                | None when remoteTimeout = RemoteLinkTimeout.defaults -> ()
+                | _ ->
+                    raise (
+                        IOException
+                            "Adapter remote link timeout does not match Settings. Reconnect with the matching adapter."
                     )
 
                 let robotTime =
@@ -288,6 +310,7 @@ type ControllerRuntime(?diagnosticPath: string) =
 
                     value |> Option.iter publish
 
+                lock gate (fun () -> operatorSupported <- hello.OperatorModesVersion = Some 1)
                 update hello revision false
 
                 let receiveReplies =
@@ -414,9 +437,23 @@ type ControllerRuntime(?diagnosticPath: string) =
                                     pendingArm <- false
                                     navigation <- NoNavigation
                                     positioning <- None
+                                    operatorHold <- None
+                                    pendingOperator <- None
+                                    operatorNeutral <- false
                                     pendingPositioning <- None
                                     locallyStopped <- true
                                     ControlCommand.Stop
+                                elif pendingOperator.IsSome then
+                                    let binding = pendingOperator.Value
+                                    pendingOperator <- None
+                                    ControlCommand.OperatorPrepare binding
+                                elif operatorNeutral then
+                                    if fresh && input.CanDrive && InputSnapshot.isNeutral input then
+                                        operatorNeutral <- false
+                                        locallyStopped <- false
+                                        ControlCommand.OperatorArm operatorHold.Value
+                                    else
+                                        ControlCommand.Status
                                 elif pendingPositioning.IsSome then
                                     let binding = pendingPositioning.Value
                                     pendingPositioning <- None
@@ -468,9 +505,10 @@ type ControllerRuntime(?diagnosticPath: string) =
                                         locallyStopped <- true
                                         ControlCommand.Stop
                                 elif fresh && input.CanDrive && not locallyStopped then
-                                    match positioning with
-                                    | Some binding -> ControlCommand.PositioningSample(binding, input)
-                                    | None -> ControlCommand.Sample input
+                                    match operatorHold, positioning with
+                                    | Some binding, _ -> ControlCommand.OperatorSample(binding, input)
+                                    | _, Some binding -> ControlCommand.PositioningSample(binding, input)
+                                    | _ -> ControlCommand.Sample input
                                 else
                                     ControlCommand.Status
 
@@ -482,12 +520,29 @@ type ControllerRuntime(?diagnosticPath: string) =
                         match command with
                         | ControlCommand.Sample value ->
                             let deadline =
-                                WheelInputClock.deadline (Stopwatch.GetTimestamp()) value.CapturedAt observations
+                                WheelInputClock.deadline
+                                    remoteTimeout
+                                    (Stopwatch.GetTimestamp())
+                                    value.CapturedAt
+                                    observations
 
                             Protocol.encodeTimedSample deadline status sequence value
+                        | ControlCommand.OperatorSample(binding, value) ->
+                            let deadline =
+                                WheelInputClock.deadline
+                                    remoteTimeout
+                                    (Stopwatch.GetTimestamp())
+                                    value.CapturedAt
+                                    observations
+
+                            Protocol.encodeTimedOperatorSample deadline status sequence binding value
                         | ControlCommand.PositioningSample(binding, value) ->
                             let deadline =
-                                WheelInputClock.deadline (Stopwatch.GetTimestamp()) value.CapturedAt observations
+                                WheelInputClock.deadline
+                                    remoteTimeout
+                                    (Stopwatch.GetTimestamp())
+                                    value.CapturedAt
+                                    observations
 
                             Protocol.encodeTimedPositioningSample deadline status sequence binding value
                         | _ -> Protocol.encode status sequence command
@@ -495,11 +550,13 @@ type ControllerRuntime(?diagnosticPath: string) =
                     let timeout =
                         match command with
                         | ControlCommand.Arm
+                        | ControlCommand.OperatorPrepare _
+                        | ControlCommand.OperatorArm _
                         | ControlCommand.NavigationPrepare _
                         | ControlCommand.PositioningPrepare _
                         | ControlCommand.PositioningArm _ -> TimeSpan.FromSeconds 10.
                         | _ when not status.Armed -> TimeSpan.FromSeconds 3.
-                        | _ -> TimeSpan.FromSeconds 1.
+                        | _ -> max (TimeSpan.FromSeconds 1.) (RemoteLinkTimeout.acknowledgementTimeout remoteTimeout)
 
                     let request =
                         { Command = command
@@ -520,7 +577,8 @@ type ControllerRuntime(?diagnosticPath: string) =
 
                     match command with
                     | ControlCommand.Sample _
-                    | ControlCommand.PositioningSample _ -> ()
+                    | ControlCommand.PositioningSample _
+                    | ControlCommand.OperatorSample _ -> ()
                     | _ -> do! request.Completion.Task
 
                     let remaining =
@@ -561,6 +619,9 @@ type ControllerRuntime(?diagnosticPath: string) =
                         input <- InputSnapshot.empty
                         navigation <- NoNavigation
                         positioning <- None
+                        operatorHold <- None
+                        pendingOperator <- None
+                        operatorNeutral <- false
                         pendingPositioning <- None
 
                         parking
@@ -615,6 +676,18 @@ type ControllerRuntime(?diagnosticPath: string) =
                 else
                     Error "Release all keys and focus the controller before arming."
             | _ -> Error "Connect to a fault-free, disarmed robot first.")
+
+    member _.PrepareOperator(binding: HeldPoseBinding) =
+        lock gate (fun () ->
+            match snapshot.Connection, snapshot.Robot with
+            | ConnectionState.Connected, Some robot when
+                operatorSupported && not robot.Armed && robot.Fault.IsNone && not pendingStop
+                ->
+                operatorHold <- Some binding
+                pendingOperator <- Some binding
+                operatorNeutral <- true
+                Ok()
+            | _ -> Error "Matching wheel adapter and stopped, fault-free wheels are required.")
 
     member _.PreparePositioning(binding: PositioningBinding) =
         lock gate (fun () ->
@@ -704,40 +777,44 @@ type ControllerRuntime(?diagnosticPath: string) =
 
     member _.SuspendDriving() = stopWith DrivingInputSuspended
 
-    member _.Connect(endpoint: Uri, ?expectedSimulation: bool) : Result<unit, string> =
-        if endpoint.Scheme <> "ws" || not endpoint.IsLoopback then
-            Error "Use a loopback ws:// endpoint through the SSH tunnel."
-        else
-            let result =
-                lock gate (fun () ->
-                    if active.IsSome then
-                        Error "A connection is already active."
-                    else
-                        let identity = Guid.NewGuid()
-                        let cancellation = new CancellationTokenSource()
-                        let socket = new ClientWebSocket()
-                        socket.Options.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
-                        active <- Some(identity, cancellation, socket)
-                        input <- InputSnapshot.empty
-                        locallyStopped <- true
-                        pendingArm <- false
-                        pendingStop <- false
+    member _.Connect(endpoint: Uri, ?expectedSimulation: bool, ?remoteTimeoutMilliseconds: int) : Result<unit, string> =
+        match RemoteLinkTimeout.create (defaultArg remoteTimeoutMilliseconds 500) with
+        | Error reason -> Error reason
+        | Ok remoteTimeout ->
+            if endpoint.Scheme <> "ws" || not endpoint.IsLoopback then
+                Error "Use a loopback ws:// endpoint through the SSH tunnel."
+            else
+                let result =
+                    lock gate (fun () ->
+                        if active.IsSome then
+                            Error "A connection is already active."
+                        else
+                            let identity = Guid.NewGuid()
+                            let cancellation = new CancellationTokenSource()
+                            let socket = new ClientWebSocket()
+                            socket.Options.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
+                            active <- Some(identity, cancellation, socket)
+                            input <- InputSnapshot.empty
+                            locallyStopped <- true
+                            pendingArm <- false
+                            pendingStop <- false
 
-                        snapshot <-
-                            { RuntimeSnapshot.offline with
-                                Connection = ConnectionState.Connecting }
+                            snapshot <-
+                                { RuntimeSnapshot.offline with
+                                    Connection = ConnectionState.Connecting }
 
-                        let task =
-                            Task.Run(fun () -> run identity socket cancellation endpoint expectedSimulation :> Task)
+                            let task =
+                                Task.Run(fun () ->
+                                    run identity socket cancellation endpoint expectedSimulation remoteTimeout :> Task)
 
-                        worker <- Some task
-                        Ok snapshot)
+                            worker <- Some task
+                            Ok snapshot)
 
-            match result with
-            | Ok value ->
-                publish value
-                Ok()
-            | Error error -> Error error
+                match result with
+                | Ok value ->
+                    publish value
+                    Ok()
+                | Error error -> Error error
 
     member _.DisconnectAsync() =
         task {

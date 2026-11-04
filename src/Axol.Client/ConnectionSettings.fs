@@ -18,6 +18,7 @@ type ConnectionSettings =
       SshPort: int
       LocalPort: int
       RemotePort: int
+      RemoteTimeoutMilliseconds: int
       RememberPassword: bool
       SameSudoPassword: bool
       HostKey: string
@@ -31,6 +32,7 @@ module ConnectionSettings =
           SshPort = 22
           LocalPort = 8766
           RemotePort = 8766
+          RemoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds RemoteLinkTimeout.defaults
           RememberPassword = true
           SameSudoPassword = true
           HostKey = ""
@@ -50,6 +52,8 @@ module ConnectionSettings =
             |> List.exists (fun p -> p < 1 || p > 65535)
         then
             Error "Ports must be between 1 and 65535."
+        elif RemoteLinkTimeout.create settings.RemoteTimeoutMilliseconds |> Result.isError then
+            Error "Remote link timeout must be between 100 and 1,000 ms."
         elif String.IsNullOrEmpty secrets.Password then
             Error "Enter the SSH password in Settings."
         elif not settings.SameSudoPassword && String.IsNullOrEmpty secrets.SudoPassword then
@@ -187,9 +191,20 @@ type SettingsRepository(path: string, vault: ICredentialStore) =
     member _.Load() =
         let settings =
             if File.Exists path then
-                JsonSerializer.Deserialize<ConnectionSettings>(File.ReadAllText path)
-                |> Option.ofObj
-                |> Option.defaultWith (fun () -> failwith "Invalid saved settings.")
+                let json = File.ReadAllText path
+
+                let restored =
+                    JsonSerializer.Deserialize<ConnectionSettings>(json)
+                    |> Option.ofObj
+                    |> Option.defaultWith (fun () -> failwith "Invalid saved settings.")
+
+                use document = JsonDocument.Parse json
+
+                match document.RootElement.TryGetProperty "RemoteTimeoutMilliseconds" with
+                | false, _ ->
+                    { restored with
+                        RemoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds RemoteLinkTimeout.defaults }
+                | _ -> restored
             else
                 ConnectionSettings.defaults
 

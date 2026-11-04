@@ -282,19 +282,27 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(23, first)
+            Assert.Equal(29, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 
             let directory =
                 Path.Combine(fixture.Directory, "home/operator/.local/share/axol-controller")
 
+            Assert.True(File.Exists(Path.Combine(directory, "remote_link.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "tip_height.py")))
             let planner = Path.Combine(directory, "planning_worker.py")
             let original = File.ReadAllBytes planner
             File.WriteAllBytes(planner, original[..31])
             do! connect ()
             Assert.Equal(first + 1, uploads ())
             Assert.Equal<byte>(original, File.ReadAllBytes planner)
+            let operator = Path.Combine(directory, "operator_control.py")
+            let operatorOriginal = File.ReadAllBytes operator
+            File.WriteAllBytes(operator, operatorOriginal[..31])
+            do! connect ()
+            Assert.Equal(first + 2, uploads ())
+            Assert.Equal<byte>(operatorOriginal, File.ReadAllBytes operator)
             Assert.Empty(Directory.GetFiles(directory, ".*.upload-*"))
         }
 

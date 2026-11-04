@@ -46,6 +46,7 @@ type GeometryFailure =
     | LoweredGripper of string * float * float
     | TableIntersection of string
     | FloorIntersection of string
+    | TipHeightBelowFloor of finger: string * height: float * minimum: float
 
 exception MotionGeometryRejected of GeometryFailure
 
@@ -64,14 +65,29 @@ module MotionGeometry =
             $"{name} lowers to {height:F6} m below its {minimum:F6} m starting envelope."
         | TableIntersection name -> $"{name} intersects the confirmed tabletop clearance."
         | FloorIntersection name -> $"{name} intersects the modeled floor clearance."
+        | TipHeightBelowFloor(finger, height, minimum) ->
+            $"Fingertip height: {finger} center {height:F3} m is below the {minimum:F3} m minimum. No movement authorized; a safe recovery is required if the current pose is already below the limit."
 
-    let errorText (error: exn) : string =
+    let rec errorText (error: exn) : string =
         match error with
         | MotionGeometryRejected failure -> describe failure
+        | SurfaceRejected failure -> SurfaceClearance.describe failure
+        | :? AggregateException as aggregate ->
+            aggregate.Flatten().InnerExceptions
+            |> Seq.map errorText
+            |> Seq.distinct
+            |> Seq.truncate 3
+            |> String.concat "; "
         | _ -> error.Message
 
     let private transform (pose: Pose) (p: Vec3) =
         Geometry.add pose.Position (Geometry.rotate pose.Orientation p)
+
+    /// Check both fingers for every jaw opening, without requiring calibration
+    /// or changing the jaws. Their prismatic travel is linear, so its endpoint
+    /// heights bound every intermediate opening at this arm configuration.
+    let checkTipHeight (model: MotionModel) (frames: Map<string, Pose>) : unit =
+        SurfaceClearance.checkFrames model frames
 
     let tipsFromFrames (frames: Map<string, Pose>) : Vec3 list =
         [ for side in [ "left"; "right" ] -> transform frames[side + "_gripper"] (Geometry.v 0. 0. -0.145) ]
@@ -220,6 +236,7 @@ module MotionGeometry =
         (limits: SweepLimits option)
         (table: TableBounds option)
         =
+        checkTipHeight model frames
         collisionAtFrames model frames
         let links = linksFromFrames frames |> List.toArray
 

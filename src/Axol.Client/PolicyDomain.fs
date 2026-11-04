@@ -52,6 +52,36 @@ type PolicyTrial =
       SceneClear: bool
       Message: string }
 
+module PolicyEndpoint =
+    [<Literal>]
+    let defaultUrl = "http://127.0.0.1:8009"
+
+    [<Literal>]
+    let servedModel = "axol-local-v1-iter_000001000"
+
+    /// Migrate only the retired built-in gateway; preserve custom endpoints.
+    let migrate (value: string) : string =
+        let parsed =
+            match Uri.TryCreate(value, UriKind.Absolute) with
+            | true, uri -> Option.ofObj uri
+            | _ -> None
+
+        match parsed with
+        | Some uri when
+            uri.IsLoopback
+            && uri.Scheme = "http"
+            && uri.Port = 8011
+            && uri.AbsolutePath = "/"
+            && uri.Query = ""
+            && uri.Fragment = ""
+            && uri.UserInfo = ""
+            ->
+            let target = UriBuilder(uri)
+            target.Port <- 8009
+            target.Uri.AbsoluteUri.TrimEnd('/')
+        | _ when String.IsNullOrWhiteSpace value -> defaultUrl
+        | _ -> value
+
 module PolicyTrial =
     /// Operator-selected starting estimate: 30 inches above the modeled floor.
     [<Literal>]
@@ -67,12 +97,23 @@ module PolicyTrial =
         { Stage = PolicyDisconnected
           Task =
             "Use the left gripper to pick up the single empty paper cup, lift it 2 cm, and place it upright on the marked target 10 cm away. Keep the right arm parked."
-          Endpoint = "http://127.0.0.1:8011"
+          Endpoint = PolicyEndpoint.defaultUrl
           TableHeight = defaultTableHeight
           TableFootprint = ""
           Repeat = true
           SceneClear = false
           Message = "Initialize policy hold explicitly; cold grippers may open during calibration." }
+
+    let minimumTipHeight (value: PolicyTrial) : Result<float, string> =
+        match
+            Double.TryParse(
+                value.TableHeight,
+                Globalization.NumberStyles.Float,
+                Globalization.CultureInfo.InvariantCulture
+            )
+        with
+        | true, height when Double.IsFinite height && height > -1. && height < 2. -> Ok height
+        | _ -> Error "Enter a finite tabletop estimate between -1 and 2 m in Setup."
 
     let workspace (value: PolicyTrial) =
         let parse (text: string) =

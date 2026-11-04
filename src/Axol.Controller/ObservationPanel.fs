@@ -329,6 +329,11 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
         this.SizeChanged.Add(fun _ -> relayout ())
 
         previewScroll.SizeChanged.Add(fun _ ->
+            let width = max 100. (previewScroll.Bounds.Width - 12.)
+            warning.MaxWidth <- width
+            gripperWarning.MaxWidth <- width
+            legend.MaxWidth <- width
+
             preview.MinHeight <-
                 if TaskWorkspace.hasPreview work then
                     previewScroll.Bounds.Height
@@ -352,6 +357,8 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
             scrubber.Value <- work.PreviewPosition
             scrubber.IsEnabled <- TaskWorkspace.hasPreview work
             play.IsEnabled <- TaskWorkspace.hasPreview work && not work.PreviewPlaying
+
+            execute.IsVisible <- not model.Operator.Supported
 
             execute.IsEnabled <-
                 work.PreviewCompleted
@@ -394,7 +401,18 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                     match work.Preparation.Plan with
                     | Some plan when obj.ReferenceEquals(plan.Links, value.Links) ->
                         "Front +X · arrows: fingers · outline: target"
-                    | _ -> TaskWorkspace.visualizationWarning
+                    | _ ->
+                        match value.SurfaceAudit with
+                        | Some audit ->
+                            let detail =
+                                match audit.FirstStep with
+                                | Some step ->
+                                    let where = if step < 0 then "Input pose" else $"Step {step}"
+                                    $"{where}: {audit.Part} {audit.Height:F4} m; minimum {audit.Minimum:F3} m ({(audit.Height - audit.Minimum) * 1000.:F1} mm clearance). Red outline marks first low pose."
+                                | None -> $"Raw gripper surfaces clear {audit.Minimum:F3} m."
+
+                            detail + "\n" + audit.Status
+                        | None -> TaskWorkspace.visualizationWarning
 
                 gripperWarning.Text <-
                     match work.Preparation.Plan with
@@ -421,8 +439,32 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                         | None -> "\nInput grippers may be assumed open; measurement status is unavailable."
                         | Some true -> ""
 
-                    $"RAW ACTION CHUNK · {chunk.Actions.Length} × 16\nNative joint targets in radians · grippers: 0 closed / 1 open\nObservation: {chunk.ObservationId}"
+                    let boundedGrippers =
+                        chunk.Actions
+                        |> List.exists (fun row -> row[7] < 0. || row[7] > 1. || row[15] < 0. || row[15] > 1.)
+
+                    let commands =
+                        if boundedGrippers then
+                            "\nGripper commands saturate to 0–1; raw values are preserved."
+                        else
+                            ""
+
+                    let jointCommands =
+                        match work.Preview with
+                        | Some plan when plan.JointCorrections > 0 ->
+                            $"\n{plan.JointCorrections} predicted joint values clamped to native limits (up to 10%% of joint range); raw values are preserved."
+                        | _ -> ""
+
+                    let execution =
+                        match work.Preview with
+                        | Some { PredictionExtent = PredictionPrefix(step, _) } ->
+                            $"\nExecution uses a short prefix toward step {step}; this table preserves the full prediction."
+                        | _ -> ""
+
+                    $"RAW ACTION CHUNK · {chunk.Actions.Length} × 16\nNative joint targets in radians · grippers: 0 closed / 1 open\nObservation: {chunk.ObservationId}{commands}"
                     + measurement
+                    + jointCommands
+                    + execution
 
             relayout ()
         finally

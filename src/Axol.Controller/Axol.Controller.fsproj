@@ -4,7 +4,7 @@
   <PropertyGroup><EnableAvaloniaXamlCompilation>false</EnableAvaloniaXamlCompilation></PropertyGroup>
   <ItemGroup><AvaloniaResource Include="Assets/axol.ico" /></ItemGroup>
   <ItemGroup>
-    <Compile Include="ControllerState.fs" /><Compile Include="PreparationState.fs" /><Compile Include="TaskState.fs" /><Compile Include="Notifications.fs" />
+    <Compile Include="ControllerState.fs" /><Compile Include="PreparationState.fs" /><Compile Include="OperatorState.fs" /><Compile Include="TaskState.fs" /><Compile Include="Notifications.fs" />
     <Compile Include="PolicyView.fs" />
     <Compile Include="PosePresentation.fs" /><Compile Include="ArmView.fs" />
     <Compile Include="NavigationView.fs" />

@@ -588,6 +588,10 @@ module ControllerTests =
                 Session = Connected None
                 Arms = ArmsConnected telemetry
                 Secrets = LoginSecrets("private-login-secret", "private-sudo-secret")
+                Workspace =
+                    { TaskWorkspace.empty with
+                        Status = WorkspaceAttention "Task response rejected"
+                        Notice = "Unsupported joint prediction correction policy" }
                 ArmText = "raise left hand 2 inches"
                 ArmProposal =
                     ProposedArmAction(
@@ -612,6 +616,8 @@ module ControllerTests =
             Assert.Contains("Measured", text)
             Assert.Contains(string telemetry.Generation, text)
             Assert.Contains("Planning requested", text)
+            Assert.Contains("Task response rejected", text)
+            Assert.Contains("Task message: Unsupported joint prediction correction policy", text)
             Assert.DoesNotContain("private-login-secret", text)
             Assert.DoesNotContain("private-sudo-secret", text)
         | _ -> failwith "Diagnostics must only copy text"
@@ -729,6 +735,9 @@ module ControllerTests =
             Session = Connected None
             Arms = ArmsConnected(armTelemetry armPhase true)
             ClearWorkspace = true
+            Workspace =
+                { TaskWorkspace.empty with
+                    TableMode = MeasuredTable }
             Policy =
                 { PolicyTrial.empty with
                     Stage = stage
@@ -890,3 +899,36 @@ module ControllerTests =
 
         Assert.Equal(PolicyDisconnected, updated.Policy.Stage)
         Assert.False updated.Policy.SceneClear
+
+    [<Fact>]
+    let ``remote timeout change persists only offline and cannot grant motion`` () =
+        let initial = offlineModel ()
+        let changed, effects = ControllerState.update (RemoteTimeoutChanged 1000) initial
+        Assert.Equal(1000, changed.Settings.RemoteTimeoutMilliseconds)
+
+        Assert.True(
+            effects
+            |> List.exists (function
+                | SavePreferences _ -> true
+                | _ -> false)
+        )
+
+        Assert.False(
+            effects
+            |> List.exists (function
+                | SendArmCommand _
+                | ArmWheels -> true
+                | _ -> false)
+        )
+
+        let online =
+            { changed with
+                Session = Connected None }
+
+        let ignored, effects = ControllerState.update (RemoteTimeoutChanged 250) online
+        Assert.Equal(1000, ignored.Settings.RemoteTimeoutMilliseconds)
+        Assert.Empty effects
+        let invalid, effects = ControllerState.update (RemoteTimeoutChanged 1001) initial
+        Assert.Equal(500, invalid.Settings.RemoteTimeoutMilliseconds)
+        Assert.True(invalid.Error.IsSome)
+        Assert.Empty effects

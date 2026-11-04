@@ -12,6 +12,7 @@ import os
 import re
 import socket
 import struct
+import time
 import numpy as np
 
 MAGIC=b'AXOLMOTION1\n'
@@ -69,12 +70,39 @@ from sdk_collision import sdk_validate_rest
 
 
 
+def _task_prefix(model,source,predictions,plan,native):
+    """Independently bind a stopped short move to the first meaningful model row."""
+    prefix=plan.get('task_prefix')
+    if not isinstance(prefix,dict) or type(prefix.get('version')) is not int or prefix['version']!=1:
+        raise ValueError('Unsupported bounded task prefix')
+    step=prefix.get('step');scale=prefix.get('scale')
+    first=next((i for i,q in enumerate(predictions) if np.max(np.abs(q-source))>1e-6),None)
+    if type(step) is not int or step!=first or type(scale) not in (int,float) or not math.isfinite(scale) or not 0<scale<=1:
+        raise ValueError('Task prefix must use the first meaningful prediction and a bounded scale')
+    from native_actions import validate_native
+    validate_native(model,source.tolist())
+    validate_native(model,predictions[step].tolist())
+    if len(native)!=721 or plan.get('duration')!=6.:
+        raise ValueError('Task prefix exceeds its six-second bound')
+    delta=(predictions[step]-source)*scale
+    u=np.arange(721)/720.
+    blend=u**3*(10.+u*(-15.+6.*u))
+    velocity=30.*u**2*(1.-u)**2/6.
+    acceleration=60.*u*(1.-u)*(1.-2.*u)/36.
+    expected=(source+blend[:,None]*delta,velocity[:,None]*delta,acceleration[:,None]*delta)
+    actual=(native,np.asarray(plan.get('velocity16')),np.asarray(plan.get('acceleration16')))
+    for value,wanted in zip(actual,expected):
+        if value.shape!=wanted.shape or not np.allclose(value,wanted,atol=1e-9,rtol=0.):
+            raise ValueError('Task prefix departed from its original bounded trajectory')
+    return expected[0][-1]
+
+
 def accept_plan(model,solver,request,request_text,profile,plan,context):
     from arm_model import RATE,MAX_VEL,MAX_ACCEL,MAX_TIP_SPEED,vector
     from preparation_geometry import Envelope,normalization_reference,validate_forward_carry,require_carry_policy
     from sdk_collision import sdk_validate
     from preparation_kinematics import validate,validate_measurement_span,all_tips
-    from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table,task_workspace
+    from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table,task_workspace,policy_target,policy_commands,projected_task_target,GRIPPER_TARGET_POLICY,TASK_EXECUTION_POLICY,JOINT_TARGET_POLICY,TASK_OBSERVATION_TIMEOUT,TASK_OBSERVATION_RESERVE
     action=request['action'];kind=action['kind']
     if not isinstance(plan,dict) or plan.get('model_id')!=model.id:
         raise ValueError('App planning model identity mismatch')
@@ -100,12 +128,18 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     preparation=kind in ('preparation_raise','preparation_unfold') or default
     maximum=72001 if preparation else 18001
     path=_rows(plan.get('path'),14,maximum)
+    from tip_height import height_floor, require_binding, check_path, verify_repair
+    require_binding(plan, action)
+    check_path(model, path, height_floor(action))
     if plan.get('rate')!=RATE or abs(float(plan.get('duration',-1))-(len(path)-1)/RATE)>1e-9:
         raise ValueError('App trajectory timing mismatch')
     if np.any(path<model.limits[:,0]-1e-5) or np.any(path>model.limits[:,1]+1e-5):
         raise ValueError('App trajectory exceeds joint bounds')
     velocity=np.diff(path,axis=0)*RATE
-    acceleration=np.diff(np.vstack((np.zeros((1,14)),velocity,np.zeros((1,14)))),axis=0)*RATE
+    # Continuous joins start with the validated previous trajectory's velocity.
+    # Retain the same acceleration bounds at both boundaries and internally.
+    incoming=vector(action['splice']['v'],16)[ARM_SLOTS] if kind=='task_policy' and action.get('splice') is not None else np.zeros(14)
+    acceleration=np.diff(np.vstack((incoming[None,:],velocity,np.zeros((1,14)))),axis=0)*RATE
     tips=all_tips(model,path)
     if abs(velocity).max(initial=0)>MAX_VEL+1e-5 or abs(acceleration).max(initial=0)>MAX_ACCEL+1e-4:
         raise ValueError('App trajectory exceeds joint velocity/acceleration limits')
@@ -128,7 +162,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             if any(value != DEFAULT_POSE_POLICY for value in (action.get('default_pose_policy'),action.get('preparation_binding',{}).get('default_pose_policy'),plan.get('default_pose_policy'),plan.get('preparation_preview',{}).get('default_pose_policy'))):
                 raise ValueError('Matching compact default-pose support required')
             location=action['preparation_binding'].get('location')
-            if location not in ('away_from_table','at_table') or (location=='at_table')!=('workspace' in action):raise ValueError('Confirm the current default-pose workspace')
+            if (location=='unmodeled_scene' and action.get('operator_direct') is not True) or location not in ('away_from_table','at_table','unmodeled_scene') or (location=='at_table')!=('workspace' in action):raise ValueError('Confirm the current default-pose workspace')
             if not np.allclose(goal,default_pose_target(kind),atol=1e-10,rtol=0.):raise ValueError('Default pose target changed')
             minimum=None
             target_bottoms=gripper_bottoms(model,envelope,goal)
@@ -186,11 +220,63 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         if kind=='task_return':
             expected_end=source.copy();expected_end[ARM_SLOTS]=vector(action['target'],14)
         else:
-            predictions=np.asarray([vector(row,16) for row in action['actions']])
-            if predictions.shape!=(32,16):raise ValueError('Invalid original prediction dimensions')
-            if np.max(np.abs(predictions[:,8:15]-source[8:15]))>1e-4 or np.max(np.abs(predictions[:,15]-source[15]))>.001:
+            raw_predictions=np.asarray([vector(row,16) for row in action['actions']])
+            if raw_predictions.shape!=(32,16):raise ValueError('Invalid original prediction dimensions')
+            projection=plan.get('gripper_target_policy')
+            if projection not in (None,GRIPPER_TARGET_POLICY):raise ValueError('Unsupported gripper target policy')
+            if np.any((raw_predictions[:,GRIP_SLOTS]<0)|(raw_predictions[:,GRIP_SLOTS]>1)) and projection!=GRIPPER_TARGET_POLICY:
+                raise ValueError('App must identify bounded gripper command projection')
+            operator_task=kind=='task_policy' and action.get('operator_direct') is True
+            bounded=action.get('task_execution_policy')==TASK_EXECUTION_POLICY and operator_task
+            # Correct only explicitly negotiated model predictions before binding
+            # the selected target. Every motor sample retains strict native limits.
+            # Legacy bounded prefixes may discard finite unused tail rows below.
+            joint_projection=action.get('joint_target_policy')
+            if joint_projection is not None:
+                if not bounded or joint_projection!=JOINT_TARGET_POLICY or plan.get('joint_target_policy')!=JOINT_TARGET_POLICY:
+                    raise ValueError('Matching explicit task joint projection required')
+                predictions=np.asarray([projected_task_target(model,row) for row in action['actions']])
+                corrections=int(np.count_nonzero(predictions[:,ARM_SLOTS]!=raw_predictions[:,ARM_SLOTS]))
+                if type(plan.get('joint_correction_count')) is not int or plan['joint_correction_count']!=corrections:
+                    raise ValueError('App joint correction count does not match original predictions')
+            else:
+                if any(key in plan for key in ('joint_target_policy','joint_correction_count')):
+                    raise ValueError('Unexpected task joint projection metadata')
+                predictions=np.asarray([policy_commands(row) if bounded and 'task_prefix' in plan else policy_target(model,row) for row in action['actions']])
+            predictions=verify_repair(model,predictions,plan,height_floor(action))
+            if operator_task:
+                import uuid
+                uuid.UUID(action.get('operator_token',''))
+            elif np.max(np.abs(predictions[:,8:15]-source[8:15]))>1e-4 or np.max(np.abs(predictions[:,15]-source[15]))>.001:
                 raise ValueError('Prediction must leave the right arm and gripper parked')
-            expected_end=predictions[-1]
+            if action.get('task_execution_policy') is not None and not bounded:
+                raise ValueError('Explicit matching bounded task intent required')
+            continuous=action.get('continuity_version') is not None
+            if continuous and not bounded:raise ValueError('Continuous trajectory requires explicit bounded intent')
+            if bounded:
+                if plan.get('task_execution_policy')!=TASK_EXECUTION_POLICY or (not continuous and (plan.get('fresh_after_hold') is not True or action.get('splice') is not None)):
+                    raise ValueError('Bounded tasks must stop before fresh observations')
+            elif any(key in plan for key in ('task_prefix','task_execution_policy','fresh_after_hold')):
+                raise ValueError('Unexpected bounded task execution metadata')
+            budget=action.get('observation_budget')
+            if budget is not None:
+                if not bounded or not isinstance(budget,dict):raise ValueError('Explicit bounded observation budget required')
+                age=budget.get('age_seconds')
+                if type(budget.get('version')) is not int or budget['version']!=1 or type(age) not in (int,float) or not math.isfinite(age) or not 0<=age<TASK_OBSERVATION_TIMEOUT or type(budget.get('force_prefix')) is not bool:
+                    raise ValueError('Invalid observation execution budget')
+                if plan.get('observation_budget')!=budget:raise ValueError('Observation execution budget binding mismatch')
+                if budget['force_prefix'] and not continuous and 'task_prefix' not in plan:raise ValueError('Stopped prefix required after transport validation')
+                window=6. if 'task_prefix' in plan else min(24.,TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-age)
+                if plan['duration']>window+1e-9:
+                    raise ValueError('Trajectory exceeds the observation planning window')
+            elif 'observation_budget' in plan:raise ValueError('Unexpected observation execution budget')
+            if continuous:
+                if plan.get('fresh_after_hold') is not False:raise ValueError('Continuous handoff metadata required')
+                from continuous_trajectory import accept
+                expected_end=accept(model,source,predictions,action,plan)
+            else:
+                if 'task_trajectory' in plan or 'continuity_version' in plan:raise ValueError('Unexpected continuous trajectory')
+                expected_end=_task_prefix(model,source,predictions,plan,native) if 'task_prefix' in plan else predictions[-1]
         if kind.startswith('task_'):
             from task_trajectory import check_dynamics
             splice=action.get('splice')
@@ -200,6 +286,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             elif plan.get('start_at') is not None:raise ValueError('Unexpected app task join')
             if not np.allclose(native[0],expected_start,atol=1e-10,rtol=0.) or not np.allclose(native[-1],expected_end,atol=1e-10,rtol=0.):
                 raise ValueError('App task changed the requested start or target')
+            if not np.allclose(vector(plan.get('native_start'),16),native[0],atol=1e-10,rtol=0.) or not np.allclose(vector(plan.get('native_target'),16),native[-1],atol=1e-10,rtol=0.):
+                raise ValueError('App task endpoint metadata mismatch')
             if plan.get('observation_id')!=action.get('observation_id'):raise ValueError('App task observation binding mismatch')
             derivatives=[_rows(plan.get(name),16,maximum) for name in ('velocity16','acceleration16')]
             if any(len(rows)!=len(path) for rows in derivatives):raise ValueError('Task derivative length mismatch')
@@ -224,7 +312,12 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     else:
         start,_=model.planning_pose(vector(request['start'],14),'start')
         if not np.array_equal(path[0],start):raise ValueError('App arm plan begins at another pose')
-        for q in path:model.cross_arm_clearance(q)
+        environment=action.get('operator_environment')
+        if environment is not None and (plan.get('operator_environment')!=environment or plan.get('workspace')!=action.get('workspace')):raise ValueError('App arm environment binding mismatch')
+        table=workspace(action['workspace']) if 'workspace' in action else None
+        for q in path:
+            model.cross_arm_clearance(q)
+            if table is not None:check_table(model,q,table)
         goal=path[-1]
         if kind=='joint':
             from arm_model import JOINTS
@@ -250,6 +343,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
 
 
 def plan_on_app(request,simulate=False):
+    began=time.perf_counter()
     from app_motion_model import collision_context,model_bundle
     port=int(os.environ.get('AXOL_APP_PLANNER_PORT','0') or '0')
     token=os.environ.get('AXOL_APP_PLANNER_TOKEN','')
@@ -257,6 +351,7 @@ def plan_on_app(request,simulate=False):
         raise ValueError('Authenticated app-side arm planner is unavailable; reconnect the updated app')
     model,solver,_,_=collision_context(simulate)
     bundle=model_bundle(simulate)
+    model_ready=time.perf_counter()
     context={}
     if request.get("action",{}).get("kind")=="preparation_default_vr":
         from sdk_reset import configured_rest_pose
@@ -283,4 +378,8 @@ def plan_on_app(request,simulate=False):
         result=receive_frame(stream)
     if not isinstance(result,dict) or result.get('ok') is not True:
         raise ValueError(result.get('error','App arm planner failed') if isinstance(result,dict) else 'Invalid app planning response')
-    return accept_plan(model,solver,request,request_text,bundle['profile_id'],result.get('plan'),context)
+    received=time.perf_counter()
+    accepted=accept_plan(model,solver,request,request_text,bundle['profile_id'],result.get('plan'),context)
+    accepted['_planner_timings']=dict(robot_model_seconds=model_ready-began,
+        app_roundtrip_seconds=received-model_ready,robot_validation_seconds=time.perf_counter()-received)
+    return accepted

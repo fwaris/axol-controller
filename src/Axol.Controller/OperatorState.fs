@@ -1,0 +1,576 @@
+namespace Axol.Controller
+
+open System
+open System.Diagnostics
+open System.Text.Json
+open Axol.Client
+
+module OperatorControls =
+    let private command kind payload =
+        let raw = JsonSerializer.Serialize payload
+        use doc = JsonDocument.Parse raw
+
+        let identifier =
+            [ "request_id"; "token"; "operator_token" ]
+            |> List.tryPick (fun name ->
+                match doc.RootElement.TryGetProperty name with
+                | true, value when value.ValueKind = JsonValueKind.String ->
+                    match Guid.TryParse(value.GetString()) with
+                    | true, id -> Some id
+                    | _ -> None
+                | _ -> None)
+            |> Option.defaultValue Guid.Empty
+
+        SendTaskCommand(identifier, "task_operator_" + kind, raw)
+
+    let private modeOf =
+        function
+        | SelectOperatorMode mode -> mode
+        | _ -> ArmsMode
+
+    let private fail reason (model: Model) =
+        { model with
+            Error = Some reason
+            Operator =
+                { model.Operator with
+                    Stage = OperatorProblem reason
+                    Intent = None
+                    Request = None
+                    Notice = reason } },
+        []
+
+    let private lostArmConnection reason (model: Model) =
+        { model with
+            Error = Some reason
+            Operator =
+                { OperatorStateDefaults.empty with
+                    Stage = OperatorProblem reason
+                    Notice = "Arm connection lost · disconnect and reconnect" }
+            Workspace =
+                { model.Workspace with
+                    RobotReady = false } },
+        [ FreezeTaskTransports ]
+
+    let poseActionsAvailable (model: Model) : bool =
+        model.Session.Stage = Ready
+        && model.Workspace.Run.IsNone
+        && model.Operator.Request.IsNone
+        && (match model.Operator.Stage with
+            | OperatorParking _
+            | OperatorPreparing _
+            | OperatorAwaitSupport _
+            | OperatorWaitingNeutral _ -> false
+            | _ -> true)
+        && (model.Arms.Telemetry
+            |> Option.exists (fun arm ->
+                arm.Phase <> MovingArms
+                && arm.Phase <> PlanningArms
+                && arm.Phase <> EnablingArms))
+
+    let private environment (model: Model) =
+        match TaskTableMode.workspace model.Workspace.TableMode model.Policy with
+        | Ok(Some table) ->
+            JsonSerializer.SerializeToElement
+                {| height = table.Height
+                   near = table.Near
+                   far = table.Far
+                   right = table.Right
+                   left = table.Left |}
+        | _ -> JsonSerializer.SerializeToElement(null: obj | null)
+
+    let private park intent (model: Model) =
+        let token = Guid.NewGuid()
+
+        let retryFailure =
+            function
+            | ServiceUnavailable _ -> NotChecked
+            | readiness -> readiness
+
+        let taskStart =
+            match intent with
+            | StartOperatorTask _ -> true
+            | _ -> false
+
+        { model with
+            PosePanel =
+                { model.PosePanel with
+                    IsOpen =
+                        (match intent with
+                         | SelectOperatorMode _ -> false
+                         | _ -> model.PosePanel.IsOpen) }
+            Operator =
+                { model.Operator with
+                    Stage = OperatorParking(modeOf intent)
+                    Token = Some token
+                    Intent = Some intent
+                    Request = None
+                    Notice = "Preparing…" }
+            Workspace =
+                { model.Workspace with
+                    Run = None
+                    MotionReady =
+                        if taskStart then
+                            retryFailure model.Workspace.MotionReady
+                        else
+                            model.Workspace.MotionReady
+                    VerifierReady =
+                        if taskStart then
+                            retryFailure model.Workspace.VerifierReady
+                        else
+                            model.Workspace.VerifierReady
+                    Status = WorkspaceIdle
+                    Page = (if modeOf intent = WheelsMode then ManualPage else TasksPage)
+                    Preparation = Preparation.empty }
+            Error = None },
+        [ CancelTaskRequests; ParkForOperator token ]
+
+    let private pose execute destination (model: Model) =
+        let request = Guid.NewGuid()
+
+        { model with
+            Operator =
+                { model.Operator with
+                    Request = Some request
+                    Notice = if execute then "Planning…" else "Preparing preview…" } },
+        [ command
+              (if execute then "pose" else "preview")
+              {| operator_token = model.Operator.Token |> Option.map string |> Option.defaultValue ""
+                 request_id = string request
+                 destination = destination
+                 minimum_tip_height =
+                  TaskWorkspace.minimumTipHeight model.Workspace model.Policy
+                  |> Result.defaultWith invalidOp
+                 tip_height_version = 2
+                 gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
+                 gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId
+                 table_mode = TaskTableMode.wire model.Workspace.TableMode
+                 workspace = environment model |} ]
+
+    let private performIntent (model: Model) =
+        match model.Operator.Intent with
+        | Some(MoveOperatorPose target) ->
+            pose
+                true
+                ((if target = Axol.Motion.VrReady then
+                      "vr_ready"
+                  else
+                      "table_ready"))
+                model
+        | Some(StartOperatorTask id) when not (model.Workspace.Cards |> List.exists (fun card -> card.Id = id)) ->
+            fail "Task changed before Start. Start the current task again." model
+        | Some(StartOperatorTask id) ->
+            let needsVerifier =
+                model.Workspace.Cards
+                |> List.exists (fun card ->
+                    card.Id = id
+                    && TaskWorkspace.requiresVerifier card.Mode model.Workspace.CompletionMode)
+
+            match model.Workspace.MotionReady, model.Workspace.VerifierReady with
+            | NotChecked, _ when not needsVerifier ->
+                { model with
+                    Workspace =
+                        { model.Workspace with
+                            MotionReady = CheckingService }
+                    Operator =
+                        { model.Operator with
+                            Notice = "Checking motion model…" } },
+                [ ProbeTaskMotion model.Policy.Endpoint ]
+            | ServiceReady, vision when not needsVerifier || vision = ServiceReady ->
+                { model with
+                    Operator = { model.Operator with Intent = None } },
+                [ DispatchWorkspace(StartPreparedTask id) ]
+            | ServiceUnavailable reason, _ -> fail reason model
+            | _, ServiceUnavailable reason when needsVerifier -> fail reason model
+            | NotChecked, _
+            | _, NotChecked when needsVerifier -> model, [ DispatchWorkspace CheckTaskServices ]
+            | NotChecked, _ -> model, [ DispatchWorkspace CheckTaskServices ]
+            | _ -> model, []
+        | Some(FoldOperatorArms true) -> pose true "fold" model
+        | _ ->
+            { model with
+                Operator = { model.Operator with Intent = None } },
+            []
+
+    let update message (model: Model) : Model * WorkspaceEffect list =
+        match message with
+        | OperatorTransportFailed(id, reason) when
+            id = Guid.Empty
+            || model.Operator.Request = Some id
+            || model.Operator.Token = Some id
+            ->
+            fail reason model
+        | OpenOperatorDetails ->
+            { model with
+                Workspace =
+                    { model.Workspace with
+                        Page = SetupPage }
+                PosePanel =
+                    { model.PosePanel with
+                        IsOpen = false
+                        Expanded =
+                            model.PosePanel.Expanded
+                            |> Set.add "SetupAdvanced"
+                            |> Set.add "OperatorDiagnostics" } },
+            []
+        | RequestOperator intent when
+            model.Workspace.TipHeightEnabled
+            && (match intent with
+                | SelectOperatorMode _ -> false
+                | _ -> true)
+            && not model.Workspace.TipHeightSupported
+            ->
+            fail
+                "Gripper surface clearance support requires the matching updated adapter. Reconnect before planning or starting."
+                model
+        | RequestOperator _ when (TaskWorkspace.minimumTipHeight model.Workspace model.Policy |> Result.isError) ->
+            fail "Enter a valid tabletop estimate in Setup." model
+        | RequestOperator _ when model.Session.Stage = Ready && model.Arms.Telemetry.IsNone ->
+            let reason =
+                match model.Arms with
+                | ArmsOffline reason -> reason
+                | _ -> "Waiting for the arm connection. Reconnect if arm feedback does not return."
+
+            lostArmConnection reason model
+        | RequestOperator(PreviewOperatorPose _) when model.Session.Stage <> Ready ->
+            fail "Connect to preview a pose." model
+        | RequestOperator(PreviewOperatorPose target) ->
+            pose
+                false
+                ((if target = Axol.Motion.VrReady then
+                      "vr_ready"
+                  else
+                      "table_ready"))
+                model
+        | RequestOperator(FoldOperatorArms false) -> pose false "fold" model
+        | RequestOperator(SelectOperatorMode mode) when model.Session.Stage <> Ready ->
+            { model with
+                Workspace =
+                    { model.Workspace with
+                        Page = (if mode = WheelsMode then ManualPage else TasksPage) } },
+            []
+        | RequestOperator intent when model.Session.Stage = Ready ->
+            if model.Operator.Supported then
+                park intent model
+            else
+                { model with
+                    Operator =
+                        { model.Operator with
+                            Stage = OperatorAwaitSupport(modeOf intent)
+                            Intent = Some intent
+                            Notice = "Checking adapter support…" } },
+                []
+        | RequestOperator _ -> fail "Connect to Axol first." model
+        | OperatorRetry when not model.Operator.Supported -> fail "Reconnect the matching app and adapter." model
+        | OperatorRetry ->
+            match model.Operator.Intent with
+            | Some intent -> park intent model
+            | _ -> model, []
+        | OperatorParked(token, result) when model.Operator.Token = Some token ->
+            match result, model.Operator.Intent with
+            | Error reason, _ -> fail reason model
+            | Ok _, Some intent ->
+                let mode = modeOf intent
+
+                { model with
+                    Operator =
+                        { model.Operator with
+                            Stage = OperatorPreparing mode
+                            Notice = "Preparing…" } },
+                [ command
+                      "prepare"
+                      {| token = string token
+                         mode = (if mode = ArmsMode then "arms" else "wheels")
+                         minimum_tip_height =
+                          TaskWorkspace.minimumTipHeight model.Workspace model.Policy
+                          |> Result.defaultWith invalidOp
+                         tip_height_version = 2
+                         gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
+                         gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId
+                         initialize_grippers =
+                          (match intent with
+                           | StartOperatorTask _ -> true
+                           | _ -> false) |} ]
+            | _ -> model, []
+        | OperatorBasePrepared(token, Error reason) when model.Operator.Token = Some token -> fail reason model
+        | SaveOperatorTable -> model, [ command "table" {| workspace = environment model |} ]
+        | OperatorWire raw ->
+            try
+                use document = JsonDocument.Parse raw
+                let root = document.RootElement
+
+                let text name =
+                    (root.GetProperty(name: string).GetString()
+                     |> Option.ofObj
+                     |> Option.defaultValue "")
+
+                let token =
+                    match root.TryGetProperty "token" with
+                    | true, value ->
+                        value.GetString()
+                        |> Option.ofObj
+                        |> Option.bind (fun v ->
+                            match Guid.TryParse v with
+                            | true, id -> Some id
+                            | _ -> None)
+                    | _ -> None
+
+                let stage = text "stage"
+
+                if stage = "pose_preview" then
+                    let request = Guid.Parse(text "request_id")
+
+                    if model.Operator.Request <> Some request then
+                        model, []
+                    else
+                        let wire =
+                            JsonSerializer.Serialize
+                                {| kind = "task_preparation"
+                                   supported = true
+                                   stage = "review_default"
+                                   carry_available = false
+                                   message = "Preview ready"
+                                   carry_policy = "forward_fold_v1"
+                                   default_pose_policy = Axol.Motion.DefaultPose.policy
+                                   plan = root.GetProperty "preview" |}
+
+                        match Preparation.decode wire with
+                        | Error reason -> fail reason model
+                        | Ok reply ->
+                            match reply.Plan with
+                            | None -> fail "No pose preview returned." model
+                            | Some plan ->
+                                let moving = root.GetProperty("execute").GetBoolean()
+
+                                let adjustment =
+                                    match root.GetProperty("preview").TryGetProperty "surface_adjustment" with
+                                    | true, value ->
+                                        let lift = value.GetProperty("maximum_lift_m").GetDouble() * 1000.
+                                        $" · upward detour ≤ {lift:F1} mm"
+                                    | _ -> ""
+
+                                { model with
+                                    Operator =
+                                        { model.Operator with
+                                            Request = None
+                                            Intent = None
+                                            Notice = (if moving then "Moving…" else "Preview ready") + adjustment }
+                                    Workspace =
+                                        { model.Workspace with
+                                            Preparation =
+                                                { model.Workspace.Preparation with
+                                                    Plan = Some plan
+                                                    Stage = PreparationIdle }
+                                            Visualization =
+                                                VisualizationReady
+                                                    { Generation =
+                                                        model.Arms.Telemetry
+                                                        |> Option.map _.Generation
+                                                        |> Option.defaultValue Guid.Empty
+                                                      ModelId = plan.ModelId
+                                                      Duration = plan.Duration
+                                                      Links = plan.Links
+                                                      GrippersMeasured = true
+                                                      SurfaceAudit = None
+                                                      CorrectedLinks = [] }
+                                            ShowSimulation = true } },
+                                []
+                elif stage = "pose_complete" && token = model.Operator.Token then
+                    { model with
+                        Operator =
+                            { model.Operator with
+                                Request = None
+                                Intent = None
+                                Notice = "Holding" } },
+                    []
+                elif stage = "table_saved" then
+                    { model with
+                        Operator =
+                            { model.Operator with
+                                Notice = "Table saved for the current parked frame." } },
+                    []
+                elif token <> model.Operator.Token then
+                    model, []
+                elif stage = "failed" then
+                    let model =
+                        match root.TryGetProperty "diagnostics" with
+                        | true, entries when entries.ValueKind = JsonValueKind.Array && entries.GetArrayLength() <= 32 ->
+                            { model with
+                                Workspace =
+                                    { model.Workspace with
+                                        TaskDiagnostics =
+                                            entries.EnumerateArray() |> Seq.map _.GetRawText() |> Seq.toList } }
+                        | _ -> model
+
+                    fail (text "reason") model
+                elif
+                    stage = "ready"
+                    && model.Operator.Stage
+                       <> OperatorPreparing(if text "mode" = "wheels" then WheelsMode else ArmsMode)
+                then
+                    // Only the outstanding prepare may consume this receipt. A
+                    // duplicate must not replace an already-dispatched pose.
+                    model, []
+                elif stage = "ready" then
+                    let mode = if text "mode" = "wheels" then WheelsMode else ArmsMode
+                    let initialized = root.GetProperty("grippers_initialized").GetBoolean()
+
+                    if mode = WheelsMode then
+                        let b = root.GetProperty "binding"
+
+                        let str name =
+                            b.GetProperty(name: string).GetString()
+                            |> Option.ofObj
+                            |> Option.defaultValue ""
+
+                        let binding =
+                            { Token = Guid.Parse(str "token")
+                              ArmGeneration = Guid.Parse(str "arm_generation")
+                              ArmEpoch = b.GetProperty("arm_epoch").GetInt64()
+                              ModelId = str "model_id"
+                              PoseDigest = str "pose_digest" }
+
+                        { model with
+                            Operator =
+                                { model.Operator with
+                                    Stage = OperatorWaitingNeutral binding
+                                    Intent = None
+                                    GrippersInitialized = initialized
+                                    Notice = "Release keys to enable driving." } },
+                        [ PrepareOperatorBase binding ]
+                    else
+                        performIntent
+                            { model with
+                                Operator =
+                                    { model.Operator with
+                                        Stage = OperatorReady ArmsMode
+                                        GrippersInitialized = initialized
+                                        Notice = "Holding" } }
+                else
+                    model, []
+            with error ->
+                fail ("Operator response: " + error.Message) model
+        | _ -> model, []
+
+    let synchronize message (model: Model) : Model * WorkspaceEffect list =
+        match message, model.Operator.Stage with
+        | Work(TaskCompletionModeChanged _), _ when model.Workspace.Run.IsSome -> model, []
+        | (PolicyEndpointChanged _ | Work(VerifierUrlChanged _ | VerifierModelChanged _ | TaskCompletionModeChanged _)),
+          _ when
+            model.Workspace.Run.IsSome
+            || (match model.Operator.Intent with
+                | Some(StartOperatorTask _) -> true
+                | _ -> false)
+            ->
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorInactive
+                        Token = None
+                        Intent = None
+                        Request = None
+                        Notice = "Model settings changed · Start again" } },
+            [ CancelTaskRequests; FreezeTaskTransports ]
+        | (ArmsChanged(ArmsOffline reason) | ControlsSampled(_, ArmsOffline reason)), _ when
+            model.Session.Stage = Ready
+            && (model.Operator.Supported
+                || model.Operator.Token.IsSome
+                || model.Operator.Request.IsSome)
+            ->
+            lostArmConnection reason model
+        | Work(TaskCardModeChanged(id, _)), _ when model.Operator.Intent = Some(StartOperatorTask id) ->
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorInactive
+                        Token = None
+                        Intent = None
+                        Request = None
+                        Notice = "Task mode changed · Start again" } },
+            [ FreezeTaskTransports ]
+        | (Work(TaskTableModeChanged _ | TipHeightEnabledChanged _) | PolicyTableHeightChanged _ | PolicyTableFootprintChanged _),
+          _ when
+            model.Operator.Supported
+            && (model.Operator.Token.IsSome
+                || model.Operator.Request.IsSome
+                || model.Workspace.Run.IsSome)
+            ->
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorInactive
+                        Token = None
+                        Intent = None
+                        Request = None
+                        Notice = "Settings changed · holding" } },
+            [ FreezeTaskTransports ]
+
+        | SessionChanged session, _ when session.Stage <> Ready ->
+            { model with
+                Operator = OperatorStateDefaults.empty },
+            []
+        | (Disconnect | SelectRobotMode _ | ControlStopObserved WindowClosing), _ ->
+            { model with
+                Operator = OperatorStateDefaults.empty },
+            []
+        | (Stop | Work FreezeRobot | ControlStopObserved KeyboardStop), _ ->
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorInactive
+                        Token = None
+                        Intent = None
+                        Request = None
+                        Notice = "Holding · select a mode to reactivate" } },
+            []
+        | ControlStopObserved(WindowDeactivated | TextEntryFocused),
+          (OperatorReady WheelsMode | OperatorWaitingNeutral _) ->
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorInactive
+                        Token = None
+                        Intent = None
+                        Notice = "Wheels stopped · select Wheels to reactivate" } },
+            [ FreezeTaskTransports ]
+        | _, OperatorAwaitSupport _ when model.Operator.Supported ->
+            match model.Operator.Intent with
+            | Some intent -> park intent model
+            | _ -> model, []
+        | _, OperatorAwaitSupport _ when model.Workspace.RobotReady ->
+            fail "Reconnect the updated app and adapter for Arms / Wheels support." model
+        | _, OperatorWaitingNeutral binding ->
+            match model.Runtime.Robot, model.Arms.Telemetry with
+            | Some robot, Some arm when robot.Armed && arm.Phase = OperatorWheelHold && binding.ArmEpoch = arm.Epoch ->
+                { model with
+                    Operator =
+                        { model.Operator with
+                            Stage = OperatorReady WheelsMode
+                            Notice = "Wheels ready · Shift + direction to drive" } },
+                []
+            | _ -> model, []
+        | _, OperatorReady ArmsMode when
+            model.Operator.Notice = "Moving…"
+            && (model.Arms.Telemetry
+                |> Option.exists (fun arm -> arm.Phase = HoldingArms && arm.Plan.IsNone))
+            ->
+            let reason = model.Arms.Telemetry.Value.Reason
+            let reached = reason.StartsWith("Target reached", StringComparison.Ordinal)
+
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = (if reached then OperatorReady ArmsMode else OperatorInactive)
+                        Token = (if reached then model.Operator.Token else None)
+                        Notice = (if reached then "Holding" else "Stopped: " + reason) } },
+            []
+        | _, OperatorReady ArmsMode when model.Operator.Intent.IsSome && model.Operator.Request.IsNone ->
+            performIntent model
+        | _, OperatorReady WheelsMode when model.Runtime.Robot |> Option.exists (fun r -> not r.Armed) ->
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorInactive
+                        Token = None
+                        Notice = "Wheels stopped · select Wheels to reactivate" } },
+            []
+        | _, _ -> model, []

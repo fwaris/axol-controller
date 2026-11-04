@@ -9,29 +9,48 @@ from dataclasses import replace
 import math
 import uuid
 import numpy as np
-from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace
+from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace, TASK_EXECUTION_POLICY, JOINT_TARGET_POLICY, TASK_OBSERVATION_TIMEOUT, TASK_OBSERVATION_RESERVE
 from task_trajectory import sample, braking_samples, STOP_TIME
+from tip_height import height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
 
 class TaskExecutor:
     def __init__(self, owner):
         self.owner=owner
         self.run=None
         self.pending=None
+        self.latest_prediction=None
+        self.active_observation=None
+        self.pending_observation=None
+        self.deliveries=deque()
+        self.trace=deque(maxlen=256)
+        self.validation_task=None
         self.observation=None
         self.review_started=None
         self.reviewed=False
-        self.pose_history=deque(maxlen=240)
-        # Read-only image transfer can outlast an execution frame's 500 ms
-        # deadline. Retain bounded history separately; execution stays unchanged.
-        self.visualization_pose_history=deque(maxlen=2400)
+        # Bounded capture-time history for native image transfers and previews.
+        # This is not an execution feedback deadline; local guards stay unchanged.
+        self.pose_history=deque(maxlen=2400)
         self.planning_latency=1.
         self.last_camera_check=0.
         self.braking=False
         self.visualization=None
         self.visualization_job=None
 
+    def continuous(self):
+        return bool(self.run and self.run.get('continuity_version')==1)
+
+    def diagnostic(self,kind,**values):
+        self.trace.append(dict(at=self.owner.clock(),kind=kind,**values))
+
     def event(self, kind, **values):
-        self.owner.policy_delivery=dict(kind="task_"+kind,run_id=(self.run or {}).get("id"),**values)
+        value=dict(kind="task_"+kind,run_id=(self.run or {}).get("id"),**values)
+        if self.continuous():
+            if len(self.deliveries)>=32:raise ValueError('Continuous task event backlog exceeded')
+            self.deliveries.append(value)
+        else:self.owner.policy_delivery=value
+
+    def delivery(self):
+        return self.deliveries.popleft() if self.deliveries else None
 
     def cancel_visualization(self):
         self.visualization=None
@@ -43,6 +62,8 @@ class TaskExecutor:
         self.cancel_visualization()
         self.run=None; self.pending=None; self.observation=None; self.review_started=None;self.reviewed=False
         self.braking=False
+        self.latest_prediction=None;self.active_observation=None;self.pending_observation=None
+        self.deliveries.clear()
         operation=self.owner.operation
         try: current=asyncio.current_task()
         except RuntimeError: current=None
@@ -53,7 +74,6 @@ class TaskExecutor:
         c=self.owner
         sample=(c.state.seen,native(np.asarray(c.state.measured),c.backend.grippers).copy())
         self.pose_history.append(sample)
-        self.visualization_pose_history.append(sample)
 
     def require_ready(self):
         c=self.owner
@@ -76,13 +96,14 @@ class TaskExecutor:
             return
         age=message.get("age_ms")
         fresh=type(age) in (int,float) and math.isfinite(age) and 0<=age<=100 and message.get("can_move") is True
-        if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_pulse":
             self.check_identity(message)
             if not fresh: raise ValueError("Task application heartbeat expired")
+            if not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
             return
+        if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,continuous=True,return_to_start=True,model_led_workspace=True)
+            self.event("capabilities",version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -91,25 +112,46 @@ class TaskExecutor:
                 raise ValueError("Initialize policy and grippers explicitly before tasks")
             if c.state.phase not in ("holding","ready"):
                 raise ValueError("Freeze and wait for holding before starting a task")
-            table_mode,table=task_workspace(message,kind)
+            intent=message.get('execution_intent') or None
+            continuity=message.get('continuity_version')
+            if continuity is not None and (type(continuity) is not int or continuity!=1 or intent!='continuous'):
+                raise ValueError('Matching explicit continuous stitching support required')
+            if intent is not None:
+                if intent not in ('one_chunk','continuous') or kind!='task_begin':raise ValueError('Unsupported operator execution intent')
+                c.operator.require(message)
+                if message.get('joint_target_policy')!=JOINT_TARGET_POLICY:
+                    raise ValueError('Matching 10% joint projection support required; reconnect the updated app')
+                if message.get('task_execution_policy')!=TASK_EXECUTION_POLICY:
+                    raise ValueError('Matching bounded task prefix support required; reconnect the updated app')
+                table=c.operator.environment(message)
+                table_mode=message['table_mode']
+            else:table_mode,table=task_workspace(message,kind)
+            floor=height_floor(message)
+            check_rows(c.backend.model,[c.state.measured],floor)
             run_id=str(uuid.UUID(message["run_id"]))
             limit=message.get("max_seconds",120)
             if type(limit) not in (float,int) or not math.isfinite(limit) or not 1<=limit<=600:
                 raise ValueError("Task time limit must be 1–600 seconds")
             mode=message.get("mode","reviewed")
             if mode not in ("reviewed","continuous"): raise ValueError("Unsupported task mode")
+            if intent is not None and (intent=='continuous')!=(mode=='continuous'):
+                raise ValueError('Task mode does not match its explicit execution intent')
             if kind=="task_return" and (message.get("model_id")!=c.backend.model.id
                 or message.get("simulation") is not c.backend.simulation):
                 raise ValueError("Saved start pose identity mismatch")
             if not fresh: raise ValueError("Explicit task start requires fresh application authority")
             c.stop("New explicit task authority; previous motion discarded")
+            if intent is not None:
+                c.operator.token=message['operator_token'];c.operator.mode='arms'
             c.remote_authority.begin(message)
             c.state=replace(c.state,last_authority=now)
-            self.run=dict(id=run_id,deadline=now+limit,mode=mode,table_mode=table_mode,workspace=table,
-                          task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True)
+            self.run=dict(id=run_id,deadline=now+limit,mode=mode,table_mode=table_mode,workspace=table,execution_intent=intent,operator_token=message.get("operator_token"),
+                          task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True,continuity_version=continuity)
+            bind_height(self.run,message)
             if kind=="task_return":
                 action=dict(kind="task_return",run_id=run_id,state=native(np.asarray(c.state.measured),c.backend.grippers).tolist(),
                             target=message["target"],workspace=table)
+                bind_height(action,self.run)
                 c.state=replace(c.state,phase="planning",reason="Planning return to saved start")
                 c.operation=asyncio.create_task(self.plan(action))
                 self.event("begun")
@@ -118,17 +160,15 @@ class TaskExecutor:
         self.check_identity(message)
         if kind=="task_observe":
             if self.braking: raise ValueError("Wait for controlled hold")
+            if self.run.get('execution_intent') and not self.continuous() and c.state.phase=='moving':
+                raise ValueError('Wait for task hold before capturing fresh observations')
             cameras=message["cameras"]
-            c.check_policy_cameras(cameras)
+            await c.read_state()
+            times=c.task_snapshot_times(cameras)
             sources={camera["slot"]:camera["source_id"] for camera in cameras}
             previous=self.run.get("camera_sources")
             if previous is not None and previous!=sources: raise ValueError("Camera source changed during the run")
             self.run["camera_sources"]=sources
-            await c.read_state()
-            times=[]
-            for camera in cameras:
-                health=c.interlock.read_snapshot(".camera-"+camera["slot"])
-                times.append(next(x["seen"] for x in health["history"] if x["sequence"]==camera["sequence"]))
             seen=sum(times)/len(times)
             if max(times)-min(times)>.15: raise ValueError("Policy views are not synchronized within 150 ms")
             history=list(self.pose_history)
@@ -144,17 +184,33 @@ class TaskExecutor:
                 if abs(nearest[0]-seen)>.05: raise ValueError("Camera/pose timestamp mismatch")
                 state=nearest[1]
             self.observation=dict(id=str(uuid.uuid4()),seen=seen,state=state.tolist(),cameras=cameras,
-                generation=c.state.generation,model_id=c.backend.model.id)
+                generation=c.state.generation,model_id=c.backend.model.id,
+                transfer_age_ms=(c.clock()-min(times))*1000)
+            self.diagnostic("observation",observation_id=self.observation["id"],age_ms=(now-seen)*1000)
             self.event("observation",observation=self.observation)
         elif kind=="task_predict":
             obs=self.observation
             if not obs or obs.get("consumed") or message.get("observation_id")!=obs["id"] or now-obs["seen"]>30:
                 raise ValueError("Expired or superseded task observation")
             c.check_policy_cameras(obs["cameras"],compare_sequence=False)
-            if c.operation is not None and not c.operation.done():
+            if c.operation is not None and not c.operation.done() and not self.continuous():
                 raise ValueError("Only one task validation may be in flight")
             action=dict(kind="task_policy",run_id=self.run["id"],state=obs["state"],actions=message["actions"],
                         observation_id=obs["id"],workspace=self.run["workspace"],table_mode=self.run["table_mode"],supervised=True,latency_budget=message["latency_budget"]+self.planning_latency)
+            bind_height(action,self.run)
+            if self.run.get('execution_intent'):
+                action['latency_budget']=min(12.,action['latency_budget'])
+                action.pop('supervised',None)
+                action.update(operator_direct=True,operator_token=self.run['operator_token'],task_execution_policy=TASK_EXECUTION_POLICY,joint_target_policy=JOINT_TARGET_POLICY)
+                if self.continuous():
+                    action['continuity_version']=1
+                    self.latest_prediction=(action,obs)
+                    obs['consumed']=True
+                    self.diagnostic('prediction_received',observation_id=obs['id'],inference_seconds=message.get('inference_seconds'),observation_age_ms=(now-obs['seen'])*1000)
+                    self.event('prediction_received',observation_id=obs['id'])
+                    self.schedule_continuous()
+                    return
+                if c.state.phase=='moving':raise ValueError('Wait for task hold before capturing the next prediction')
             if c.state.phase=="moving":
                 if self.run["mode"]!="continuous" or self.pending:
                     raise ValueError("Only one continuous replacement is allowed")
@@ -224,7 +280,7 @@ class TaskExecutor:
             seen=sum(times)/len(times)
             if max(times)-min(times)>.15:
                 raise ValueError("Visualization views are not synchronized within 150 ms")
-            history=list(self.visualization_pose_history)
+            history=list(self.pose_history)
             before=[x for x in history if x[0]<=seen]
             after=[x for x in history if x[0]>=seen]
             if before and after:
@@ -238,6 +294,7 @@ class TaskExecutor:
                 state=nearest[1]
             obs=dict(id=str(uuid.uuid4()),seen=seen,state=state.tolist(),cameras=cameras,
                      generation=c.state.generation,model_id=c.backend.model.id)
+            bind_height(obs,message)
             self.visualization=dict(request_id=request_id,epoch=c.state.epoch,observation=obs,
                                     grippers_measured=c.backend.simulation or c.policy_initialized)
             c.policy_delivery=dict(kind="task_visualization_observation",request_id=request_id,observation=obs)
@@ -254,7 +311,7 @@ class TaskExecutor:
     async def render_visualization(self,current,actions):
         c=self.owner;obs=current["observation"]
         try:
-            action=dict(kind="task_visualization",state=obs["state"],actions=actions)
+            action=bind_height(dict(kind="task_visualization",state=obs["state"],actions=actions),obs)
             result=await c.planning_session.request(dict(start=obs["state"],action=action))
             if self.visualization is not current or c.state.epoch!=current["epoch"]: return
             self.require_visualization()
@@ -282,6 +339,7 @@ class TaskExecutor:
 
 
     def feedback(self):
+        self.schedule_continuous()
         c=self.owner
         now=c.clock()
         if self.run is None or now-getattr(self,"feedback_at",0)<.1: return None
@@ -292,68 +350,207 @@ class TaskExecutor:
         links=[frames[f"{side}_{name}"][:3,3].tolist() for side in ("left","right")
                for name in ("s2","s3","e1","e2","w0","w1","w2","gripper")]
         links=links[:8]+[tips[0].tolist()]+links[8:]+[tips[1].tolist()]
-        return dict(kind="task_feedback",run_id=self.run["id"],links=links,
+        return dict(kind="task_feedback",run_id=self.run["id"],links=links,diagnostics=list(self.trace)[-24:],
                     state=native(q,c.backend.grippers).tolist())
+
+    def schedule_continuous(self):
+        c=self.owner
+        if not self.continuous() or self.braking or self.pending is not None or self.latest_prediction is None:return
+        if self.validation_task is not None and not self.validation_task.done():return
+        if c.operation is not None and not c.operation.done():return
+        if c.state.phase == 'moving':
+            delay=max(.75,self.planning_latency*1.5+.25)
+            if c.clock()+delay+STOP_TIME>=c.state.started+c.state.plan['duration']:
+                parent=c.state.plan['id']
+                if getattr(self,'deferred_parent',None)!=parent:
+                    self.deferred_parent=parent
+                    self.diagnostic('handoff_deferred',parent_plan_id=parent,planning_seconds=self.planning_latency)
+                return
+        action,observed=self.latest_prediction;self.latest_prediction=None
+        self.validation_task=asyncio.create_task(self.plan_continuous(action,observed))
+        c.operation=self.validation_task
+
+    async def plan_continuous(self,action,observed):
+        c=self.owner;run_id=action['run_id'];epoch=c.state.epoch;began=c.clock()
+        parent=None
+        try:
+            self.require_ready()
+            if c.operator.mode!='arms' or c.operator.token!=self.run.get('operator_token'):raise ValueError('Continuous operator binding changed')
+            if c.remote_authority.expired(c.state.last_authority):raise ValueError('Application movement authority expired')
+            now=c.clock();age=now-observed['seen']
+            if age<0 or age>=TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-2.:raise ValueError('Prediction no longer has enough observation lifetime')
+            requested=dict(action,observation_budget=dict(version=1,age_seconds=age,force_prefix=False))
+            if c.state.phase=='moving':
+                parent=c.state.plan
+                delay=max(.75,self.planning_latency*1.5+.25)
+                handoff=now+delay
+                if handoff+STOP_TIME>=c.state.started+parent['duration']:
+                    raise ValueError('Next prediction missed the validated handoff horizon')
+                q,v,a=sample(parent,handoff-c.state.started)
+                requested['splice']=dict(q=q.tolist(),v=v.tolist(),a=a.tolist(),start_at=handoff,
+                    parent_plan_id=parent['id'],handoff_delay=delay,elapsed=handoff-observed['seen'])
+            else:
+                c.check_policy_pose(native(np.asarray(c.state.measured),c.backend.grippers),observed['state'])
+            self.diagnostic('validation_started',observation_id=observed['id'],parent_plan_id=parent['id'] if parent else None)
+            self.event('validating',observation_id=observed['id'])
+            result=await c.planning_session.request(dict(start=list(c.state.measured),action=requested))
+            if not self.run or self.run['id']!=run_id or c.state.epoch!=epoch:return
+            self.planning_latency=max(.05,c.clock()-began)
+            if not result['ok']:raise ValueError(result['error'])
+            self.require_ready()
+            if c.operator.mode!='arms' or c.operator.token!=self.run.get('operator_token'):raise ValueError('Continuous operator binding changed')
+            if c.remote_authority.expired(c.state.last_authority):raise ValueError('Application movement authority expired')
+            plan=dict(result['plan'],id=str(uuid.uuid4()),epoch=epoch)
+            if plan.get('continuity_version')!=1 or plan.get('observation_budget')!=requested['observation_budget'] or plan.get('model_id')!=c.backend.model.id or plan.get('run_id')!=run_id or plan.get('observation_id')!=observed['id']:
+                raise ValueError('Continuous plan identity or observation budget mismatch')
+            require_binding(plan,self.run)
+            if plan.get('geometry_prefix'):
+                self.diagnostic('geometry_prefix',observation_id=observed['id'],**plan['geometry_prefix'])
+            if plan.get('table_mode')!=self.run['table_mode'] or plan.get('workspace')!=self.run['workspace']:
+                raise ValueError('Continuous environment binding mismatch')
+            wait=max(0.,(plan.get('start_at') or c.clock())-c.clock())
+            if c.clock()-observed['seen']+wait+plan['duration']+TASK_OBSERVATION_RESERVE>30.:
+                raise ValueError('Continuous prefix no longer fits observation lifetime')
+            if parent is not None:
+                if c.state.phase!='moving' or c.state.plan is not parent or c.clock()>=plan['start_at']:
+                    raise ValueError('Continuous parent changed or handoff deadline missed')
+                if plan.get('task_trajectory',{}).get('parent_plan_id')!=parent['id']:
+                    raise ValueError('Continuous parent binding mismatch')
+                self.pending=plan;self.pending_observation=observed
+            else:
+                if c.state.phase=='moving':raise ValueError('Stationary start changed during validation')
+                self.active_observation=observed
+                c.state=replace(c.state,phase='ready',plan=plan,reason='Continuous trajectory ready')
+                self.start(plan,None)
+            self.diagnostic('validated',plan_id=plan['id'],seconds=c.clock()-began,worker_seconds=result.get('worker_seconds'),wire_decode_seconds=result.get('wire_decode_seconds'),stages=result.get('timings'))
+            self.event('planned',plan=self.public_plan(plan),automatic=True)
+        except asyncio.CancelledError:raise
+        except Exception as error:
+            if self.run and self.run['id']==run_id and c.state.epoch==epoch:
+                self.diagnostic('candidate_rejected',reason=str(error))
+                self.event('candidate_rejected',reason=str(error),observation_id=observed['id'])
+        finally:
+            # Defer admission until the task has actually completed; never cancel
+            # a useful validation merely because a fresher prediction arrived.
+            asyncio.get_running_loop().call_soon(self.schedule_continuous)
 
     def public_plan(self,plan):
         # The renderer needs 10 Hz FK and joints, not the 120 Hz motor buffer.
-        return {**{k:v for k,v in plan.items() if k not in ("path","path16","velocity16","acceleration16")},
-                "preview16":plan["path16"][::12]+([] if (len(plan["path16"])-1)%12==0 else [plan["path16"][-1]])}
+        rows=np.asarray(plan['path16'])
+        preview=rows[::12].tolist()
+        if (len(rows)-1)%12:
+            preview.append(rows[-1].tolist())
+        return {**{k:v for k,v in plan.items() if k not in ('path','path16','velocity16','acceleration16','task_trajectory','surface_repair')},
+                'preview16':preview}
+
+
+    def observation_remaining(self):
+        return TASK_OBSERVATION_TIMEOUT-(self.owner.clock()-self.observation['seen']) if self.observation else 0.
+
+    def refresh_observation(self):
+        """Retry one capture while holding, under the original still-live task intent."""
+        c=self.owner
+        self.require_ready()
+        if c.clock()>self.run['deadline']:raise ValueError('Task time limit reached')
+        if c.remote_authority.expired(c.state.last_authority):raise ValueError('Application movement authority expired')
+        if c.operator.mode!='arms' or c.operator.token!=self.run.get('operator_token'):
+            raise ValueError('Operator mode changed; Start again for fresh views')
+        if c.state.phase=='moving':raise ValueError('Wait for task hold before refreshing views')
+        if self.run.get('observation_refreshes',0)>=1:
+            raise ValueError('Fresh views could not be validated in time; holding. Start again for fresh views')
+        observation_id=self.observation['id']
+        self.run['observation_refreshes']=self.run.get('observation_refreshes',0)+1
+        self.pending=None;self.observation=None;self.reviewed=False;self.review_started=None
+        c.state=replace(c.state,phase='holding',plan=None,reason='Holding for fresh task observations')
+        self.event('observation_required',observation_id=observation_id)
 
     async def plan(self,action):
-        c=self.owner;run_id=action["run_id"];epoch=c.state.epoch;began=c.clock()
+        c=self.owner;run_id=action['run_id'];epoch=c.state.epoch;began=c.clock()
+        observed=self.observation
+        direct=bool(self.run and self.run.get('execution_intent'))
         try:
-            result=await c.planning_session.request(dict(start=list(c.state.measured),action=action))
-            if not self.run or self.run["id"]!=run_id or c.state.epoch!=epoch: return
-            if not result["ok"]: raise ValueError(result["error"])
-            self.planning_latency=max(.05,c.clock()-began)
-            self.require_ready()
-            plan=dict(result["plan"],id=str(uuid.uuid4()),epoch=epoch)
-            if plan["model_id"]!=c.backend.model.id or plan["run_id"]!=run_id:
-                raise ValueError("Task planner identity mismatch")
-            if plan.get("table_mode","measured")!=self.run["table_mode"] or plan.get("workspace")!=self.run["workspace"]:
-                raise ValueError("Task planner environment binding mismatch")
-            if self.observation and c.clock()-self.observation["seen"]>30: raise ValueError("Observation expired during validation")
-            if plan["start_at"] is not None:
-                if c.state.phase!="moving" or c.clock()>=plan["start_at"]:
-                    raise ValueError("Replacement missed its execution deadline")
+            for attempt in range(2 if direct else 1):
+                if not self.run or self.run['id']!=run_id or c.state.epoch!=epoch:return
+                if direct:
+                    if self.observation is not observed:return
+                    if self.observation_remaining()<6.+TASK_OBSERVATION_RESERVE:
+                        self.refresh_observation();return
+                    budget=dict(version=1,age_seconds=max(0.,c.clock()-observed['seen']),force_prefix=attempt>0)
+                    requested=dict(action,observation_budget=budget)
+                else:requested=action
+                result=await c.planning_session.request(dict(start=list(c.state.measured),action=requested))
+                if not self.run or self.run['id']!=run_id or c.state.epoch!=epoch:return
+                if direct and self.observation is not observed:return
+                if not result['ok']:raise ValueError(result['error'])
+                self.planning_latency=max(.05,c.clock()-began)
+                self.require_ready()
+                plan=dict(result['plan'],id=str(uuid.uuid4()),epoch=epoch)
+                if plan['model_id']!=c.backend.model.id or plan['run_id']!=run_id:
+                    raise ValueError('Task planner identity mismatch')
+                require_binding(plan,self.run)
+                if plan.get('table_mode','measured')!=self.run['table_mode'] or plan.get('workspace')!=self.run['workspace']:
+                    raise ValueError('Task planner environment binding mismatch')
+                if direct:
+                    if plan.get('observation_budget')!=budget:
+                        raise ValueError('Task planner does not support observation execution budgets; update matching app and adapter')
+                    if plan.get('task_execution_policy')!=TASK_EXECUTION_POLICY or plan.get('fresh_after_hold') is not True or plan['start_at'] is not None:
+                        raise ValueError('Task planner did not preserve bounded execution and fresh observation policy')
+                    # SDK validation and transport also consume time. A late full
+                    # chunk gets one fresh six-second replan, never a time-compressed path.
+                    if self.observation_remaining()<plan['duration']+TASK_OBSERVATION_RESERVE:
+                        if attempt==0 and 'task_prefix' not in plan and self.observation_remaining()>=6.+TASK_OBSERVATION_RESERVE:
+                            continue
+                        self.refresh_observation();return
+                elif self.observation and c.clock()-self.observation['seen']>TASK_OBSERVATION_TIMEOUT:
+                    raise ValueError('Observation expired during validation')
+                break
+            if plan['start_at'] is not None:
+                if c.state.phase!='moving' or c.clock()>=plan['start_at']:
+                    raise ValueError('Replacement missed its execution deadline')
                 self.pending=plan
-                self.event("planned",plan=self.public_plan(plan),automatic=True)
+                self.event('planned',plan=self.public_plan(plan),automatic=True)
             else:
-                c.check_policy_pose(native(np.asarray(c.state.measured),c.backend.grippers),plan["native_start"])
-                c.state=replace(c.state,phase="ready",plan=plan,reason="Motion preview ready")
-                automatic=(self.run["mode"]=="continuous" and not self.run["preview_first"]) or self.run["returning"]
-                if automatic: self.start(plan,None)
-                self.event("planned",plan=self.public_plan(plan),automatic=automatic)
+                c.check_policy_pose(native(np.asarray(c.state.measured),c.backend.grippers),plan['native_start'])
+                c.state=replace(c.state,phase='ready',plan=plan,reason='Motion preview ready')
+                automatic=bool(self.run.get('execution_intent')) or (self.run['mode']=='continuous' and not self.run['preview_first']) or self.run['returning']
+                if automatic:self.start(plan,None)
+                self.event('planned',plan=self.public_plan(plan),automatic=automatic)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if self.run and self.run["id"]==run_id:
-                self.pause("Validation failed: "+str(error),failed=True)
+            if self.run and self.run['id']==run_id:
+                self.pause('Validation failed: '+str(error),failed=True)
 
     def start(self,plan,message):
         c=self.owner
         self.require_ready()
         if c.clock()>self.run["deadline"]: raise ValueError("Task time limit reached")
+        require_binding(plan,self.run)
+        check_rows(c.backend.model,[c.state.measured],height_floor(plan))
         if plan.get("table_mode","measured")!=self.run["table_mode"] or plan.get("workspace")!=self.run["workspace"]:
             raise ValueError("Task plan environment changed; start a new task")
         # Authority is separate from model output; continuous/return was granted by task_begin.
         if c.remote_authority.expired(c.state.last_authority):
             raise ValueError("Application movement authority expired")
-        if self.observation:
-            if c.clock()-self.observation["seen"]>30: raise ValueError("Observation expired")
-            c.check_policy_cameras(self.observation["cameras"],compare_sequence=False)
+        observation=self.active_observation if self.continuous() else self.observation
+        if observation:
+            if c.clock()-observation["seen"]>TASK_OBSERVATION_TIMEOUT: raise ValueError("Observation expired")
+            if self.run.get('execution_intent') and TASK_OBSERVATION_TIMEOUT-(c.clock()-observation['seen'])<plan['duration']+TASK_OBSERVATION_RESERVE:
+                raise ValueError('Observation has insufficient lifetime for this move; holding. Start again for fresh views')
+            c.check_policy_cameras(observation["cameras"],compare_sequence=False)
         c.check_policy_pose(native(np.asarray(c.state.measured),c.backend.grippers),plan["native_start"])
         c.backend.begin_rest_guard(min(6.,getattr(getattr(c.backend,"reset_config",None),"reset_torque_threshold",6.)))
         c.state=replace(c.state,phase="moving",plan=plan,started=c.clock(),reason="Returning to saved start" if self.run["returning"] else "Executing task")
         self.reviewed=False;self.review_started=None
         self.run["preview_first"]=False
+        self.run['observation_refreshes']=0
 
     def pause(self,reason,failed=False):
         c=self.owner
         if not self.run: return
         run_id=self.run["id"]
         self.pending=None
+        self.pending_observation=None;self.latest_prediction=None
         if c.operation is not None and c.operation is not asyncio.current_task() and not c.operation.done():
             c.operation.cancel()
         if c.state.phase=="moving" and c.state.plan.get("task") is True:
@@ -374,20 +571,43 @@ class TaskExecutor:
             c.stop("Task authority revoked");return
         if now>self.run["deadline"] and not self.braking:
             self.pause("Task time limit reached",failed=True)
-        if self.observation and now-self.observation["seen"]>30 and not self.braking:
-            self.pause("Observation age exceeded; acquire fresh views before Resume",failed=True)
-        if self.observation and now-self.last_camera_check>=.1:
+        observation=self.active_observation if self.continuous() else self.observation
+        if observation and now-observation["seen"]>30 and not self.braking:
+            self.pause("Observation expired during motion; holding. Start again for fresh views",failed=True)
+        if observation and now-self.last_camera_check>=.1:
             self.last_camera_check=now
-            try: c.check_policy_cameras(self.observation["cameras"],compare_sequence=False)
+            try: c.check_policy_cameras(observation["cameras"],compare_sequence=False)
             except ValueError as error:
                 c.stop(str(error));return
         if self.pending and now>=self.pending["start_at"] and not self.braking:
+            plan_parent=c.state.plan
             candidate=self.pending;self.pending=None
+            try:
+                require_binding(candidate,self.run)
+                check_rows(c.backend.model,[c.state.measured],height_floor(candidate))
+            except ValueError as error:
+                c.stop(str(error));return
+            if self.continuous():
+                self.require_ready()
+                if c.remote_authority.expired(c.state.last_authority) or c.operator.mode!='arms' or c.operator.token!=self.run.get('operator_token'):
+                    c.stop('Continuous handoff authority or operator binding expired');return
+                boundary=sample(plan_parent,candidate['start_at']-c.state.started)
+                if any(np.max(np.abs(wanted-np.asarray(candidate[key][0])))>1e-9 for wanted,key in zip(boundary,('path16','velocity16','acceleration16'))):
+                    c.stop('Continuous handoff motion state no longer matches');return
             expected,_,_=sample(c.state.plan,candidate["start_at"]-c.state.started)
             if np.max(np.abs(expected-np.asarray(candidate["native_start"])))>1e-5:
                 c.stop("Replacement start no longer matches current motion");return
             c.state=replace(c.state,plan=candidate,started=candidate["start_at"])
+            if self.continuous():
+                if candidate.get('task_trajectory',{}).get('parent_plan_id')!=plan_parent['id'] or self.pending_observation is None:
+                    c.stop('Continuous parent or observation lost before handoff');return
+                self.active_observation=self.pending_observation;self.pending_observation=None
+                observation=self.active_observation
+                if now-observation['seen']+candidate['duration']+TASK_OBSERVATION_RESERVE>30.:
+                    c.stop('Continuous successor observation expired before handoff');return
+                self.diagnostic('handoff',plan_id=candidate['id'])
             self.event("replaced",plan_id=candidate["id"])
+            self.schedule_continuous()
         plan=c.state.plan
         q,_,_=sample(plan,now-c.state.started)
         if np.max(np.abs(np.asarray(c.state.measured)-q[ARM_SLOTS]))>math.radians(2):
@@ -401,6 +621,25 @@ class TaskExecutor:
             failed=self.run.get("stop_failed",False)
             if np.max(np.abs(c.backend.grippers-q[GRIP_SLOTS]))>.03:
                 c.stop("Task gripper tracking failed");return
+            if self.run.get('execution_intent')=='one_chunk' and not stopped and not returning:
+                self.cancel();c.remote_authority.revoke()
+                c.target=np.asarray(c.state.measured).copy();c.backend.gripper_target=c.backend.grippers.copy()
+                c.state=replace(c.state,phase='holding',plan=None,last_authority=0,reason='Chunk complete; holding')
+                c.policy_delivery=dict(kind='task_chunk_complete',run_id=run_id)
+                return
+            if self.run.get('execution_intent')=='continuous' and not stopped and not returning:
+                # The endpoint has zero velocity/acceleration. Retain this explicit
+                # run's authority, discard every unused prediction, then observe again.
+                self.pending=None
+                if self.continuous():
+                    self.active_observation=None;self.pending_observation=None
+                    self.diagnostic('buffer_underrun',plan_id=plan['id'])
+                else:self.observation=None
+                c.target=np.asarray(c.state.measured).copy();c.backend.gripper_target=c.backend.grippers.copy()
+                c.state=replace(c.state,phase='holding',plan=None,reason='Holding for fresh task observations')
+                self.event('segment_complete',plan_id=plan['id'])
+                self.schedule_continuous()
+                return
             if stopped or returning or mode=="continuous":
                 c.stop(reason or ("At start · stopped" if returning else "Next inference missed the motion horizon"))
                 c.policy_delivery=dict(kind="task_returned" if returning and not stopped else "task_failed" if failed or not stopped else "task_paused",

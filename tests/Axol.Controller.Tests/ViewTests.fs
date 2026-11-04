@@ -14,6 +14,93 @@ open Axol.Client
 open Xunit
 
 module ViewTests =
+    let private assertTaskCardsKeepTheirIdentityAfterEditing () =
+        let initial = TaskFixtures.ready ReviewInference
+
+        let current =
+            { initial.Workspace.Cards.Head with
+                Instruction = "Current cup task" }
+
+        let older =
+            { TaskFixtures.card ContinuousTask with
+                Instruction = "Older cup task" }
+
+        let pending = System.Collections.Generic.Queue<Msg>()
+        let host = ContentControl()
+        let observation = ObservationPanel(StackPanel(), MotionCanvas())
+        let mutable previous = None
+
+        let mutable model =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        Cards = [ current; older ] } }
+
+        let render () =
+            observation.Update(model, pending.Enqueue)
+            let next = WorkspaceView.view model pending.Enqueue observation
+            Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
+            previous <- Some next
+            Dispatcher.UIThread.RunJobs()
+
+        let controls () =
+            host.GetVisualDescendants() |> Seq.toList
+
+        let modes () =
+            controls ()
+            |> List.choose (function
+                | :? ComboBox as combo when
+                    combo.Name
+                    |> Option.ofObj
+                    |> Option.exists (fun name -> name.StartsWith("TaskMode-"))
+                    ->
+                    Some combo
+                | _ -> None)
+
+        render ()
+        let window = Window(Content = host, Width = 1360., Height = 940.)
+
+        try
+            window.Show()
+            Dispatcher.UIThread.RunJobs()
+            Assert.Equal(2, (modes ()).Length)
+            let edited, effects = TaskState.update (EditTask older.Id) model
+            Assert.Single effects |> ignore
+            Assert.Contains(SaveTaskWorkspace, effects)
+            model <- edited
+            render ()
+            Assert.Equal(older.Instruction, model.Workspace.Draft)
+            Assert.Single(model.Workspace.Cards) |> ignore
+
+            for mode in [ ContinuousTask; ReviewInference; ContinuousTask; ReviewInference ] do
+                model <- TaskState.update (TaskModeChanged mode) model |> fst
+                render ()
+                let combo = Assert.Single(modes ())
+                Assert.Equal("TaskMode-" + string current.Id, combo.Name)
+                Assert.Equal(0, combo.SelectedIndex)
+
+                let buttons =
+                    controls ()
+                    |> List.choose (function
+                        | :? Button as value -> Some value
+                        | _ -> None)
+
+                let preview =
+                    Assert.Single(buttons |> List.filter (fun b -> b.Name = "PreviewDraft"))
+
+                Assert.Equal("Preview", string preview.Content)
+                Assert.True preview.IsEnabled
+                Assert.DoesNotContain(buttons, fun b -> b.Name = "EditTask-" + string older.Id)
+
+                let edit =
+                    Assert.Single(buttons |> List.filter (fun b -> b.Name = "EditTask-" + string current.Id))
+
+                pending.Clear()
+                edit.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                Assert.Contains(Work(EditTask current.Id), pending)
+        finally
+            window.Close()
+
     let private assertVisualizationPlaybackDoesNotScrubItself () =
         let initial = TaskFixtures.ready ReviewInference
         let pending = System.Collections.Generic.Queue<Msg>()
@@ -34,7 +121,9 @@ module ViewTests =
                                   ModelId = TaskFixtures.preview.ModelId
                                   Duration = 4.
                                   Links = List.replicate 33 TaskFixtures.preview.Links.Head
-                                  GrippersMeasured = false } } }
+                                  GrippersMeasured = false
+                                  SurfaceAudit = None
+                                  CorrectedLinks = [] } } }
 
         let render () =
             observation.Update(model, pending.Enqueue)
@@ -831,7 +920,7 @@ module ViewTests =
                 let manualTab =
                     window.GetVisualDescendants()
                     |> Seq.pick (function
-                        | :? Button as button when button.Name = "ManualTab" -> Some button
+                        | :? Button as button when button.Name = "WheelsTab" -> Some button
                         | _ -> None)
 
                 manualTab.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
@@ -844,238 +933,30 @@ module ViewTests =
                     Assert.True((button "Disconnect").IsEnabled)
 
                     if cycle = 1 then
-                        (button "Set pose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                        Dispatcher.UIThread.RunJobs()
-                        (button "Advanced").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                        Dispatcher.UIThread.RunJobs()
-
-                        let cosmos =
-                            window.GetVisualDescendants()
-                            |> Seq.pick (function
-                                | :? Expander as e when e.Name = "CosmosControls" -> Some e
-                                | _ -> None)
-
-                        cosmos.IsExpanded <- true
-
-                        let diagnostics =
-                            window.GetVisualDescendants()
-                            |> Seq.pick (function
-                                | :? Expander as e when e.Name = "ArmDiagnostics" -> Some e
-                                | _ -> None)
-
-                        diagnostics.IsExpanded <- true
-                        Dispatcher.UIThread.RunJobs()
-
-                        let clearance =
-                            window.GetVisualDescendants()
-                            |> Seq.pick (function
-                                | :? CheckBox as item when item.Name = "PreparationWorkspaceClear" -> Some item
-                                | _ -> None)
-
-                        clearance.IsChecked <- true
-                        Dispatcher.UIThread.RunJobs()
-                        waitFor "Arms did not connect read only" (fun () -> (button "Enable hold").IsEnabled)
-
-                        (button "Enable hold").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                        waitFor "Arms did not enable holding" (fun () -> (button "Stop / Hold Arms").IsEnabled)
-                        (button "← Back").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                        Dispatcher.UIThread.RunJobs()
-                        Assert.False((button "Arm wheels").IsEnabled)
-                        (button "Set pose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                        Dispatcher.UIThread.RunJobs()
-
-                        let request =
-                            window.GetVisualDescendants()
-                            |> Seq.pick (function
-                                | :? TextBox as box when string box.Watermark = "e.g. raise the left hand 5 cm and hold" ->
-                                    Some box
-                                | _ -> None)
-
-                        request.Text <- "hold both arms here"
-                        Dispatcher.UIThread.RunJobs()
-                        (button "Ask Cosmos").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                        waitFor "Cosmos proposal did not become reviewable" (fun () ->
-                            (button "Apply proposal / Plan only").IsEnabled)
-
-                        (button "Apply proposal / Plan only")
-                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                        waitFor "Reviewed plan did not appear" (fun () ->
-                            window.GetVisualDescendants()
-                            |> Seq.exists (function
-                                | :? Button as item -> string item.Content = "Start reviewed plan" && item.IsEnabled
-                                | _ -> false))
-
-                        let previewText =
-                            window.GetVisualDescendants()
-                            |> Seq.pick (function
-                                | :? SelectableTextBlock as item when
-                                    (item.Text
-                                     |> Option.ofObj
-                                     |> Option.exists (fun text -> text.StartsWith("PLAN PREVIEW")))
-                                    ->
-                                    Some item
-                                | _ -> None)
-
-                        Assert.True(previewText.Focus())
-                        Dispatcher.UIThread.RunJobs()
-                        System.Threading.Thread.Sleep 300
-                        Dispatcher.UIThread.RunJobs()
-                        Assert.True((button "Start reviewed plan").IsEnabled)
-
-                        Assert.True(request.Focus())
-
-                        System.Threading.Thread.Sleep 300
-                        Dispatcher.UIThread.RunJobs()
-                        Assert.True((button "Start reviewed plan").IsEnabled)
-
-                        waitFor "Apply did not become available after text-focus Stop" (fun () ->
-                            (button "Apply proposal / Plan only").IsEnabled)
-
-                        let previousPlan =
-                            window.ArmSnapshot.Telemetry |> Option.bind _.Plan |> Option.map _.Id
-
-                        (button "Apply proposal / Plan only")
-                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                        waitFor "Explicit replanning after text focus did not restore preview" (fun () ->
-                            (window.ArmSnapshot.Telemetry
-                             |> Option.bind _.Plan
-                             |> Option.exists (fun plan -> Some plan.Id <> previousPlan))
-                            && (window.GetVisualDescendants()
-                                |> Seq.exists (function
-                                    | :? Button as item ->
-                                        string item.Content = "Start reviewed plan" && item.IsEnabled
-                                    | _ -> false)))
-
-                        (button "Copy arm diagnostics")
-                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                        Dispatcher.UIThread.RunJobs()
-                        Assert.True((button "Start reviewed plan").IsEnabled)
-
-                        (button "Stop / Hold Arms")
-                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                        waitFor "Stop did not invalidate the plan" (fun () ->
-                            window.GetVisualDescendants()
-                            |> Seq.forall (function
-                                | :? Button as item ->
-                                    string item.Content <> "Start reviewed plan" || not item.IsEnabled
-                                | _ -> true))
-
-                        for _ in 1..10 do
-                            (button "Stop / Hold Arms")
-                                .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                            (button "Stop / Hold Arms")
-                                .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                            Dispatcher.UIThread.RunJobs()
-                            System.Threading.Thread.Sleep 20
-
-                        Assert.True((button "Disconnect").IsEnabled)
-                        Assert.True((button "Stop / Hold Arms").IsEnabled)
-
-                        let click name =
-                            let item = button name
-                            Assert.True(item.IsEnabled, name + " should be enabled")
-                            Assert.True(item.Focus(), name + " should receive focus before click")
-                            Dispatcher.UIThread.RunJobs()
-
-                            if name = "Start reviewed plan" then
-                                let focused =
-                                    window.FocusManager
-                                    |> Option.ofObj
-                                    |> Option.bind (fun manager -> manager.GetFocusedElement() |> Option.ofObj)
-
-                                Assert.True(
-                                    focused |> Option.exists (fun focused -> obj.ReferenceEquals(focused, item)),
-                                    sprintf "Start focus: %A" focused
-                                )
-
-                            item.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-
-                        let armPhase expected =
-                            (window.ArmSnapshot.Telemetry
-                             |> Option.exists (fun arm -> string arm.Phase = expected))
-                            && (expected <> "ReadyArmPlan"
-                                || (window.GetVisualDescendants()
-                                    |> Seq.exists (function
-                                        | :? Button as b -> b.Name = "StartManualPosePlan" && b.IsEnabled
-                                        | _ -> false)))
-
-                        waitFor "Previous Stop had not returned to holding" (fun () -> armPhase "HoldingArms")
-                        click "Clear Cosmos chat"
-
-                        let translationRequest =
-                            window.GetVisualDescendants()
-                            |> Seq.pick (function
-                                | :? TextBox as item when
-                                    string item.Watermark = "e.g. raise the left hand 5 cm and hold"
-                                    ->
-                                    Some item
-                                | _ -> None)
-
-                        translationRequest.Text <- "raise left hand 2 inches"
-                        Dispatcher.UIThread.RunJobs()
-                        click "Ask Cosmos"
-
-                        waitFor "Explicit two-inch proposal did not become reviewable" (fun () ->
-                            (button "Apply proposal / Plan only").IsEnabled
-                            && (window.GetVisualDescendants()
-                                |> Seq.exists (function
-                                    | :? SelectableTextBlock as item ->
-                                        item.Text
-                                        |> Option.ofObj
-                                        |> Option.exists (fun text -> text.Contains "Parsed explicit request locally")
-                                    | _ -> false)))
-
-                        click "Apply proposal / Plan only"
-                        waitFor "FsIK two-inch plan did not become ready" (fun () -> armPhase "ReadyArmPlan")
-                        Assert.True((button "Start reviewed plan").IsEnabled)
-
-                        let preview =
-                            window.GetVisualDescendants()
-                            |> Seq.pick (function
-                                | :? SelectableTextBlock as item when
-                                    item.Text
-                                    |> Option.ofObj
-                                    |> Option.exists (fun text -> text.StartsWith "PLAN PREVIEW")
-                                    ->
-                                    Some item.Text
-                                | _ -> None)
-
-                        Assert.Contains("App F#", preview)
                         window.Activate()
                         Dispatcher.UIThread.RunJobs()
-                        Assert.True(window.IsActive, "The headless controller must be active before Start")
-                        click "Start reviewed plan"
+                        (button "Arms").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
-                        // The 10 Hz visual sample can miss a short moving phase;
-                        // the journal retains every acknowledged robot transition.
-                        waitFor "Explicit Start did not execute the simulated FsIK plan" (fun () ->
-                            window.GetVisualDescendants()
-                            |> Seq.exists (function
-                                | :? SelectableTextBlock as item ->
-                                    item.Text
-                                    |> Option.ofObj
-                                    |> Option.exists (fun text -> text.Contains "Robot MovingArms")
-                                | _ -> false))
+                        waitFor "Arms mode did not prepare current-pose hold" (fun () ->
+                            window.ArmSnapshot.Telemetry
+                            |> Option.exists (fun arm -> arm.Enabled && arm.Phase = HoldingArms))
 
-                        click "Stop / Hold Arms"
-                        waitFor "Stop did not hold the simulated FsIK plan" (fun () -> armPhase "HoldingArms")
+                        (button "Wheels").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
-                        Assert.True(
-                            window.GetVisualDescendants()
-                            |> Seq.forall (function
-                                | :? Button as item ->
-                                    string item.Content <> "Start reviewed plan" || not item.IsEnabled
-                                | _ -> true)
+                        waitFor "Wheels mode did not establish current-pose hold" (fun () ->
+                            window.ArmSnapshot.Telemetry
+                            |> Option.exists (fun arm -> arm.Phase = OperatorWheelHold))
+
+                        (button "Stop & park").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        waitFor "Arms mode did not return without reconnecting" (fun () ->
+                            window.ArmSnapshot.Telemetry
+                            |> Option.exists (fun arm -> arm.Phase = HoldingArms))
+
+                        Assert.DoesNotContain(
+                            window.GetVisualDescendants(),
+                            fun c -> c.Name = "PreparationWorkspaceClear" || c.Name = "ManualTab"
                         )
-
 
                     if cycle < 3 then
                         waitFor "Reconnected cameras did not display all three feeds" (fun () ->
@@ -1091,11 +972,11 @@ module ViewTests =
 
                     Assert.True(label "OFFLINE")
 
-                    if cycle = 1 then
-                        (button "← Back").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                        Dispatcher.UIThread.RunJobs()
+                    Assert.True(
+                        window.ArmSnapshot.Telemetry
+                        |> Option.forall (fun arm -> not arm.Enabled || arm.Phase <> MovingArms)
+                    )
 
-                    Assert.False((button "Arm wheels").IsEnabled)
                     Assert.True(images () |> List.forall (fun image -> isNull image.Source))
             finally
                 window.Close()
@@ -1160,7 +1041,8 @@ module ViewTests =
               Width = 320
               Height = 240
               ReceivedAt = System.Diagnostics.Stopwatch.GetTimestamp()
-              Jpeg = [||] }
+              Jpeg = [||]
+              Bgra = None }
 
         let target = { Frame = frame; X = 0.5; Y = 0.5 }
 
@@ -1278,6 +1160,7 @@ module ViewTests =
             .SetupWithoutStarting()
         |> ignore
 
+        assertTaskCardsKeepTheirIdentityAfterEditing ()
         PreparationUiTests.verifyFixedSizes ()
         ReadyPoseUiTests.captureComparison ()
         TaskUiTests.renderStates ()
@@ -1358,7 +1241,7 @@ module ViewTests =
         let tasks =
             window.GetVisualDescendants()
             |> Seq.pick (function
-                | :? Button as button when button.Name = "TasksTab" -> Some button
+                | :? Button as button when button.Name = "ArmsTab" -> Some button
                 | _ -> None)
 
         tasks.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))

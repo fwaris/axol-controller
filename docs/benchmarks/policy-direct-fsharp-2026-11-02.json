@@ -1,0 +1,135 @@
+{
+  "measured_date": "2026-11-02",
+  "timezone": "America/New_York",
+  "hardware_execution": false,
+  "path": "Actual PolicyClient.predictWithCancellation: F# PNG preparation + model identity check + direct vLLM multipart job + 50 ms polling + validated native output",
+  "endpoint": "http://127.0.0.1:8009",
+  "served_model": "axol-local-v1-iter_000001000",
+  "image": "axol-policy-vllm:0.30.0-direct.1",
+  "framework_revision": "7738e9e7969e30160163b9d7941782fefd6eaa5c",
+  "conditions": "RTX 5090 Laptop GPU; generic completion container stopped; sequential archived episode 12/frame 356 replay; model already warmed; no robot capture/transport/planning/execution",
+  "fixture": "same reconstructed four-view 960x600 PNG replay described in policy-latency-2026-11-02.json",
+  "samples": [
+    {
+      "index": 0,
+      "seconds": 1.5233006,
+      "values": 512
+    },
+    {
+      "index": 1,
+      "seconds": 1.6012145,
+      "values": 512
+    },
+    {
+      "index": 2,
+      "seconds": 1.3040619,
+      "values": 512
+    },
+    {
+      "index": 3,
+      "seconds": 1.3140841,
+      "values": 512
+    },
+    {
+      "index": 4,
+      "seconds": 1.3105154,
+      "values": 512
+    },
+    {
+      "index": 5,
+      "seconds": 1.3120746,
+      "values": 512
+    },
+    {
+      "index": 6,
+      "seconds": 1.3162017,
+      "values": 512
+    },
+    {
+      "index": 7,
+      "seconds": 1.3195846,
+      "values": 512
+    },
+    {
+      "index": 8,
+      "seconds": 1.3147338,
+      "values": 512
+    },
+    {
+      "index": 9,
+      "seconds": 1.3096871,
+      "values": 512
+    },
+    {
+      "index": 10,
+      "seconds": 1.4676166,
+      "values": 512
+    },
+    {
+      "index": 11,
+      "seconds": 1.3984034,
+      "values": 512
+    },
+    {
+      "index": 12,
+      "seconds": 1.3167037,
+      "values": 512
+    },
+    {
+      "index": 13,
+      "seconds": 1.3097251,
+      "values": 512
+    },
+    {
+      "index": 14,
+      "seconds": 1.3114523,
+      "values": 512
+    },
+    {
+      "index": 15,
+      "seconds": 1.3149555,
+      "values": 512
+    },
+    {
+      "index": 16,
+      "seconds": 1.310256,
+      "values": 512
+    },
+    {
+      "index": 17,
+      "seconds": 1.4659439,
+      "values": 512
+    },
+    {
+      "index": 18,
+      "seconds": 1.3136714,
+      "values": 512
+    },
+    {
+      "index": 19,
+      "seconds": 1.3137338,
+      "values": 512
+    },
+    {
+      "index": 20,
+      "seconds": 1.4053963,
+      "values": 512
+    }
+  ],
+  "warm_count": 20,
+  "warm_mean_seconds": 1.351500785,
+  "warm_p50_seconds": 1.3140841,
+  "warm_p95_seconds": 1.4676166,
+  "warm_max_seconds": 1.6012145,
+  "first_observed_seconds": 1.5233006,
+  "settings": {
+    "steps": 16,
+    "guidance": 1.5,
+    "flow_shift": 5,
+    "seed": 42,
+    "chunk": [
+      32,
+      16
+    ]
+  }
+}

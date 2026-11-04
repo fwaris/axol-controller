@@ -136,6 +136,7 @@ module ObservationTests =
               ModelId = arms.ModelId
               Instruction = initial.Workspace.Cards.Head.Instruction
               Endpoint = initial.Policy.Endpoint
+              MinimumTipHeight = None
               Started = Stopwatch.GetTimestamp() }
 
         let observation = Guid.NewGuid()
@@ -260,6 +261,7 @@ module ObservationUiTests =
               1200., 940.
               1201., 940.
               1360., 940.
+              1600., 760.
               1880., 1050. ] do
             let initial = TaskFixtures.ready ReviewInference
             let canvas = MotionCanvas()
@@ -273,19 +275,44 @@ module ObservationUiTests =
             let mutable chunk =
                 ObservationFixtures.chunk initial.Workspace.Cards.Head.Id initial.Arms.Telemetry.Value.Generation
 
+            let guarded =
+                { TrainingReadyPose.visualization Guid.Empty with
+                    Links = List.replicate 33 TaskFixtures.preview.Links.Head
+                    SurfaceAudit =
+                        Some
+                            { FirstStep = Some 18
+                              Part = "left_finger_1"
+                              Height = 0.4373
+                              Minimum = 0.461
+                              Status = "Height-checked route shown in blue; Start plans again." }
+                    CorrectedLinks = List.replicate 13 TaskFixtures.preview.Links.Head }
+
             let render scene visualization raw page =
                 let model =
                     { initial with
                         Workspace =
                             { initial.Workspace with
-                                Preview = if scene then Some TaskFixtures.preview else None
+                                Preview =
+                                    if scene && page <> SetupPage then
+                                        Some TaskFixtures.preview
+                                    else
+                                        None
+                                Visualization =
+                                    if scene && page = SetupPage then
+                                        VisualizationReady guarded
+                                    else
+                                        NoVisualization
                                 ActionChunk = if scene then Some chunk else None
                                 Compact = width < 1200.
                                 ShowVisualization = visualization
                                 ShowRawActions = raw
                                 Page = page } }
 
-                canvas.Update(model.Workspace.Preview, 0.4, [])
+                if scene && page = SetupPage then
+                    canvas.UpdateVisualization(guarded, 0.4, [])
+                else
+                    canvas.Update(model.Workspace.Preview, 0.4, [])
+
                 panel.Update(model, pending.Enqueue)
                 let next = WorkspaceView.view model pending.Enqueue panel
                 Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some(next :> IView))
@@ -340,6 +367,12 @@ module ObservationUiTests =
                             if visualization then
                                 assertVisible canvas
                                 assertVisible (control "MotionPreviewHeading")
+
+                                if page = SetupPage then
+                                    let warning = control "VisualizationWarning" :?> TextBlock
+                                    Assert.Contains("left_finger_1", warning.Text)
+                                    Assert.Contains("0.461", warning.Text)
+
                                 let scroll = control "MotionPreviewScroll" :?> ScrollViewer
                                 scroll.Offset <- Vector(0., scroll.Extent.Height)
                                 Dispatcher.UIThread.RunJobs()

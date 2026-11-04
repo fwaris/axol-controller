@@ -1,0 +1,437 @@
+{
+  "date": "2026-11-02",
+  "timezone": "America/New_York",
+  "hardware_execution": false,
+  "scope": "Offline fixture replay; local HTTP serving only. Excludes robot camera capture, SSH, F# planning, independent robot validation and physical execution.",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5090 Laptop GPU",
+    "gpu_memory_MiB": 24463,
+    "resident_memory_MiB_observed": [
+      18989,
+      19090
+    ]
+  },
+  "runtime": {
+    "vllm": "0.30.0",
+    "vllm_omni": "0.30.0",
+    "torch": "2.13.0+cu130",
+    "diffusers": "0.40.0",
+    "transformers": "5.14.1"
+  },
+  "conditions": {
+    "completion_model": "nvidia/Cosmos3-Edge, loaded in cosmos3-edge-axol but no completion requests issued by benchmark",
+    "motion_container": "axol-policy-preview, started by operator; not restarted by benchmark",
+    "requests": "Sequential, fixed recorded input, 1 first-observed + 20 warm requests per path",
+    "true_cold_start_measured": false,
+    "percentiles": "nearest rank over 20 warm requests; small-sample estimates",
+    "concurrent_completion_inference_measured": false
+  },
+  "fixture": {
+    "episode": 12,
+    "frame": 356,
+    "source_image_sha256": "776235a7cd9865e1831194f9edfc0f2366c23cf4198f44d5a0ccd7a35e41d5f1",
+    "gateway_input_sha256": "235733d22686283ef4d5f162e628432fef01815979e39fd4917ae5ee0d042cc7",
+    "gateway_request_bytes": 1467536,
+    "gateway_images": "four 960x600 PNGs reconstructed by upscaling archived 307x192 mosaic content; not native camera captures",
+    "task": "Pick up the spray bottle and set it flat in the middle of the clear bin in the center."
+  },
+  "vllm_reported_inference": {
+    "warmCount": 20,
+    "warmMean": 1.284625085402513,
+    "warmP50": 1.289240915008122,
+    "warmP95": 1.304744468012359,
+    "warmMin": 1.2336009060090873,
+    "warmMax": 1.3138113380118739
+  },
+  "direct_vllm": {
+    "capturedUtc": "2026-11-02T14:51:06.0043924+00:00",
+    "directImageSha256": "776235A7CD9865E1831194F9EDFC0F2366C23CF4198F44D5A0CCD7A35E41D5F1",
+    "directRequestSha256": "9DC008D7A74D048DBAC124C9C1D54DC83B8CB67E81B0D911FD4A6A261032A3CA",
+    "hardwareExecution": false,
+    "route": "direct",
+    "samples": [
+      {
+        "route": "direct",
+        "sample": 0,
+        "phase": "first_observed",
+        "seconds": 2.1579528,
+        "serverSeconds": 2.050419517006958,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 1,
+        "phase": "warm",
+        "seconds": 1.4608062,
+        "serverSeconds": 1.304744468012359,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 2,
+        "phase": "warm",
+        "seconds": 1.466754,
+        "serverSeconds": 1.3138113380118739,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 3,
+        "phase": "warm",
+        "seconds": 1.4724702,
+        "serverSeconds": 1.2980677190062124,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 4,
+        "phase": "warm",
+        "seconds": 1.5531563,
+        "serverSeconds": 1.2890228029864375,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 5,
+        "phase": "warm",
+        "seconds": 1.4769128,
+        "serverSeconds": 1.2824024319997989,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 6,
+        "phase": "warm",
+        "seconds": 1.4945717,
+        "serverSeconds": 1.2985835490108002,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 7,
+        "phase": "warm",
+        "seconds": 1.5406969,
+        "serverSeconds": 1.3021901760075707,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 8,
+        "phase": "warm",
+        "seconds": 1.4617272,
+        "serverSeconds": 1.2903967399906833,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 9,
+        "phase": "warm",
+        "seconds": 1.4559886,
+        "serverSeconds": 1.2936238690163009,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 10,
+        "phase": "warm",
+        "seconds": 1.545032,
+        "serverSeconds": 1.29228752097697,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 11,
+        "phase": "warm",
+        "seconds": 1.4371886,
+        "serverSeconds": 1.2957466730149463,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 12,
+        "phase": "warm",
+        "seconds": 1.4474339,
+        "serverSeconds": 1.289240915008122,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 13,
+        "phase": "warm",
+        "seconds": 1.4382079,
+        "serverSeconds": 1.286878290004097,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 14,
+        "phase": "warm",
+        "seconds": 1.4543761,
+        "serverSeconds": 1.271357983991038,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 15,
+        "phase": "warm",
+        "seconds": 1.3401456,
+        "serverSeconds": 1.2336009060090873,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 16,
+        "phase": "warm",
+        "seconds": 1.4395617,
+        "serverSeconds": 1.2648624000139534,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 17,
+        "phase": "warm",
+        "seconds": 1.4647981,
+        "serverSeconds": 1.2608520359790418,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 18,
+        "phase": "warm",
+        "seconds": 1.4536286,
+        "serverSeconds": 1.2548853579792194,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 19,
+        "phase": "warm",
+        "seconds": 1.5475452,
+        "serverSeconds": 1.2740354390116408,
+        "values": 512
+      },
+      {
+        "route": "direct",
+        "sample": 20,
+        "phase": "warm",
+        "seconds": 1.4482582,
+        "serverSeconds": 1.2959110920201056,
+        "values": 512
+      }
+    ],
+    "settings": {
+      "channels": 16,
+      "flowShift": 5,
+      "guidance": 1.5,
+      "pollMilliseconds": 200,
+      "rows": 32,
+      "seed": 42,
+      "steps": 16
+    },
+    "warmCount": 20,
+    "warmMax": 1.5531563,
+    "warmMean": 1.46996299,
+    "warmMin": 1.3401456,
+    "warmP50": 1.4608062,
+    "warmP95": 1.5475452
+  },
+  "app_gateway": {
+    "capturedUtc": "2026-11-02T14:52:31.6824367+00:00",
+    "directImageSha256": "776235A7CD9865E1831194F9EDFC0F2366C23CF4198F44D5A0CCD7A35E41D5F1",
+    "directRequestSha256": "9DC008D7A74D048DBAC124C9C1D54DC83B8CB67E81B0D911FD4A6A261032A3CA",
+    "hardwareExecution": false,
+    "route": "gateway",
+    "samples": [
+      {
+        "route": "gateway",
+        "sample": 0,
+        "phase": "first_observed",
+        "seconds": 4.5947147,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 1,
+        "phase": "warm",
+        "seconds": 1.5338401,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 2,
+        "phase": "warm",
+        "seconds": 1.4810143,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 3,
+        "phase": "warm",
+        "seconds": 1.5182771,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 4,
+        "phase": "warm",
+        "seconds": 1.5127584,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 5,
+        "phase": "warm",
+        "seconds": 1.5115291,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 6,
+        "phase": "warm",
+        "seconds": 1.5315115,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 7,
+        "phase": "warm",
+        "seconds": 1.5021288,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 8,
+        "phase": "warm",
+        "seconds": 1.5067401,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 9,
+        "phase": "warm",
+        "seconds": 1.5406919,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 10,
+        "phase": "warm",
+        "seconds": 1.4780466,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 11,
+        "phase": "warm",
+        "seconds": 1.5386755,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 12,
+        "phase": "warm",
+        "seconds": 1.4761164,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 13,
+        "phase": "warm",
+        "seconds": 1.4850843,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 14,
+        "phase": "warm",
+        "seconds": 1.5332236,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 15,
+        "phase": "warm",
+        "seconds": 1.5156238,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 16,
+        "phase": "warm",
+        "seconds": 1.4786613,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 17,
+        "phase": "warm",
+        "seconds": 1.4783159,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 18,
+        "phase": "warm",
+        "seconds": 1.4772367,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 19,
+        "phase": "warm",
+        "seconds": 1.5114067,
+        "serverSeconds": null,
+        "values": 512
+      },
+      {
+        "route": "gateway",
+        "sample": 20,
+        "phase": "warm",
+        "seconds": 1.4972201,
+        "serverSeconds": null,
+        "values": 512
+      }
+    ],
+    "settings": {
+      "channels": 16,
+      "flowShift": 5,
+      "guidance": 1.5,
+      "pollMilliseconds": 200,
+      "rows": 32,
+      "seed": 42,
+      "steps": 16
+    },
+    "warmCount": 20,
+    "warmMax": 1.5406919,
+    "warmMean": 1.5054051099999997,
+    "warmMin": 1.4761164,
+    "warmP50": 1.5067401,
+    "warmP95": 1.5386755
+  },
+  "historical_benchmark": {
+    "source": "archived vllm-policy/benchmark.json",
+    "warm_http_mean_seconds": 1.0344244500156492,
+    "warm_server_mean_seconds": 0.9052530294999315,
+    "warm_samples": 2,
+    "note": "Historical measurements; not substituted for current samples."
+  }
+}

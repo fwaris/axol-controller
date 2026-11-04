@@ -10,6 +10,27 @@ open FsMotion
 
 type LinkEnvelope = { Link: string; Corners: Vec3 list }
 
+type FingerTipReference =
+    { Name: string
+      Link: string
+      Closed: Vec3
+      Open: Vec3 }
+
+type GripperSurface =
+    { Name: string
+      Link: string
+      Vertices: Vec3 list }
+
+module SurfacePolicy =
+    [<Literal>]
+    let Version = 2
+
+    [<Literal>]
+    let Margin = 0.010
+
+    [<Literal>]
+    let GeometryId = "b671d9f0ffdd49342019ab4b5882f5cf2cf6cbd7c923db82cfec72bd7ca72e01"
+
 type MotionModel =
     { Id: string
       ProfileId: string
@@ -24,6 +45,10 @@ type MotionModel =
       Left: Chain
       Right: Chain
       Envelope: LinkEnvelope list
+      Surfaces: GripperSurface list
+      SurfaceRadius: float
+      FingerTips: FingerTipReference list
+      MinimumTipHeight: float option
       TrainingReady: float list
       TrainingBaseline: float list
       FrameProvider: (float list -> Map<string, Pose>) option }
@@ -221,6 +246,91 @@ module MotionModel =
           Left = Model.chain robot "left_gripper" |> require
           Right = Model.chain robot "right_gripper" |> require
           Envelope = boxes
+          Surfaces =
+            match MotionJson.optional "gripper_surfaces" (data.GetProperty "envelope") with
+            | None -> []
+            | Some geometry ->
+                if MotionJson.text (geometry.GetProperty "geometry_id") <> SurfacePolicy.GeometryId then
+                    invalidArg "model" "Gripper surface geometry identity mismatch"
+
+                geometry.GetProperty("surfaces").EnumerateArray()
+                |> Seq.map (fun part ->
+                    { Name = MotionJson.text (part.GetProperty "name")
+                      Link = MotionJson.text (part.GetProperty "link")
+                      Vertices =
+                        part.GetProperty("vertices").EnumerateArray()
+                        |> Seq.map MotionJson.vector
+                        |> Seq.toList })
+                |> Seq.toList
+                |> fun surfaces ->
+                    let expected =
+                        Set.ofList
+                            [ "left_gripper"
+                              "left_finger_1"
+                              "left_finger_2"
+                              "right_gripper"
+                              "right_finger_1"
+                              "right_finger_2" ]
+
+                    if
+                        surfaces.Length <> 6
+                        || (surfaces |> List.map _.Name |> Set.ofList) <> expected
+                        || (surfaces
+                            |> List.exists (fun part ->
+                                part.Link <> part.Name.Split('_')[0] + "_gripper"
+                                || part.Vertices.Length < 4
+                                || part.Vertices.Length > 512
+                                || part.Vertices |> List.exists (fun v -> Geometry.norm v > 0.5)))
+                    then
+                        invalidArg "model" "Six bounded SDK gripper surface hulls required"
+
+                    surfaces
+          SurfaceRadius =
+            let origins =
+                System.Xml.Linq.XDocument.Parse(urdf).Descendants(System.Xml.Linq.XName.Get "origin")
+
+            0.5
+            + (origins
+               |> Seq.sumBy (fun origin ->
+                   match origin.Attribute(System.Xml.Linq.XName.Get "xyz") |> Option.ofObj with
+                   | None -> 0.
+                   | Some xyz ->
+                       xyz.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                       |> Array.map (fun x -> Double.Parse(x, Globalization.CultureInfo.InvariantCulture) ** 2.)
+                       |> Array.sum
+                       |> sqrt))
+          FingerTips =
+            match MotionJson.optional "tip_centers" (data.GetProperty "envelope") with
+            | None -> []
+            | Some entries ->
+                let tips: FingerTipReference list =
+                    entries.EnumerateArray()
+                    |> Seq.map (fun entry ->
+                        { Name = MotionJson.text (entry.GetProperty "name")
+                          Link = MotionJson.text (entry.GetProperty "link")
+                          Closed = MotionJson.vector (entry.GetProperty "closed")
+                          Open = MotionJson.vector (entry.GetProperty "open") })
+                    |> Seq.toList
+
+                let expected =
+                    Set.ofList [ "left_finger_1"; "left_finger_2"; "right_finger_1"; "right_finger_2" ]
+
+                if
+                    tips.Length <> 4
+                    || Set.ofList (List.map (fun (tip: FingerTipReference) -> tip.Name) tips)
+                       <> expected
+                    || tips
+                       |> List.exists (fun tip ->
+                           tip.Link
+                           <> (if tip.Name.StartsWith("left_", StringComparison.Ordinal) then
+                                   "left_gripper"
+                               else
+                                   "right_gripper"))
+                then
+                    invalidArg "model" "Invalid fingertip reference geometry"
+
+                tips
+          MinimumTipHeight = None
           TrainingReady = arms (training.GetProperty "native_state")
           TrainingBaseline = arms (training.GetProperty "baseline_state")
           FrameProvider = None }

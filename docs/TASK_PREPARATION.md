@@ -1,3 +1,8 @@
+> Current UI: see [Arms / Wheels controls](OPERATOR_CONTROLS.md). The staged
+> Position robot wizard and mandatory review/clearance controls below are legacy
+> protocol reference. Ready-pose targets and geometric planning rules are retained;
+> current-pose Wheels mode is a separate session-bound operation.
+
 # Task preparation
 
 Use **Set pose → Position robot** from Tasks or Manual controls for the staged workflow.

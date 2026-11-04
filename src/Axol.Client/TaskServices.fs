@@ -141,14 +141,17 @@ module TaskVision =
         }
 
     let images cameras =
-        use doc = JsonDocument.Parse(cameras: string)
+        match StreamFrames.images cameras with
+        | Some images -> images
+        | None ->
+            use doc = JsonDocument.Parse(cameras: string)
 
-        doc.RootElement.GetProperty("cameras").EnumerateArray()
-        |> Seq.collect (fun camera -> camera.GetProperty("images").EnumerateObject())
-        |> Seq.filter (fun property -> property.Name <> "head_right")
-        |> Seq.map (fun property ->
-            property.Name, (property.Value.GetString() |> Option.ofObj |> Option.defaultValue ""))
-        |> Seq.toList
+            doc.RootElement.GetProperty("cameras").EnumerateArray()
+            |> Seq.collect (fun camera -> camera.GetProperty("images").EnumerateObject())
+            |> Seq.filter (fun property -> property.Name <> "head_right")
+            |> Seq.map (fun property ->
+                property.Name, (property.Value.GetString() |> Option.ofObj |> Option.defaultValue ""))
+            |> Seq.toList
 
 /// Cancellation resources stay at the IO boundary; callbacks retain run identity.
 type TaskServices() =
@@ -215,37 +218,17 @@ type TaskServices() =
                 return Stopwatch.GetElapsedTime(started).TotalSeconds, evidence
         }
 
-    member _.Probe(motionEndpoint: string, visionEndpoint: string, model: string) =
+    member _.ProbeMotion(motionEndpoint: string) =
+        task {
+            use budget = new CancellationTokenSource(TimeSpan.FromSeconds 25.)
+            return! PolicyVllm.probe motionEndpoint budget.Token
+        }
+
+    member this.Probe(motionEndpoint: string, visionEndpoint: string, model: string) =
         task {
             use budget = new CancellationTokenSource(TimeSpan.FromSeconds 25.)
 
-            let motion =
-                task {
-                    try
-                        let uri = Uri motionEndpoint
-
-                        if not uri.IsLoopback || uri.Scheme <> "http" then
-                            failwith "Motion model must use local loopback HTTP"
-
-                        use http = new HttpClient()
-                        let! raw = http.GetStringAsync(motionEndpoint.TrimEnd('/') + "/health", budget.Token)
-                        use doc = JsonDocument.Parse raw
-
-                        if not (doc.RootElement.GetProperty("ready").GetBoolean()) then
-                            failwith "Motion model is loading"
-
-                        if
-                            (doc.RootElement.GetProperty("checkpoint").GetString()
-                             |> Option.ofObj
-                             |> Option.defaultValue "")
-                            <> "local-v1/iter_000001000"
-                        then
-                            failwith "Unexpected fine-tuned model"
-
-                        return Ok()
-                    with error ->
-                        return Error error.Message
-                }
+            let motion = this.ProbeMotion motionEndpoint
 
             let blank =
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aV1sAAAAASUVORK5CYII="

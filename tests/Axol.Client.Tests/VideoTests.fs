@@ -11,7 +11,7 @@ open System.Threading.Tasks
 open Axol.Client
 open Xunit
 
-type VideoSimulator(?requiresPipeline: bool) =
+type VideoSimulator(?requiresPipeline: bool, ?hevc: bool) =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
     let port =
@@ -27,7 +27,9 @@ type VideoSimulator(?requiresPipeline: bool) =
         )
 
     do
-        if defaultArg requiresPipeline false then
+        if defaultArg hevc false then
+            start.ArgumentList.Add(Path.Combine(root, "robot/tests/hevc_stream_fixture.py"))
+        elif defaultArg requiresPipeline false then
             start.ArgumentList.Add(Path.Combine(root, "robot/tests/video_pipeline_fixture.py"))
         else
             start.ArgumentList.Add(Path.Combine(root, "robot/video_server.py"))
@@ -201,6 +203,66 @@ module VideoTests =
                 | other -> failwithf "Expected isolated video fault, got %A" other
 
                 Assert.Empty(video.TakeFrames())
+            finally
+                video.StopAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``HEVC stream decodes once and inference selects a local fresh frame`` () =
+        task {
+            use simulator = new VideoSimulator(hevc = true)
+            let video = VideoRuntime()
+
+            try
+                video.Start simulator.Access
+                let deadline = DateTime.UtcNow.AddSeconds 8.
+
+                while video.PeekFrames().Count < 3 && DateTime.UtcNow < deadline do
+                    do! Task.Delay 20
+
+                Assert.True(video.PeekFrames().Count = 3, sprintf "%A" video.Snapshot)
+
+                let! first =
+                    PolicyClient.captureWithCancellation (Some simulator.Access) false Threading.CancellationToken.None
+
+                let raw = first |> Result.defaultWith failwith
+                Assert.Contains("local_frame_id", raw)
+                Assert.DoesNotContain("images", raw)
+                let metadata = PolicyClient.cameraMetadata raw
+                Assert.Contains("stream_generation", metadata)
+                let images = TaskVision.images raw
+                Assert.Equal(4, images.Length)
+
+                let! second =
+                    PolicyClient.captureWithCancellation (Some simulator.Access) false Threading.CancellationToken.None
+
+                Assert.NotEqual<string>(raw, second |> Result.defaultWith failwith)
+
+                for _, frame in video.PeekFrames() |> Map.toList do
+                    Assert.True(frame.Bgra.IsSome)
+                    Assert.Empty frame.Jpeg
+            finally
+                video.StopAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``HEVC reference gap recovers at the next keyframe`` () =
+        task {
+            use simulator = new VideoSimulator(hevc = true)
+            let video = VideoRuntime()
+            let access = { simulator.Access with Token = "skip" }
+
+            try
+                video.Start access
+                let deadline = DateTime.UtcNow.AddSeconds 10.
+
+                while (video.PeekFrames() |> Map.forall (fun _ frame -> frame.Sequence < 10L))
+                      && DateTime.UtcNow < deadline do
+                    do! Task.Delay 20
+
+                let frames = video.PeekFrames()
+                Assert.True(frames.Count = 3, sprintf "%A" video.Snapshot)
+                Assert.All(frames.Values, fun frame -> Assert.True(frame.Sequence >= 10L))
             finally
                 video.StopAsync().GetAwaiter().GetResult()
         }

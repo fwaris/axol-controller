@@ -43,13 +43,22 @@ class PolicyPlannerTests(unittest.TestCase):
         self.assertFalse(result["previewed"])
 
     def test_entire_model_horizon_is_checked_not_only_prefix(self):
-        for channel,value in ((0,99),(7,-.01),(15,1.01),(8,float("nan")),(8,float("inf"))):
+        for channel,value in ((0,99),(7,float("nan")),(15,.99),(8,float("nan")),(8,float("inf"))):
             q=request();q["action"]["actions"][-1][channel]=value
             with self.subTest(channel=channel,value=value),self.assertRaises(ValueError): plan(q,True)
         q=request();q["action"]["actions"][0][8]+=.01
         with self.assertRaisesRegex(ValueError,"right arm"):plan(q,True)
         q=request();q["action"]["actions"]=q["action"]["actions"][:31]
         with self.assertRaises(ValueError):plan(q,True)
+
+    def test_model_gripper_endpoints_are_bounded_without_modifying_raw_horizon(self):
+        value=request();value['action']['actions'][-1][7]=-.01;value['action']['actions'][-1][15]=1.01
+        original=copy.deepcopy(value)
+        result=plan(value,True)
+        self.assertEqual(original,value)
+        self.assertEqual('unit_interval_v1',result['gripper_target_policy'])
+        path=np.asarray(result['path16'])
+        self.assertTrue(np.all((path[:,[7,15]]>=0)&(path[:,[7,15]]<=1)))
 
     def test_table_and_changed_measured_state_reject_without_a_plan(self):
         q=request();q["action"]["workspace"]=dict(height=1.5,near=-.5,far=2.,right=-2.,left=2.)

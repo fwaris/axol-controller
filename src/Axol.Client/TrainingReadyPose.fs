@@ -96,4 +96,6 @@ module TrainingReadyPose =
           ModelId = reference.ModelId
           Duration = 4.
           Links = List.replicate 33 reference.Links
-          GrippersMeasured = false }
+          GrippersMeasured = false
+          SurfaceAudit = None
+          CorrectedLinks = [] }

@@ -176,7 +176,14 @@ type MotionCanvas() as this =
 
             // Fit the complete planned motion, independently of live feedback.
             // Playback and expiring measured poses must not move the camera.
-            let points = [ center; front; torso ] @ corners @ List.concat links
+            let corrected =
+                match scene with
+                | VisualizationScene value -> value.CorrectedLinks
+                | _ -> []
+
+            let points =
+                [ center; front; torso ] @ corners @ List.concat links @ List.concat corrected
+
             let projected = points |> List.map raw
             let xs, ys = projected |> List.unzip
             let xmin, xmax, ymin, ymax = List.min xs, List.max xs, List.min ys, List.max ys
@@ -251,6 +258,46 @@ type MotionCanvas() as this =
                 handArrow "#3F8E81" target 0
                 handArrow "#8B7553" target 9
                 caption "Faint outline: target · arrows: fingers" "#9BB8CB" (Point(8., 8.))
+            | _ -> ()
+
+            match scene with
+            | VisualizationScene value ->
+                // Keep the raw prediction visible. The independently timed numerical
+                // route is a blue overlay; neither illustration grants authority.
+                if not corrected.IsEmpty then
+                    for frame in
+                        corrected
+                        |> List.indexed
+                        |> List.choose (fun (i, frame) ->
+                            if i % 8 = 0 || i = corrected.Length - 1 then
+                                Some frame
+                            else
+                                None) do
+                        line "#334E70" 1. (List.take 9 frame)
+                        line "#334E70" 1. (List.skip 9 frame)
+
+                    let route =
+                        corrected[min
+                                      (corrected.Length - 1)
+                                      (int (Math.Clamp(position, 0., 1.) * float (corrected.Length - 1)))]
+
+                    line "#81B7FF" 2. (List.take 9 route)
+                    line "#81B7FF" 2. (List.skip 9 route)
+
+                match value.SurfaceAudit |> Option.bind _.FirstStep with
+                | Some step ->
+                    let violating = links[step + 1]
+                    line "#F16C7A" 2. (List.take 9 violating)
+                    line "#F16C7A" 2. (List.skip 9 violating)
+
+                    caption
+                        (if step < 0 then
+                             "Red: input below clearance"
+                         else
+                             $"Red: first low step {step}")
+                        "#F16C7A"
+                        (Point(8., 8.))
+                | None -> ()
             | _ -> ()
 
             handArrow "#60D9C7" joints 0

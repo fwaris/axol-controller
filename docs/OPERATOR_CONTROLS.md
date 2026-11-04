@@ -1,0 +1,379 @@
+# Arms / Wheels controls
+
+Connect starts read-only. Choose **Arms** or **Wheels**, or use an explicit
+**Move / Start** action. There are no workspace, envelope-clearance or completed
+playback checkboxes in the operator workflow.
+
+## Arms
+
+Enter a task and choose **One chunk** or **Continuous**. Preview is optional and
+enables no motors. **Start** prepares current-pose arm hold, checks the required
+local model services, captures fresh observations, validates the trajectory,
+and executes the requested operation. One chunk executes once and holds without
+requesting another prediction. If the full prediction cannot fit the motion
+window, it executes a short validated prefix instead. Continuous holds after
+each move, captures fresh observations, and predicts again until its configured
+time limit, Stop, or Freeze. Automatic goal detection is off by default. The execution choice is retained;
+existing task cards keep their own choices. One chunk is the initial default.
+
+Cold gripper initialization is explicit in **Initialize grippers & Start**;
+calibration can open the jaws. Switching modes or setting a pose never initializes
+grippers. Initialized SDK resources remain available across mode switches.
+
+**Set pose** offers VR ready and Table ready, with **Preview** and **Move**.
+Selection alone commands nothing. Both destinations and minimum-forward-clearance
+planning are unchanged. Advanced saved/joint/hand plans use the same selected
+environment model and a separate explicit Move action. **Fold arms** remains an
+optional advanced operation; it is not a prerequisite for driving.
+
+## Wheels
+
+Selecting Wheels stops existing tasks and arm transitions, waits for arm-stop
+and base-parking acknowledgements, holds the current posture, prepares wheels,
+and activates driving only after neutral input. No carry posture or reconnect
+is required. Hold Shift + W/S for forward/back, A/D for sideways, Q/E for turn.
+Demand is capped at 0.05. Normal key release stops motion while keeping Wheels
+ready. Space, Freeze, focus loss, expired input, or a fault stops/disarms; select
+Wheels again to reactivate. **Stop & park** returns to Arms after parking is
+acknowledged. Cosmos base navigation and the Position robot wizard are absent
+from the operator interface.
+
+## Setup and table model
+
+Motion uses [direct vLLM serving](POLICY_SERVING.md) at `http://127.0.0.1:8009`;
+the former gateway endpoint migrates automatically.
+
+Connection settings and Advanced groups contain model endpoints, table geometry,
+saved poses, joint controls, recovery, and diagnostics. Required model health is
+checked automatically at Start. One chunk checks only its motion service;
+Continuous also needs only the action model by default. To enable automatic goal
+detection, choose **Setup → Advanced → Models → Continuous completion → Automatic
+goal detection** and configure a completion service. That opt-in checks both
+services and enables completion verification; the default **Stop / time limit**
+never calls it. Retry and a fresh Start recheck previously unavailable models.
+Failures remain visible with Retry and selectable/copyable diagnostics.
+
+[Historical warm policy serving latency](POLICY_LATENCY.md) measured approximately
+1.3 s reported inference and 1.5 s through the retired gateway on the RTX 5090 Laptop GPU.
+These timings exclude camera capture, robot-network transfer and route validation.
+
+**Table model: Off / Measured** covers tasks, preset routes, and advanced arm
+plans. Off is the default and needs no manual table dimensions; the UI explicitly
+states that table collisions are not independently checked. Measured requires
+**Save table measurements** while parked, binding height/footprint to that robot
+frame. Actual base movement invalidates the binding. Switching without moving
+preserves it. The 0.762 m height remains an estimate, not a measured confirmation.
+
+## Authority and validation
+
+Operator capabilities are negotiated on the arm and wheel adapters. Current-pose
+wheel hold has its own token/session/model/epoch/pose-digest binding, including
+enabled gripper targets; it never impersonates a certified carry pose. Changed
+bindings, local feedback older than 100 ms, faults or arm error above 2 degrees
+stop/disarm driving. **Setup → Connection → Remote link timeout** sets one
+shared Arms/Wheels budget from 100 to 1,000 ms (default 500 ms). It is saved
+automatically and applied on reconnect; it cannot change a live session's
+movement authority. Higher values tolerate longer remote delivery gaps but
+permit a longer interval before stopping after lost updates. Transport buffers
+and acknowledgement allowances scale within bounded limits. The adapters reject
+an incompatible non-default budget. Other robot-local guards and physical
+emergency-stop behavior are unchanged.
+
+Mode/Start intents and results are versioned and bound to the current operation.
+Late replies cannot enable or start an old operation. Preview is informational
+and grants no execution authority. Start obtains fresh measurements and regenerates
+or revalidates its route. Robot joint, collision, trajectory, contact, tracking,
+and freshness checks remain independent of model output. Continuous joins use
+the validated previous trajectory's entry velocity when checking acceleration;
+the numerical velocity, acceleration and stopping-reserve limits are unchanged.
+
+Camera buffers, animation and heartbeats stay outside Elmish. The observation
+host and camera/canvas parents remain stable during navigation, resizing and
+telemetry. Visibility choices, raw native actions and viewing angle are retained.
+No confirmation, active operation, or movement authority is restored from disk.
+Matching deployment reconnects read-only; physical commissioning remains with
+the operator.
+
+## Camera capture timing
+
+Task snapshots wake all three camera workers immediately instead of waiting for
+independent 5 fps preview ticks. Both stereo eyes are frozen before PNG encoding;
+their actual SDK receive timestamps survive encoding and pipe/network transfer.
+A bounded, whole-batch recapture handles transient skew. The robot independently
+checks the full oldest/newest exposure range against the unchanged 150 ms limit.
+This is image synchronization, separate from the remote link timeout. Native
+camera freshness remains 500 ms, arm feedback remains 100 ms, and stale capture
+or inference failures produce notifications without starting movement.
+
+## Model gripper commands
+
+The fine-tuned model emits unconstrained regression values. Before trajectory
+planning, F# saturates only its two gripper commands to the normalized actuator
+range: below 0 means fully closed; above 1 means fully open. Values within 0–1
+are unchanged. Raw actions retain the exact original 32×16 values and indicate
+when command bounding applies. Measured gripper state and arm joint targets are
+never repaired or clamped by this conversion.
+
+The robot independently repeats this conversion when checking the plan's target
+binding, requires the `unit_interval_v1` marker for out-of-range predictions, and
+still rejects any executable gripper position outside 0–1. Gripper speed,
+acceleration, contact, tracking and all other trajectory checks remain unchanged.
+
+Explicit One chunk / Continuous task intent authorizes both arms' native channels
+through the existing session/token binding. Legacy policy controls retain their
+parked-right-arm/gripper restriction. Neither command conversion nor prediction
+can initialize motors or start movement; the operator must press Start.
+
+## Model joint commands
+
+Explicit One chunk / Continuous tasks correct model-predicted arm angles that
+overshoot either native joint limit by at most **10% of that joint's complete
+allowed range**. The value clamps to the actual limit, without widening it.
+For example, a right elbow with a −150° to 0° range accepts −165° and commands
+−150°; a prediction farther out rejects the entire chunk, including unused rows.
+The robot model's exact radian limits determine the boundary.
+
+F# performs this projection before retiming or choosing a stopped prefix. The
+adapter independently recomputes it from the original 32×16 prediction and checks
+the `range_margin_10pct_v1` policy, correction count, and resulting trajectory.
+Both versions must advertise matching support. Raw actions keep the original
+values; their heading reports the number of corrected joint commands.
+
+This applies only to model predictions under explicit task intent. Measured
+state, manual joint targets, saved/default poses, and legacy policy commands
+remain strict. Nonfinite values reject the chunk. Every executed trajectory
+sample must still satisfy the original joint limits, collision checks, speed,
+acceleration, contact, tracking, and freshness checks. Motor samples are never
+clamped after validation. The remote authority budget is unchanged.
+
+## Observation lifetime
+
+A task observation remains valid for 30 seconds from its original camera capture,
+including image transfer, inference, path planning, independent robot validation,
+and movement. This is separate from the configurable remote authority timeout.
+Live camera updates do not make an older model input fresh.
+
+Explicit tasks send their actual observation age to the F# planner. Full chunks
+must fit the remaining lifetime with a one-second reserve; the planner rechecks
+after geometry validation and otherwise generates the existing six-second
+stopped prefix. The robot independently checks the budget binding and actual
+remaining time again before starting. If transport or SDK validation made a full
+chunk too late, it requests one freshly validated prefix without speeding up or
+truncating an existing motor buffer.
+
+If even that short move cannot fit, the robot retains hold and requests one new
+capture/prediction under the original, still-live Start intent. The refresh is
+bound to the current run and observation; duplicates, old replies, cancellation,
+Freeze, mode changes, expired authority, faults, and the task time limit cannot
+resume movement. Repeated capture expiry stops with a specific failure. Each
+continuous move still discards unused actions and obtains fresh views. One chunk
+holds until another Start. No timestamps are rewritten, and the existing camera, arm-feedback, contact,
+tracking, motion and remote-link checks remain in force.
+
+## Motion execution window
+
+Task trajectories retain a 24-second full-chunk execution window and the existing
+slow joint, gripper and hand-speed limits. This is separate from inference latency
+and the configurable remote link timeout. Full predictions that fit are preserved.
+A conservative joint/gripper travel-time lower bound skips unnecessary retiming
+when the complete route is already known to exceed the window.
+
+With explicit One chunk / Continuous intent, an overlong prediction instead uses
+a **six-second stopped prefix** toward its first meaningful native action. The
+planner scales progress to satisfy the same reserved velocity, acceleration and
+hand-tip limits. It validates the entire executed path for collisions and the
+selected table model. Joint predictions are first corrected under the model-only
+10% range policy above; anything beyond that allowance rejects the whole chunk.
+The corrected first meaningful target and every executed sample must satisfy
+native limits. Nonfinite data anywhere, collisions, and other executed-path
+failures still reject the operation. Older unmarked bounded-prefix requests
+retain their strict selected-target and independently validated prefix behavior;
+current explicit tasks always negotiate the joint-correction policy.
+
+One chunk holds after that move and requires another Start for a fresh prediction.
+Continuous retains only the current explicit run's authority, holds at each
+endpoint, discards the unused prediction, then captures fresh views and measured
+state. It does not start a background prediction while the arms are moving.
+Expired authority, faults, Freeze, mode changes and disconnects still revoke the
+run; a held endpoint cannot rearm it. Completion receipts bind the current plan,
+so duplicate or late receipts cannot request another cycle.
+
+The adapter advertises `bounded_task_prefix_version: 1`; execution requests and
+plans bind `task_execution_policy: bounded_prefix_v1`. Python independently checks
+the original prediction row, bounded scale, complete minimum-jerk positions and
+derivatives, endpoint metadata and existing SDK collision/dynamics checks. Older
+or incompatible execution support is rejected. Legacy reviewed controls keep
+full-chunk behavior. No speed limit, local safety deadline or remote authority
+budget is increased.
+
+Actions visualization shows the actual accepted route. Raw actions retain all
+original 32×16 values and identify when only a prefix is executed. Rejections
+remain visible after their notification expires.
+
+On 2026-11-02, a locally served prediction took 1.382 s for inference, but its
+back-and-forth waypoints required at least 141 s of hand travel at the planner's
+0.01 m/s limit, excluding the initial transition. Short prefixes avoid committing
+to several minutes of instructions from old observations.
+
+## Camera transport diagnostics
+
+Routine arm status contains compact plan metadata, measured joints and targets.
+The 120 Hz native positions, velocities and accelerations remain on the robot;
+they must never be repeated in status replies. Task previews are sent separately,
+once per plan. Repeating motor buffers can saturate a remote connection and delay
+both telemetry and the independent camera transfer.
+
+Task image capture still checks a fresh local feed and a five-second frozen-image
+transfer window. A transfer-expired message reports the image age when the robot
+receives the observation metadata; it can occur before model inference begins.
+Small live JPEG previews and four native PNG policy images use different payloads.
+A healthy live preview does not prove a large policy snapshot arrived in time.
+
+## Continuous completion policy
+
+The completion policy is saved as an optional `automatic_completion` preference.
+Older workspace files default to **Stop / time limit**. Each run snapshots its
+policy; it cannot change while active, and editing it during a pending Start
+cancels that Start. Restarts restore the display preference without restoring a
+run or movement authority. Late completion results cannot stop or complete a
+manual-stop run. Neither changing this preference nor checking model health
+initializes grippers, enables motors or starts a task.
+
+The action model, existing time limit, fresh observation cycles, robot trajectory
+validation, contact/tracking checks and remote authority budget remain required.
+With manual completion, the action model is not asked to report task success; the
+operator supervises and stops the task. No robot protocol or container change is
+needed for this client-side selection.
+
+## Native joint-limit failures
+
+A native joint-limit error describes a predicted absolute angle, not a network
+latency or speed limit. Errors identify the native joint, value, allowed range
+and prediction step. On 2026-11-02, a chunk predicted right elbow values of
+-2.625 and -2.640625 radians in steps 30 and 31, beyond the model's -2.618-radian
+boundary. A legal early prefix can be executed while those unused future values
+are discarded; fresh observations produce the next prediction.
+
+F# and the robot adapter independently require the original selected target to
+be legal, even if a small scale could hide its violation. Complete trajectories
+and legacy policy requests continue validating all their requested targets.
+No mechanical joint limit or sensor allowance is widened by prefix selection.
+
+
+## Continuous inference
+
+Continuous now generates fresh predictions during motion and joins independently validated prefixes without a required stop between them. A missed continuation ends in hold within the validated path. See [continuous inference and stitching](CONTINUOUS_INFERENCE.md) for timing, unchanged limits, diagnostics and verification.
+
+
+## Pose request handling
+
+Move to VR ready / Table ready sends one pose request after parking and arm-hold preparation are acknowledged. UI refreshes and repeated preparation receipts do not resend the request. Preview remains a display-only request, including after a failed Move. A cancelled or failed move requires a fresh operator action.
+
+Pose tracking stops retain the failing joint, measured and commanded angles,
+error, trajectory sample/time, command step, feedback age and control-loop gap
+before replacing the command with the measured hold position. These bounded
+records are included in **Setup → Advanced → Diagnostics → Copy diagnostics**,
+even when no task is running. A tracking stop still revokes movement authority;
+it does not widen the 2° limit, retry or resume a trajectory. Pose failures report
+the configured remote-link timeout rather than a hard-coded 500 ms label.
+
+The UI reads the latest immutable arm-status snapshot without waiting for the
+arm command mailbox. Fresh UI input goes directly to the independent authority
+channel; only motion commands and connection lifecycle transitions use the
+mailbox. Delayed status processing cannot age an otherwise fresh input sample.
+Stop, focus loss and disconnect revoke the live feed immediately. The 100 ms UI
+freshness check, configured remote timeout and explicit reactivation after expiry
+remain unchanged. Planning errors retain the original authority-loss cause and
+bounded timing records instead of collapsing every failure into a network timeout.
+
+Table ready uses half the ordinary planning pace: at most 0.05 rad/s
+joint speed, 0.05 rad/s² joint acceleration and 0.01 m/s hand-tip speed. It retains
+the same target, clearance search and complete independent trajectory validation.
+This gives the compliant SDK controller more tracking time. The 2° tracking stop
+remains active; a persistent error needs controller/mechanical diagnosis rather
+than a larger tolerance. Pose diagnostics keep bounded 250 ms tracking samples,
+including the SDK's last accepted target when its cache is available, before Stop
+replaces the requested target with the hold pose.
+
+Arm-channel loss is handled from both direct status events and the UI's sampled
+status events. A timed-out channel clears pending operator authority and replaces
+"Moving" with a reconnect notice. A single "Arm connection lost" notification
+retains the exact cause and opens Setup. Pose Preview/Move remain unavailable
+until arm feedback returns; selecting a destination and opening Details cannot
+start motion. The managed SSH session and cameras may remain connected while
+the separate arm channel is offline. Neither acknowledgement deadlines nor the
+configured remote-authority budget are increased by this UI recovery handling.
+
+
+## Gripper surface clearance
+
+Setup → Advanced → **Gripper surface clearance: On** uses the estimated tabletop
+height plus **10 mm** as the minimum surface height. The agreed estimate is
+**0.451 m**, so all gripper surfaces must remain at or above **0.461 m** in the
+current robot-root/lift frame. The UI shows all three numbers together. This
+works with **Table model Off** and requires no footprint. Existing saved enabled
+states and tabletop estimates are retained; older files still default the guard
+to Off. Reconnect restores no movement authority.
+
+The guard uses six convex hulls extracted from the SDK collision meshes: both
+gripper bodies and all four fingers. Finger hulls include both ends of sliding
+jaw travel, conservatively bounding every opening without moving or initializing
+the jaws. The profile includes the mesh hashes and a versioned geometry identity.
+Reproduce the fragment with `scripts/Export-GripperSurfaces.py` under the SDK
+Python environment, passing the installed `axol_jelly.urdf` path. Mesh changes need
+a new identity, matching app/adapter policy, fixtures and commissioning.
+
+For One chunk and Continuous, F# IK may lift an affected hand by at most **30 mm**,
+keeping its horizontal position within **1 mm** and orientation within **1°**.
+Gripper commands and their ordering are retained. The original prediction stays
+available under Raw actions. The robot independently verifies each repaired row
+against that prediction before accepting the smoothed/retimed trajectory. If a
+row cannot be repaired, only the ordered safe prefix remains; discarded future
+jaw commands are never skipped to. If no complete stopping prefix validates,
+the robot holds. Preset and manual destinations stay exact and are rejected if
+unsafe rather than being silently raised.
+
+Both implementations check every trajectory sample and certify the intervals
+between them with a conservative joint-displacement bound, subdividing close
+intervals. The continuous join and the existing time-warp stopping path stay
+within this certified route. Height, margin, geometry identity and policy version
+are bound into requests, accepted plans and successor handoffs. Incompatible
+adapters fail clearly. The live adapter checks measured joints and the next target
+before issuing movement; violations retain hold and identify the lowest part.
+
+Preview highlights the first low raw step in red and reports its part, height and
+clearance. When numerical planning succeeds, a blue height-checked route appears
+alongside the raw prediction with its own timing. A display-only calculation
+never installs a robot plan or grants authority. Move/Start always uses fresh
+measurements and independent robot acceptance. Changing the guard or estimate
+invalidates previews and pending authority.
+
+A pose already below the minimum needs **supervised recovery**; the guard never
+forces an upward move through an unknown table edge. Before a supervised movement
+trial, verify the **0.451 m tabletop estimate in the current lift frame**. The
+10 mm clearance is relative to that estimate and does not compensate for an
+incorrect height or robot model. Measured table mode retains its separate full
+link/open-gripper-envelope checks and margins. Existing joint, speed, collision,
+contact, 2° tracking, 100 ms local feedback, 50 ms loop-gap and configured remote
+authority checks are unchanged.
+
+Validation and Jetson timing: [surface guard verification](benchmarks/GRIPPER_SURFACE_CLEARANCE.md).
+
+
+### Height-adjusted pose routes
+
+Pose planning now attempts bounded upward detours for low interior waypoints,
+including dips between otherwise-clear waypoints. Corrections preserve each
+anchor's horizontal position within 1 mm and orientation within 1°, with at most
+30 mm upward correction relative to the immutable original route. Extra interior
+anchors are inserted where needed. The measured start and requested final pose
+stay exact; an already-low start still requires supervised recovery, and an
+unsafe destination is reported rather than silently changed.
+
+The complete adjusted route is retimed and checked again against joint, SDK
+body-collision, cross-arm, swept-corridor, measured-table (when selected), surface
+height and between-sample clearance constraints. Robot acceptance remains
+independent. Failed correction candidates are skipped without aborting the other
+parallel candidates. Pose Preview shows the accepted route and reports an upward
+detour when the selected route uses one. Move remains explicit; jaw commands and
+local safety/authority limits are unchanged.

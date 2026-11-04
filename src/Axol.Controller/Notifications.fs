@@ -26,7 +26,10 @@ module ControllerNotifications =
         [ model.Session.Error
           |> Option.map (fun message -> content "Connection failed" message (Some SetupPage))
           model.Error
-          |> Option.map (fun message -> content "Action needs attention" message (Some model.Workspace.Page))
+          |> Option.map (fun message ->
+              match model.Arms with
+              | ArmsOffline reason when reason = message -> content "Arm connection lost" message (Some SetupPage)
+              | _ -> content "Action needs attention" message (Some model.Workspace.Page))
           model.Runtime.Error
           |> Option.map (fun message -> content "Robot connection" message (Some SetupPage))
           model.Runtime.Robot

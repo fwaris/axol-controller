@@ -229,7 +229,7 @@ upstream reference.
 Stationary arm commands/status have a bounded 3 s acknowledgement deadline to
 tolerate SDK startup and planning-related delays. Start, movement pulses, and
 every command while the latest status is Moving retain the 750 ms deadline.
-Remote arm movement authority has a 500 ms input-to-robot budget, renewed on a
+Remote arm movement authority has a configured input-to-robot budget (default 500 ms), renewed on a
 separate authenticated channel; SDK watchdogs, telemetry limits and explicit
 Start requirements are unchanged. No timeout retries a command or
 reconnects automatically. Errors identify the command, phase and deadline;
@@ -314,8 +314,8 @@ A base reply timeout ends the managed session, including its arm and camera
 channels. Previously every non-Arm base reply had a 1 s deadline, even while
 the wheels were disarmed and the operator was enabling arms. Disarmed base
 replies now have a bounded 3 s deadline. Armed base replies retain 1 s, explicit
-wheel Arm retains 10 s. Manual wheel input now has a 500 ms lease; navigation
-retains 150 ms. Arm remote authority uses its separate 500 ms budget; robot-local
+wheel Arm retains 10 s. Manual wheel input and arm remote authority use the shared session timeout
+(100–1,000 ms, default 500 ms); navigation retains 150 ms. Robot-local
 servo and feedback checks remain unchanged. No command is retried, queued as a backlog, or automatically resumed.
 
 Timeout errors now identify the base command, armed state and deadline. Copied
@@ -425,7 +425,7 @@ The operator-controlled compact carry and table-aware training-ready preparation
 
 ## Independent remote arm authority
 
-The client and adapter negotiate authority protocol version 1 with a 500 ms
+The client and adapter negotiate authority protocol version 1 with the session's configured 100–1,000 ms
 budget. Updated clients require matching adapters. The existing `/arms` socket
 continues to serialize commands and acknowledgements; `/authority` uses its own
 authenticated socket on the same forwarded port and cannot claim motor ownership.
@@ -441,10 +441,10 @@ unchanged.
 
 Heartbeats use only the latest UI capture, still limited to 100 ms age. A
 conservative monotonic robot-clock estimate with a 5 ms reserve sets an absolute
-deadline at most 500 ms after that capture; time in transit consumes the budget.
+deadline at most the configured remote timeout after that capture; time in transit consumes the budget.
 Robot checks reject excessive deadlines. Expired, queued, superseded or old-ID
 packets cannot extend or revive expired authority. Clock replies have one pending
-latest-only slot, and writes have a 100 ms client budget. Stop/focus revocation is
+latest-only slot, and network writes use the selected remote timeout. Stop/focus revocation is
 latched for the current ID, including when revocation arrives before Start. A
 fresh capture alone cannot resume movement; a new reviewed explicit Start is
 required. Channel loss stops movement and retains joint holding torque.
@@ -460,3 +460,21 @@ revoked IDs, authentication/ownership, replay, blocked acknowledgement writers,
 channel loss, full simulated motion with 350 ms control-reply delay and 280 ms
 heartbeat RTT, and Stop during a delayed acknowledgement. These tests do not
 enable physical motors.
+
+### Remote link configuration
+
+`ConnectionSettings.RemoteTimeoutMilliseconds` defaults to 500 for older
+settings files and must be 100–1,000 inclusive. Setup saves changes only while
+disconnected; reconnect applies the same value to the managed arm/base processes.
+The supervisor passes `--remote-timeout-ms` through the shared
+`AXOL_CONTROLLER_REMOTE_TIMEOUT_MS` environment. Both adapters validate it before
+accepting authority. The base advertises `remote_timeout_version: 1` and
+`remote_timeout_ms`; `/authority` advertises the matching `budget_ms`. Clients
+reject mismatches, with legacy base timing accepted only at the 500 ms default.
+No timeout choice, persistence, or connection restores an old motion grant.
+
+The wheel watchdog and absolute input deadlines use this budget. The bounded
+outstanding request/reply capacity scales from 32 at 500 ms to 57 at 1,000 ms;
+movement acknowledgement timeouts have a bounded margin. The independent arm
+publisher uses the same budget for grants and network sends. UI snapshot age,
+robot feedback, servo timing, tracking, collision and contact limits do not change.

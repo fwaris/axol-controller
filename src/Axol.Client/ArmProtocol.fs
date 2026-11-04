@@ -110,6 +110,7 @@ module ArmProtocol =
                 | "enabling" -> EnablingArms
                 | "holding" -> HoldingArms
                 | "navigation" -> NavigationHoldingArms
+                | "operator_wheels" -> OperatorWheelHold
                 | "positioning" -> PositioningHoldingArms
                 | "planning" -> PlanningArms
                 | "ready" -> ReadyArmPlan
@@ -167,7 +168,10 @@ module ArmProtocol =
                     | _ -> None
                   RemoteAuthorityVersion =
                     match root.TryGetProperty "remote_authority" with
-                    | true, value when value.GetProperty("budget_ms").GetInt32() = 500 ->
+                    | true, value when
+                        RemoteLinkTimeout.create (value.GetProperty("budget_ms").GetInt32())
+                        |> Result.isOk
+                        ->
                         Some(value.GetProperty("version").GetInt32())
                     | _ -> None
                   Status =
@@ -225,7 +229,8 @@ module ArmProtocol =
             | EnableArmJoints -> "enable"
             | EnterNavigationHold _ -> "navigation_hold"
             | ExitNavigationHold -> "exit_navigation"
-            | PlanArmAction _ -> "plan"
+            | PlanArmAction _
+            | PlanOperatorAction _ -> "plan"
             | PlanMathNetTranslation _ -> "plan"
             | PlanMathNetTranslationWithChecks _ -> "plan"
             | StartArmPlan _ -> "start"
@@ -303,6 +308,36 @@ module ArmProtocol =
 
         let actionCommand =
             match command with
+            | PlanOperatorAction request ->
+                writer.WriteBoolean("operator_direct", true)
+                writer.WriteString("operator_token", string request.Token)
+
+                match request.MinimumTipHeight with
+                | Some height ->
+                    writer.WriteNumber("minimum_tip_height", height)
+                    writer.WriteNumber("tip_height_version", 2)
+                    writer.WriteNumber("gripper_surface_margin", Axol.Motion.SurfacePolicy.Margin)
+                    writer.WriteString("gripper_surface_geometry", Axol.Motion.SurfacePolicy.GeometryId)
+                | None -> ()
+
+                writer.WriteString("table_mode", if request.Workspace.IsSome then "measured" else "model_led")
+                writer.WriteString("planner", if request.Planner = SdkPlanner then "sdk" else "mathnet")
+                writer.WriteBoolean("extra_checks", request.Checks = FullChecks)
+
+                request.Workspace
+                |> Option.iter (fun table ->
+                    writer.WritePropertyName "workspace"
+
+                    JsonSerializer.Serialize(
+                        writer,
+                        {| height = table.Height
+                           near = table.Near
+                           far = table.Far
+                           right = table.Right
+                           left = table.Left |}
+                    ))
+
+                PlanArmAction request.Action
             | PlanMathNetTranslationWithChecks(side, delta, checks) ->
                 writer.WriteString("planner", "mathnet")
                 writer.WriteBoolean("extra_checks", (checks = FullChecks))

@@ -58,14 +58,15 @@ type CameraFrame =
       Width: int
       Height: int
       ReceivedAt: int64
-      Jpeg: byte array }
+      Jpeg: byte array
+      Bgra: byte array option }
 
 type VideoPacket =
     { Feeds: Map<CameraSlot, CameraFeed>
       Frame: CameraFrame option }
 
 module VideoProtocol =
-    let maxPacket = 4 + 8192 + 512 * 1024
+    let maxPacket = 4 + 32768 + 8 * 1024 * 1024
 
     let private text name (value: JsonElement) =
         value.GetProperty(name: string).GetString()
@@ -160,7 +161,8 @@ module VideoProtocol =
                           Width = width
                           Height = height
                           ReceivedAt = Stopwatch.GetTimestamp() - int64 (float age / 1000. * float Stopwatch.Frequency)
-                          Jpeg = jpeg }
+                          Jpeg = jpeg
+                          Bgra = None }
             | _ when jpeg.Length = 0 -> None
             | _ -> raise (InvalidDataException "Frame payload has no metadata.")
 
@@ -220,7 +222,13 @@ module private VideoTransport =
                 let! result = socket.ReceiveAsync(buffer.AsMemory(), token)
 
                 if result.MessageType <> WebSocketMessageType.Binary then
-                    raise (InvalidDataException "Camera connection ended or returned an invalid packet.")
+                    // Keep the pipeline outside raise: nested arguments generate invalid Debug IL.
+                    let reason =
+                        socket.CloseStatusDescription
+                        |> Option.ofObj
+                        |> Option.defaultValue "invalid packet"
+
+                    raise (InvalidDataException("Camera stream ended: " + reason))
 
                 if message.Length + int64 result.Count > int64 VideoProtocol.maxPacket then
                     raise (InvalidDataException "Camera packet exceeds size limit.")
@@ -231,7 +239,7 @@ module private VideoTransport =
             return message.ToArray()
         }
 
-    let run access job report =
+    let legacy access job report =
         task {
             let token = job.Cancellation.Token
 
@@ -279,6 +287,216 @@ module private VideoTransport =
 
                 do! send "{\"kind\":\"next\"}"
                 do! Task.Delay((if packet.Frame.IsSome then 30 else 100), token)
+        }
+
+    let run access job report =
+        task {
+            let token = job.Cancellation.Token
+            use socket = new ClientWebSocket()
+            let endpoint = UriBuilder(access.Endpoint, Path = "/stream").Uri
+            do! socket.ConnectAsync(endpoint, token)
+
+            let send value =
+                socket
+                    .SendAsync(Encoding.UTF8.GetBytes(value: string).AsMemory(), WebSocketMessageType.Text, true, token)
+                    .AsTask()
+
+            let helloSent = Stopwatch.GetTimestamp()
+
+            do!
+                send (
+                    JsonSerializer.Serialize
+                        {| version = 1
+                           kind = "hello"
+                           token = access.Token |}
+                )
+
+            let greeting = Array.zeroCreate<byte> 1024
+            use budget = CancellationTokenSource.CreateLinkedTokenSource token
+            budget.CancelAfter(TimeSpan.FromSeconds 2.)
+            let! hello = socket.ReceiveAsync(greeting.AsMemory(), budget.Token)
+
+            if hello.MessageType <> WebSocketMessageType.Text then
+                invalidOp "H.265 support negotiation failed"
+
+            use capabilities = JsonDocument.Parse(greeting.AsMemory(0, hello.Count))
+
+            if not (capabilities.RootElement.GetProperty("supported").GetBoolean()) then
+                do! socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Legacy simulation", token)
+                do! legacy access job report
+            else
+                let robotClock = capabilities.RootElement.GetProperty("clock").GetDouble()
+                StreamFrames.register access
+
+                try
+                    use decoder = new HevcDecoder()
+                    let mutable generation = None
+                    let mutable previous = 0L
+                    let mutable metadata: Map<int64, string> = Map.empty
+                    let mutable feeds = None
+                    let mutable waitingKeyframe = true
+                    let began = Stopwatch.GetTimestamp()
+                    let mutable decodedCount = 0L
+                    let mutable byteCount = 0L
+                    let mutable maxAge = 0.
+                    let mutable lastReport = began
+
+                    let diagnosticPath =
+                        Environment.GetEnvironmentVariable "AXOL_VIDEO_DIAGNOSTICS_PATH" |> Option.ofObj
+
+                    while not token.IsCancellationRequested do
+                        use receiveBudget = CancellationTokenSource.CreateLinkedTokenSource token
+                        receiveBudget.CancelAfter(TimeSpan.FromSeconds 3.)
+                        let! bytes = receive socket receiveBudget.Token
+                        byteCount <- byteCount + int64 bytes.Length
+                        let length = int (BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(0, 4)))
+
+                        if length < 1 || length > 32768 || length >= bytes.Length - 4 then
+                            invalidOp "Invalid HEVC packet envelope"
+
+                        use document = JsonDocument.Parse(bytes.AsMemory(4, length))
+                        let root = document.RootElement
+
+                        if
+                            root.GetProperty("version").GetInt32() <> 2
+                            || root.GetProperty("codec").GetString() <> "hevc"
+                            || root.GetProperty("width").GetInt32() <> 1920
+                            || root.GetProperty("height").GetInt32() <> 1200
+                        then
+                            invalidOp "Incompatible HEVC stream"
+
+                        let current = root.GetProperty("generation").GetGuid()
+                        let sequence = root.GetProperty("frame_id").GetInt64()
+                        let keyframe = root.GetProperty("keyframe").GetBoolean()
+
+                        if generation <> Some current then
+                            StreamFrames.register access
+
+                        if generation <> Some current || sequence <> previous + 1L then
+                            decoder.Reset()
+                            metadata <- Map.empty
+                            waitingKeyframe <- true
+
+                        generation <- Some current
+                        previous <- sequence
+
+                        let states =
+                            root.GetProperty("feeds").EnumerateArray()
+                            |> Seq.map (fun f ->
+                                let slot =
+                                    CameraSlot.parse (
+                                        f.GetProperty("slot").GetString() |> Option.ofObj |> Option.defaultValue ""
+                                    )
+
+                                slot,
+                                { Serial =
+                                    f.GetProperty("serial").GetString() |> Option.ofObj |> Option.defaultValue ""
+                                  Condition =
+                                    (if f.GetProperty("status").GetString() = "live" then
+                                         LiveCamera
+                                     else
+                                         StaleCamera)
+                                  Detail =
+                                    (match f.TryGetProperty "detail" with
+                                     | true, d -> d.GetString() |> Option.ofObj |> Option.defaultValue ""
+                                     | _ -> "H.265 continuous stream") })
+                            |> Map.ofSeq
+
+                        if feeds <> Some states then
+                            feeds <- Some states
+                            report (VideoStreaming states)
+
+                        if keyframe then
+                            waitingKeyframe <- false
+
+                        if not waitingKeyframe then
+                            metadata <- Map.add sequence (root.GetRawText()) metadata
+
+                            if metadata.Count > 4 then
+                                invalidOp "HEVC decoder metadata backlog exceeded"
+
+                            for identity, pixels in decoder.Decode(sequence, bytes[4 + length ..]) do
+                                let raw =
+                                    metadata
+                                    |> Map.tryFind identity
+                                    |> Option.defaultWith (fun () -> invalidOp "HEVC frame identity lost")
+
+                                metadata <- Map.remove identity metadata
+                                use matched = JsonDocument.Parse raw
+                                let value = matched.RootElement
+
+                                let cameraTimes =
+                                    value.GetProperty("cameras").EnumerateArray()
+                                    |> Seq.map (fun c -> c.GetProperty("seen").GetDouble())
+                                    |> Seq.toList
+
+                                let age =
+                                    match cameraTimes with
+                                    | [] -> 0.
+                                    | times ->
+                                        robotClock + Stopwatch.GetElapsedTime(helloSent).TotalSeconds - List.min times
+
+                                if age < 0. || age > 5. then
+                                    invalidOp "HEVC source timestamp invalid"
+
+                                decodedCount <- decodedCount + 1L
+                                maxAge <- max age maxAge
+
+                                if Stopwatch.GetElapsedTime(lastReport).TotalSeconds >= 1. then
+                                    diagnosticPath
+                                    |> Option.iter (fun path ->
+                                        File.WriteAllText(
+                                            path,
+                                            JsonSerializer.Serialize
+                                                {| frames = decodedCount
+                                                   seconds = Stopwatch.GetElapsedTime(began).TotalSeconds
+                                                   bytes = byteCount
+                                                   age_ms = age * 1000.
+                                                   max_age_ms = maxAge * 1000.
+                                                   fps =
+                                                    (match value.TryGetProperty "fps" with
+                                                     | true, f -> f.GetInt32()
+                                                     | _ -> 10) |}
+                                        ))
+
+                                    lastReport <- Stopwatch.GetTimestamp()
+
+                                StreamFrames.publish access raw pixels age identity
+
+                                for slot, index in [ Head, 0; LeftWrist, 2; RightWrist, 3 ] do
+                                    let camera =
+                                        value.GetProperty("cameras").EnumerateArray()
+                                        |> Seq.tryFind (fun c ->
+                                            CameraSlot.parse (
+                                                c.GetProperty("slot").GetString()
+                                                |> Option.ofObj
+                                                |> Option.defaultValue ""
+                                            ) = slot)
+
+                                    match camera with
+                                    | Some c ->
+                                        job.Frames.Put
+                                            { Session = job.Id
+                                              SourceId = c.GetProperty("source_id").GetGuid()
+                                              Slot = slot
+                                              Sequence = identity
+                                              Width = 960
+                                              Height = 600
+                                              ReceivedAt =
+                                                Stopwatch.GetTimestamp() - int64 (age * float Stopwatch.Frequency)
+                                              Jpeg = [||]
+                                              Bgra = Some(StreamFrames.crop pixels index) }
+                                    | None -> ()
+
+                                do!
+                                    send (
+                                        JsonSerializer.Serialize
+                                            {| kind = "video_ack"
+                                               generation = current
+                                               frame_id = identity |}
+                                    )
+                finally
+                    StreamFrames.remove access
         }
 
 /// Immutable, generation-fenced lifecycle; only transport resources and frame buffers mutate.

@@ -58,6 +58,7 @@ type private SessionOperation =
     { Id: Guid
       Cancellation: CancellationTokenSource
       Mode: RobotConnectionMode
+      RemoteTimeout: RemoteLinkTimeout
       SimulationEndpoint: Uri option
       Remote: IRobotSession option }
 
@@ -150,7 +151,7 @@ type ManagedConnection
         runtime: ControllerRuntime,
         factory: ConnectionSettings -> LoginSecrets -> (string -> unit) -> IRobotSession,
         simulation: Uri option,
-        ?simulationFactory: unit -> IRobotSession
+        ?simulationFactory: ConnectionSettings -> IRobotSession
     ) =
     let changed = Event<SessionSnapshot>()
 
@@ -174,7 +175,12 @@ type ManagedConnection
                                     operation.Cancellation.Token.ThrowIfCancellationRequested()
 
                                     match
-                                        runtime.Connect(endpoint, expectedSimulation = operation.Mode.IsSimulation)
+                                        runtime.Connect(
+                                            endpoint,
+                                            expectedSimulation = operation.Mode.IsSimulation,
+                                            remoteTimeoutMilliseconds =
+                                                RemoteLinkTimeout.milliseconds operation.RemoteTimeout
+                                        )
                                     with
                                     | Error error -> raise (InvalidOperationException error)
                                     | Ok() -> ()
@@ -301,12 +307,13 @@ type ManagedConnection
                             state
                         | Idle _, BeginConnect(settings, secrets, mode, reply) ->
                             try
+                                let remoteTimeout = RemoteLinkTimeout.require settings.RemoteTimeoutMilliseconds
                                 let id = Guid.NewGuid()
 
                                 let remote, endpoint =
                                     match mode, simulation, simulationFactory with
                                     | SimulatedRobot, Some uri, _ -> None, Some uri
-                                    | SimulatedRobot, None, Some create -> Some(create ()), None
+                                    | SimulatedRobot, None, Some create -> Some(create settings), None
                                     | SimulatedRobot, None, None -> failwith "No local simulator configured."
                                     | RealRobot, _, _ ->
                                         Some(factory settings secrets (fun text -> inbox.Post(Progress(id, text)))),
@@ -322,6 +329,7 @@ type ManagedConnection
                                                 ConnectionBudgets.overall
                                         )
                                       Mode = mode
+                                      RemoteTimeout = remoteTimeout
                                       SimulationEndpoint = endpoint
                                       Remote = remote }
 

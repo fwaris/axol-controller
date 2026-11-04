@@ -1,6 +1,13 @@
 # Axol controller
 
-F#/.NET 10 Windows desktop task workspace for Axol, built with Avalonia.FuncUI/Elmish. Chat-style task cards support reviewed inference, continuous execution, local visual completion and persistent Freeze / saved-pose Return controls. See [Task workspace](docs/TASK_WORKSPACE.md) for setup and operation.
+[Direct F# policy benchmark, 2026-11-02](docs/POLICY_LATENCY.md): 1.352 s warm mean / 1.468 s p95 including F# image preparation and direct vLLM HTTP on RTX 5090 Laptop GPU.
+
+Current policy serving: [direct F# → vLLM](docs/POLICY_SERVING.md) on port 8009; the Python gateway on 8011 is retired.
+
+Current operation: [Arms / Wheels controls](docs/OPERATOR_CONTROLS.md). Preview is optional, Move/Start authorizes motion, and the table model is optional under Setup → Advanced. Older reviewed-workflow sections below describe retained legacy interfaces.
+
+
+F#/.NET 10 Windows robot controls built with Avalonia.FuncUI/Elmish. Use **Arms / Wheels / Setup**, optional Preview, and explicit Move/Start. Tasks support **One chunk / Continuous**. Continuous defaults to Stop / time limit; automatic goal detection is available in Advanced settings. Overlong predictions use a short validated prefix, with fresh observations between continuous moves. See [current operator controls](docs/OPERATOR_CONTROLS.md) for operation and the optional table model.
 
 ```text
 Avalonia keyboard/UI -> F# runtime -> loopback SSH forward over Tailscale
@@ -67,7 +74,11 @@ geometry, validation and playback helpers are separate modules. See
 
 ## Remote arm authority
 
-Arm motion uses a **500 ms remote authority budget**, renewed every 20 ms on a
+Arms and Wheels share the **remote link timeout** in **Setup → Connection**:
+100–1,000 ms, default **500 ms**. The choice is saved automatically and applies
+on reconnect, so both adapters use the same session-bound budget. Higher values
+tolerate longer delivery gaps and also permit a longer interval before stopping
+after link loss. Arm authority is renewed every 20 ms on a
 separate authenticated `/authority` WebSocket beside `/arms`. Heartbeats continue
 while command acknowledgements are pending. Time in transit consumes the budget;
 delayed or expired packets cannot restart motion. Stop/focus revocation remains
@@ -78,7 +89,7 @@ The remote budget is separate from the robot-local checks:
 
 | Check | Limit |
 | --- | --- |
-| Remote arm authority, from the captured input | 500 ms maximum |
+| Remote arm/wheel authority, from captured input | Configured 100–1,000 ms; default 500 ms |
 | UI capture age before sending movement authority | 100 ms |
 | Robot servo-loop gap | 50 ms |
 | Robot measured-arm feedback age | 100 ms |
@@ -260,6 +271,10 @@ workflow state. See [Default ready poses](docs/DEFAULT_POSES.md).
 Model-led arm tasks can run without manually entering a table footprint: clear
 **Check measured table geometry for tasks** in Tasks or Setup, then confirm
 supervision and use the existing Prepare / Start controls. The UI marks table
-collision checking as off; robot-local checks and the 500 ms authority deadline
+collision checking as off; robot-local checks and the configured remote authority deadline
 remain. Preparation pose routes and their table/frame bindings remain checked.
 See [task workspace details](docs/TASK_WORKSPACE.md#model-led-task-environment).
+
+See [continuous inference and trajectory stitching](docs/CONTINUOUS_INFERENCE.md) for the asynchronous task pipeline and its validation.
+
+Gripper clearance uses the complete SDK gripper/finger surfaces, including every jaw opening. See [Gripper surface clearance](docs/OPERATOR_CONTROLS.md#gripper-surface-clearance) for the tabletop estimate, 10 mm margin, bounded task correction and supervised recovery behavior.

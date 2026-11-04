@@ -87,7 +87,8 @@ module NavigationTests =
               Width = 320
               Height = 240
               ReceivedAt = Stopwatch.GetTimestamp()
-              Jpeg = [| 0xffuy; 0xd8uy; 0xffuy; 0xd9uy |] }
+              Jpeg = [| 0xffuy; 0xd8uy; 0xffuy; 0xd9uy |]
+              Bgra = None }
           X = 0.5
           Y = 0.4 }
 

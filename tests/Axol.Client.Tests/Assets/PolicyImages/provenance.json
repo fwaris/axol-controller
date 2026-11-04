@@ -1,0 +1,35 @@
+{
+  "torch": "2.13.0+cu130",
+  "torchvision": "0.28.0+cu130",
+  "method": "preprocess.prepare: uint8 tensor antialiased bicubic 1920x1200 -> 307x192; right reflection pad to 320",
+  "cases": [
+    "ramps with camera boundaries",
+    "high-frequency checkerboard",
+    "deterministic uint32 noise"
+  ],
+  "prompt": {
+    "cinematography": {
+      "framing": "This video contains concatenated views from multiple camera perspectives."
+    },
+    "actions": [
+      {
+        "time": "0:00-0:02",
+        "description": "Axol dual-arm robot: Test native camera order. View: overhead stereo left/right above left/right wrist cameras. Actions: left seven absolute joints and gripper, then right seven joints and gripper.",
+        "idle_frame": "0 out of 33."
+      }
+    ],
+    "duration": "2s",
+    "fps": 15.0,
+    "resolution": {
+      "H": 192,
+      "W": 320
+    },
+    "aspect_ratio": "16,9"
+  },
+  "image_size": [
+    192.0,
+    320.0,
+    192.0,
+    307.0
+  ]
+}

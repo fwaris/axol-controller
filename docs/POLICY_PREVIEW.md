@@ -1,5 +1,7 @@
 # Legacy simulator-first policy protocol
 
+Current serving uses [direct F# → vLLM](POLICY_SERVING.md). The Python model gateway is retired.
+
 The desktop now uses the [Task workspace](TASK_WORKSPACE.md), with embedded preview, complete trajectory review and optional continuous execution. This document describes the retained legacy half-second protocol and its original commissioning procedure.
 
 The Windows app has a **FINE-TUNED COSMOS** panel. Each cycle is:
@@ -38,9 +40,9 @@ Default merged local-v1 / iter_000001000 export:
 
 The later refine-v3 checkpoint has not been exported or selected. Weights remain outside Git.
 
-The launcher uses the cached GPU image axol-cosmos-vllm-omni:0.30.0 and container axol-policy-preview. On another installation, build that image from policy/Dockerfile and pass -ModelRoot. Incompatible existing containers are refused. Model and policy mounts are read-only; no robot credentials or transport are provided.
+The launcher now uses image `axol-policy-vllm:0.30.0-direct.1` and container `axol-policy-preview`. See [direct serving](POLICY_SERVING.md) for pinned runtime/framework builds and migration. Only the checkpoint is mounted, read-only; no robot credentials or transport are provided.
 
-Host endpoints bind to loopback: 8011 for the gateway, 8009 for vLLM. Check http://127.0.0.1:8011/health. Starting the model never initializes hardware.
+The direct vLLM endpoint binds to loopback port 8009. Check `/health` and `/v1/models` for `axol-local-v1-iter_000001000`. Port 8011 is retired. Starting the model never initializes hardware.
 
 Four native 960x600 PNG views form a 1920x1200 mosaic: head stereo on top, wrists below. Preprocessing matches Cosmos-Framework 7738e9e7969e30160163b9d7941782fefd6eaa5c: bicubic antialiased tensor resize to 307x192, reflection padding at the right to 320x192, and the verified training JSON prompt format. Training dataset dependencies are not imported by the gateway.
 
@@ -52,4 +54,4 @@ The local preview service uses port 8012 and a fresh per-app token. It has no ro
 
 Run the checks in AGENTS.md. Policy tests cover full-horizon bounds, prefix coherence/timing, table clearance, gripper mapping, camera ownership, stale observations, preview identity, replay invalidation, explicit Start and repeated observation without automatic execution.
 
-A gateway smoke test using an upscaled archived reference mosaic returned finite 32x16 output in approximately 4.5 seconds on the local RTX 5090 Laptop GPU. This validates the serving contract, not live-camera task performance. Gateway preprocessing also matched the pinned training resize/padding pixel for pixel.
+An earlier single-request gateway smoke test took approximately 4.5 seconds. The 2026-11-02 repeat benchmark measured warm vLLM-reported inference at 1.285 seconds mean and the app gateway at 1.505 seconds mean (1.539 seconds p95). Its first observed gateway request took 4.595 seconds. Use the [current latency measurements and scope](POLICY_LATENCY.md), rather than the historical smoke result, for serving estimates. These are offline fixture timings, not camera-to-motion latency or physical task validation. Gateway preprocessing also matched the pinned training resize/padding pixel for pixel.

@@ -84,6 +84,9 @@ module MotionResult =
 
         let start, target = List.head path, List.last path
 
+        if model.MinimumTipHeight.IsSome then
+            SurfaceClearance.checkPath model path System.Threading.CancellationToken.None
+
         let positions (points: FsIK.Vec3 list) =
             points |> List.map (fun p -> [ p.X; p.Y; p.Z ])
 
@@ -100,6 +103,14 @@ module MotionResult =
                   "boundary_adjustments", value adjustments
                   "tip_start", value (positions (MotionGeometry.tips model start))
                   "tip_target", value (positions (MotionGeometry.tips model target)) ]
+
+        match model.MinimumTipHeight with
+        | Some minimum ->
+            result["minimum_tip_height"] <- value minimum
+            result["tip_height_version"] <- value SurfacePolicy.Version
+            result["gripper_surface_margin"] <- value SurfacePolicy.Margin
+            result["gripper_surface_geometry"] <- value SurfacePolicy.GeometryId
+        | None -> ()
 
         for name, node in extras do
             result[name] <- node

@@ -22,9 +22,7 @@ type private RemoteAuthorityState =
     | AuthorityClosed of string option
 
 module private ArmRemoteClock =
-    let budgetSeconds = 0.500
-
-    let deadline now capturedAt (clocks: RobotClockObservation list) =
+    let deadline timeout now capturedAt (clocks: RobotClockObservation list) =
         let recent =
             clocks
             |> List.filter (fun value -> Stopwatch.GetElapsedTime(value.ReceivedAt, now).TotalSeconds < 5.)
@@ -36,12 +34,13 @@ module private ArmRemoteClock =
             |> List.map (fun value ->
                 value.RobotTime
                 + Stopwatch.GetElapsedTime(value.ReceivedAt, capturedAt).TotalSeconds
-                + budgetSeconds
+                + RemoteLinkTimeout.seconds timeout
                 - 0.005)
             |> List.max
 
 /// Separate bounded authority socket. It owns no robot commands or motor enable.
-type ArmRemoteAuthority(access: ArmAccess) =
+type ArmRemoteAuthority(access: ArmAccess, ?remoteTimeoutMilliseconds: int) =
+    let timeout = RemoteLinkTimeout.require (defaultArg remoteTimeoutMilliseconds 500)
     let gate = obj ()
     let socket = new ClientWebSocket()
     let cancellation = new CancellationTokenSource()
@@ -109,6 +108,8 @@ type ArmRemoteAuthority(access: ArmAccess) =
                 state <- AuthorityOnline(current, input, binding, clocks)
             | _ -> ())
 
+    member _.AcknowledgementTimeout = RemoteLinkTimeout.acknowledgementTimeout timeout
+
     member _.Failed = failed.Publish
 
     member _.Capture input =
@@ -143,7 +144,7 @@ type ArmRemoteAuthority(access: ArmAccess) =
                 else
                     try
                         let identifier = Guid.NewGuid()
-                        let deadline = ArmRemoteClock.deadline now authority.CapturedAt clocks
+                        let deadline = ArmRemoteClock.deadline timeout now authority.CapturedAt clocks
                         state <- AuthorityOnline(generation, input, Some(LiveAuthority(identifier, epoch)), clocks)
 
                         Ok
@@ -175,7 +176,8 @@ type ArmRemoteAuthority(access: ArmAccess) =
 
             if
                 hello.GetProperty("kind").GetString() <> "authority_hello"
-                || hello.GetProperty("budget_ms").GetInt32() <> 500
+                || hello.GetProperty("budget_ms").GetInt32()
+                   <> RemoteLinkTimeout.milliseconds timeout
             then
                 raise (IOException "Unsupported remote arm authority budget")
 
@@ -221,7 +223,10 @@ type ArmRemoteAuthority(access: ArmAccess) =
                                 let data = lock gate (fun () -> state)
                                 sequence <- sequence + 1L
                                 use budget = CancellationTokenSource.CreateLinkedTokenSource lifetime.Token
-                                budget.CancelAfter(TimeSpan.FromMilliseconds 100.)
+
+                                budget.CancelAfter(
+                                    TimeSpan.FromMilliseconds(float (RemoteLinkTimeout.milliseconds timeout))
+                                )
 
                                 match data with
                                 | AuthorityOnline(current, input, Some binding, clocks) ->
@@ -235,7 +240,7 @@ type ArmRemoteAuthority(access: ArmAccess) =
 
                                     let deadline =
                                         if fresh then
-                                            ArmRemoteClock.deadline now input.CapturedAt clocks
+                                            ArmRemoteClock.deadline timeout now input.CapturedAt clocks
                                         else
                                             0.
 

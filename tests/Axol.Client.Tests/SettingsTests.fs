@@ -88,3 +88,62 @@ module SettingsTests =
         )
 
         Assert.True((ConnectionSettings.validate settings (LoginSecrets("password\nAXOL_START", ""))).IsError)
+
+    [<Theory>]
+    [<InlineData(100)>]
+    [<InlineData(250)>]
+    [<InlineData(500)>]
+    [<InlineData(1000)>]
+    let ``remote timeout preferences round trip without motion authority`` milliseconds =
+        let vault = MemoryVault()
+
+        let path =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString(), "settings.json")
+
+        let repository = SettingsRepository(path, vault)
+
+        let settings =
+            { ConnectionSettings.defaults with
+                RemoteTimeoutMilliseconds = milliseconds }
+
+        repository.Save(settings, LoginSecrets("", ""))
+        let restored, _ = repository.Load()
+        Assert.Equal(milliseconds, restored.RemoteTimeoutMilliseconds)
+        Assert.DoesNotContain("authority", File.ReadAllText path, StringComparison.OrdinalIgnoreCase)
+
+    [<Fact>]
+    let ``older settings default to 500ms while explicit invalid values remain invalid`` () =
+        let path =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString(), "settings.json")
+
+        Directory.CreateDirectory(Path.GetDirectoryName(path) |> Option.ofObj |> Option.get)
+        |> ignore
+
+        let repository = SettingsRepository(path, MemoryVault())
+
+        let json =
+            System.Text.Json.Nodes.JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize ConnectionSettings.defaults)
+            |> Option.ofObj
+            |> Option.get
+
+        json.AsObject().Remove("RemoteTimeoutMilliseconds") |> ignore
+        File.WriteAllText(path, json.ToJsonString())
+        let restored, _ = repository.Load()
+        Assert.Equal(500, restored.RemoteTimeoutMilliseconds)
+        json["RemoteTimeoutMilliseconds"] <- System.Text.Json.Nodes.JsonValue.Create(0)
+        File.WriteAllText(path, json.ToJsonString())
+        let invalid, _ = repository.Load()
+        Assert.Equal(0, invalid.RemoteTimeoutMilliseconds)
+        Assert.True(RemoteLinkTimeout.create invalid.RemoteTimeoutMilliseconds |> Result.isError)
+
+    [<Fact>]
+    let ``remote timeout bounds and transport allowances are explicit`` () =
+        for value in [ 99; 1001; System.Int32.MaxValue ] do
+            Assert.True(RemoteLinkTimeout.create value |> Result.isError)
+
+        let standard = RemoteLinkTimeout.require 500
+        let extended = RemoteLinkTimeout.require 1000
+        Assert.Equal(32, RemoteLinkTimeout.outstandingCapacity standard)
+        Assert.Equal(57, RemoteLinkTimeout.outstandingCapacity extended)
+        Assert.Equal(TimeSpan.FromMilliseconds 750., RemoteLinkTimeout.acknowledgementTimeout standard)
+        Assert.Equal(TimeSpan.FromMilliseconds 1250., RemoteLinkTimeout.acknowledgementTimeout extended)

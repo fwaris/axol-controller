@@ -31,6 +31,32 @@ module MotionPlanning =
             let action = input.GetProperty "action"
             let kind = MotionJson.text (action.GetProperty "kind")
 
+            let minimum =
+                MotionJson.optional "minimum_tip_height" action |> Option.map MotionJson.number
+
+            match minimum with
+            | Some height ->
+                if
+                    height <= -1.
+                    || height >= 2.
+                    || (MotionJson.optional "gripper_surface_margin" action
+                        |> Option.map MotionJson.number)
+                       <> Some SurfacePolicy.Margin
+                    || (MotionJson.optional "gripper_surface_geometry" action
+                        |> Option.map MotionJson.text)
+                       <> Some SurfacePolicy.GeometryId
+                    || (MotionJson.optional "tip_height_version" action |> Option.map _.GetInt32())
+                       <> Some SurfacePolicy.Version
+                then
+                    invalidArg
+                        "minimum_tip_height"
+                        "A finite tabletop estimate between -1 and 2 m and matching gripper surface support are required."
+            | None -> ()
+
+            let model =
+                { model with
+                    MinimumTipHeight = minimum }
+
             report
                 { RequestId = kind
                   Stage = "Calculating " + kind
@@ -46,7 +72,7 @@ module MotionPlanning =
             | "task_policy"
             | "task_return" -> return TaskPlanner.plan model request input token
             | "policy" -> return TaskPlanner.policyPrefix model request input token
-            | "task_visualization" -> return BasicPlanner.visualization model input
+            | "task_visualization" -> return SurfacePreview.create model input token
             | "hold"
             | "rest"
             | "saved"

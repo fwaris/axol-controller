@@ -498,7 +498,9 @@ module PreparationState =
                                   ModelId = value.ModelId
                                   Duration = value.Duration
                                   Links = value.Links
-                                  GrippersMeasured = false }
+                                  GrippersMeasured = false
+                                  SurfaceAudit = None
+                                  CorrectedLinks = [] }
 
                             { model with
                                 Workspace =

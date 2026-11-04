@@ -1,0 +1,44 @@
+{
+  "observed_stop": {
+    "loop_gap_ms": 63.5,
+    "local_limit_ms": 50,
+    "reported_planning_seconds": 9.513721046
+  },
+  "representative_jetson_decode": {
+    "json_bytes": 3824044,
+    "json_mean_ms": 75.49,
+    "json_max_ms": 88.67,
+    "binary_bytes": 1475072,
+    "binary_mean_ms": 0.118,
+    "binary_max_ms": 0.284
+  },
+  "deployed_readonly_warmup": {
+    "model_seconds": 13.388344348059036,
+    "checker_seconds": 3.5789599609561265,
+    "total_worker_seconds": 16.967309909057803
+  },
+  "tests": {
+    "fsharp": 381,
+    "python": 346,
+    "benchmark": "passed"
+  },
+  "qualification": "Startup measured read-only. Warm validation timings are one operator-started real task chunk, not latency percentiles. The app subsequently rejected valid continuous correction metadata and explicitly stopped; parser regressions cover that failure. No motion was commanded by the deployment validation.",
+  "operator_started_warm_validation": {
+    "validation_seconds": 4.74402147193905,
+    "worker_seconds": 4.717649329104461,
+    "wire_decode_seconds": 0.00443791807629168,
+    "robot_model_seconds": 4.300998989492655e-05,
+    "app_roundtrip_seconds": 1.5574821199988946,
+    "robot_validation_seconds": 3.160020834999159,
+    "inference_seconds": 1.3825347
+  },
+  "continuous_parser_fix_validation": {
+    "fsharp_tests": 389,
+    "python_tests": 346,
+    "benchmark_build": "passed",
+    "fantomas": "passed",
+    "wire_contract_regressions": "first and successor plans; zero and bounded corrections; invalid policies, versions and counts; successor rejection retains active execution and inference",
+    "windows_ui": "read-only reconnect, live cameras and display-only task Preview passed",
+    "physical_execution": "requires operator-supervised Start"
+  }
+}

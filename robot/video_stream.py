@@ -1,0 +1,329 @@
+"""Continuous native camera mosaic, hardware HEVC and capture provenance.
+Camera ownership and encoding are isolated from the arm process.
+"""
+from collections import deque
+import asyncio
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+WIDTH, HEIGHT = 1920, 1200
+NAMES = ("head_left", "head_right", "left_wrist", "right_wrist")
+MAX_PACKET = 8 * 1024 * 1024
+
+
+def raw_worker(spec, simulate):
+    import numpy as np
+    if not simulate:
+        from almond_axol.utils.affinity import pin_background
+        pin_background()
+    output = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    camera = None
+    source_id = str(uuid.uuid4())
+    try:
+        if not simulate:
+            from almond_axol.video.zed_sdk import ZedSdkCameraConfig, ZedSdkCamera, ZedSdkStereoCamera
+            stereo = spec["slot"] == "overhead"
+            config = ZedSdkCameraConfig(serial=int(spec["serial"]), fps=None,
+                width=960, height=600, color_mode="bgr", stereo=stereo)
+            camera = (ZedSdkStereoCamera if stereo else ZedSdkCamera)(config)
+            camera.connect()
+            views = [camera.left_view, camera.right_view] if stereo else [camera]
+        sequence = 0
+        while True:
+            began = time.monotonic()
+            sequence += 1
+            images, times = [], []
+            count = 2 if spec["slot"] == "overhead" else 1
+            for index in range(count):
+                if simulate:
+                    image = np.zeros((600, 960, 4), dtype=np.uint8)
+                    image[:, :, 1] = 90
+                    image[200:300, (sequence * 9) % 800: (sequence * 9) % 800 + 100, :3] = 180
+                    image[:, :, 3] = 255
+                    captured = time.monotonic()
+                else:
+                    deadline = time.monotonic() + 3.
+                    while True:
+                        try:
+                            image, captured_perf, received = views[index].read_latest_bgra_with_ts()
+                            break
+                        except RuntimeError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(.02)
+                    age = time.perf_counter() - received
+                    if image.shape != (600, 960, 4) or not 0 <= age <= .5:
+                        raise ValueError("Native camera frame stale or wrong resolution")
+                    exposure_age = time.perf_counter() - captured_perf
+                    if not math.isfinite(exposure_age) or not 0 <= exposure_age <= .5:
+                        raise ValueError("Camera exposure timestamp stale or invalid")
+                    captured = time.monotonic() - exposure_age
+                images.append(np.array(image, copy=True, order="C"))
+                times.append(captured)
+            payload = b"".join(image.tobytes() for image in images)
+            header = dict(source_id=source_id, sequence=sequence, seen=min(times),
+                latest_seen=max(times), timestamp_basis="sdk_capture_perf_robot_monotonic",
+                length=len(payload))
+            output.write(json.dumps(header).encode() + b"\n" + payload)
+            output.flush()
+            time.sleep(max(0, .1 - (time.monotonic() - began)))
+    except Exception as error:
+        output.write(json.dumps(dict(error=str(error)[:300], length=0)).encode() + b"\n")
+        output.flush()
+    finally:
+        if camera is not None:
+            camera.disconnect()
+
+
+class NativeCapture:
+    def __init__(self, spec, simulate, lock_fd):
+        self.spec, self.latest, self.error = spec, None, None
+        self.gate = threading.Lock()
+        args = [sys.executable, "-u", __file__, "--worker", json.dumps(spec)]
+        if simulate:
+            args.append("--simulate")
+        self.process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=sys.stderr,
+            pass_fds=(lock_fd,) if lock_fd is not None else ())
+        threading.Thread(target=self.pump, daemon=True).start()
+
+    def pump(self):
+        import numpy as np
+        try:
+            while True:
+                line = self.process.stdout.readline(8193)
+                if not line or len(line) > 8192:
+                    raise ValueError("Camera worker ended")
+                header = json.loads(line)
+                if "error" in header:
+                    raise ValueError(header["error"])
+                expected = 600 * 960 * 4 * (2 if self.spec["slot"] == "overhead" else 1)
+                if header["length"] != expected:
+                    raise ValueError("Invalid raw camera packet")
+                payload = bytearray(expected)
+                offset = 0
+                while offset < expected:
+                    part = self.process.stdout.read(expected - offset)
+                    if not part:
+                        raise ValueError("Camera worker truncated frame")
+                    payload[offset:offset + len(part)] = part
+                    offset += len(part)
+                images = np.frombuffer(payload, np.uint8).reshape((-1, 600, 960, 4))
+                with self.gate:
+                    self.latest = (header, images)
+        except Exception as error:
+            self.error = str(error)
+
+    def snapshot(self):
+        with self.gate:
+            latest = self.latest
+        if latest is None or not 0 <= time.monotonic() - latest[0]["seen"] <= .5:
+            return None
+        return latest
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.process.stdout.close()
+
+
+class Congestion:
+    """Hysteresis uses robot-clock acknowledgment age, never PC wall time."""
+    def __init__(self):
+        self.fps, self.healthy_since = 10, None
+
+    def update(self, age, now):
+        if age > .6:
+            self.fps, self.healthy_since = 5, None
+        elif age < .3:
+            if self.healthy_since is None:
+                self.healthy_since = now
+            if now - self.healthy_since >= 5:
+                self.fps = 10
+        else:
+            self.healthy_since = None
+        return self.fps
+
+
+class Encoder:
+    def __init__(self, deliver, simulate=False):
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+        Gst.init(None)
+        self.Gst = Gst
+        self.deliver = deliver
+        self.metadata = {}
+        # Bounded QP preserves detail. Lower capture cadence absorbs congestion.
+        codec = ("x265enc tune=zerolatency speed-preset=ultrafast key-int-max=5 qp=22" if simulate else
+            "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h265enc "
+            "copy-timestamp=true bitrate=4000000 control-rate=0 qp-range=20,24:20,24:20,24 "
+            "iframeinterval=5 idrinterval=5 insert-sps-pps=true num-B-Frames=0")
+        self.pipeline = Gst.parse_launch(
+            "appsrc name=input is-live=true format=time block=true max-bytes=18432000 "
+            "caps=video/x-raw,format=BGRx,width=1920,height=1200,framerate=10/1 ! "
+            + codec + " ! h265parse config-interval=-1 ! "
+            "video/x-h265,stream-format=byte-stream,alignment=au ! "
+            "appsink name=output emit-signals=true sync=false max-buffers=2 drop=false")
+        self.source = self.pipeline.get_by_name("input")
+        self.pipeline.get_by_name("output").connect("new-sample", self.sample)
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def sample(self, sink):
+        sample = sink.emit("pull-sample")
+        buffer = sample.get_buffer()
+        header = self.metadata.pop(buffer.pts, None)
+        if header is not None:
+            header["keyframe"] = not buffer.has_flags(self.Gst.BufferFlags.DELTA_UNIT)
+            self.deliver(header, buffer.extract_dup(0, buffer.get_size()))
+        return self.Gst.FlowReturn.OK
+
+    def push(self, header, image):
+        if len(self.metadata) >= 4:
+            raise ValueError("Hardware encoder backlog exceeded")
+        stamp = header["frame_id"] * 100000000
+        self.metadata[stamp] = header
+        buffer = self.Gst.Buffer.new_wrapped(image.tobytes())
+        buffer.pts = buffer.dts = stamp
+        buffer.duration = 100000000
+        if self.source.emit("push-buffer", buffer) != self.Gst.FlowReturn.OK:
+            raise ValueError("Hardware encoder rejected frame")
+        message = self.pipeline.get_bus().pop_filtered(self.Gst.MessageType.ERROR)
+        if message:
+            error, detail = message.parse_error()
+            raise ValueError(str(error) + " " + str(detail))
+
+    def close(self):
+        self.pipeline.set_state(self.Gst.State.NULL)
+
+
+async def stream(socket, specs, simulate, lock_fd, existing=None):
+    import numpy as np
+    from arm_interlock import Interlock
+    generation = str(uuid.uuid4())
+    captures = existing or [NativeCapture(spec, simulate, lock_fd) for spec in specs if spec["status"] == "opening"]
+    health = Interlock()
+    histories = {spec["slot"]: deque(maxlen=128) for spec in specs}
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Queue(maxsize=2)
+    waiting_keyframe = False
+
+    def offer(header, payload):
+        nonlocal waiting_keyframe
+        if ready.full():
+            while not ready.empty():
+                ready.get_nowait()
+            waiting_keyframe = True
+        if waiting_keyframe and not header["keyframe"]:
+            return
+        waiting_keyframe = False
+        ready.put_nowait((header, payload))
+
+    try:
+        encoder = Encoder(lambda header, payload: loop.call_soon_threadsafe(offer, header, payload), simulate)
+    except Exception:
+        for capture in captures:
+            await asyncio.to_thread(capture.stop)
+        raise
+    tuner = Congestion()
+    emitted = {}
+    latest_ack = time.monotonic()
+
+    async def acknowledgments():
+        nonlocal latest_ack
+        async for raw in socket:
+            value = json.loads(raw)
+            if value.get("kind") != "video_ack" or value.get("generation") != generation:
+                raise ValueError("Invalid stream acknowledgment")
+            stamp = emitted.pop(value.get("frame_id"), None)
+            if stamp is not None:
+                latest_ack = time.monotonic()
+                tuner.update(latest_ack - stamp, latest_ack)
+
+    async def produce():
+        frame_id = 0
+        while True:
+            began = time.monotonic()
+            frame_id += 1
+            image = np.zeros((HEIGHT, WIDTH, 4), np.uint8)
+            image[:, :, 3] = 255
+            cameras, feeds = [], []
+            for spec in specs:
+                capture = next((c for c in captures if c.spec["slot"] == spec["slot"]), None)
+                latest = capture.snapshot() if capture else None
+                feeds.append(dict(slot=spec["slot"], serial=spec["serial"],
+                    status="live" if latest else "stale", detail=(capture.error if capture and capture.error else "H.265 continuous stream")))
+                if latest:
+                    header, images = latest
+                    slot = spec["slot"]
+                    camera = dict(slot=slot, source_id=header["source_id"], sequence=frame_id,
+                        seen=header["seen"], latest_seen=header["latest_seen"],
+                        native_sequence=header["sequence"], stream_generation=generation,
+                        frame_id=frame_id, timestamp_basis=header["timestamp_basis"])
+                    cameras.append(camera)
+                    if slot == "overhead":
+                        image[:600, :960] = images[0]
+                        image[:600, 960:] = images[1]
+                    else:
+                        x = 0 if slot == "left_arm" else 960
+                        image[600:, x:x + 960] = images[0]
+                    published = time.monotonic()
+                    histories[slot].append(dict(sequence=frame_id, seen=camera["seen"],
+                        latest_seen=camera["latest_seen"], published=published,
+                        stream_generation=generation, frame_id=frame_id))
+                    health.publish_snapshot(".camera-" + slot, dict(live=True,
+                        source_id=camera["source_id"], seen=camera["seen"],
+                        history=list(histories[slot]), policy_history=list(histories[slot])))
+                else:
+                    health.publish_snapshot(".camera-" + spec["slot"], dict(live=False))
+            header = dict(version=2, codec="hevc", generation=generation,
+                frame_id=frame_id, width=WIDTH, height=HEIGHT, fps=tuner.fps,
+                cameras=cameras, feeds=feeds, simulation=simulate)
+            await asyncio.to_thread(encoder.push, header, image)
+            if time.monotonic() - latest_ack > .6:
+                tuner.update(1., time.monotonic())
+            await asyncio.sleep(max(0, 1 / tuner.fps - (time.monotonic() - began)))
+
+    async def transmit():
+        while True:
+            header, payload = await ready.get()
+            now = time.monotonic()
+            header["age_ms"] = int(1000 * max((now - c["seen"] for c in header["cameras"]), default=0))
+            data = json.dumps(header, allow_nan=False, separators=(",", ":")).encode()
+            if len(data) > 32768 or len(payload) > MAX_PACKET:
+                raise ValueError("Encoded stream packet exceeds bounds")
+            emitted[header["frame_id"]] = now
+            while len(emitted) > 32:
+                del emitted[next(iter(emitted))]
+            await asyncio.wait_for(socket.send(struct.pack("<I", len(data)) + data + payload), 2.)
+
+    jobs = [asyncio.create_task(work()) for work in (produce, transmit, acknowledgments)]
+    try:
+        done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+        for job in done:
+            job.result()
+    finally:
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        await asyncio.to_thread(encoder.close)
+        for capture in captures:
+            await asyncio.to_thread(capture.stop)
+        for spec in specs:
+            health.publish_snapshot(".camera-" + spec["slot"], dict(live=False))
+
+
+if __name__ == "__main__":
+    raw_worker(json.loads(sys.argv[2]), "--simulate" in sys.argv)

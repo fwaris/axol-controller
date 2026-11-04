@@ -845,6 +845,87 @@ module ArmTests =
                 runtime.DisconnectAsync().GetAwaiter().GetResult()
         }
 
+    [<Theory>]
+    [<InlineData(true, false)>]
+    [<InlineData(false, false)>]
+    [<InlineData(true, true)>]
+    let ``fresh input and snapshot reads bypass delayed arm status processing`` keepInput requestStop =
+        task {
+            use simulator = new ArmSimulator()
+            let runtime = ArmRuntime()
+            use entered = new ManualResetEventSlim(false)
+            use release = new ManualResetEventSlim(false)
+
+            runtime.StatusChanged.Add(fun status ->
+                if status.Phase = MovingArms && not entered.IsSet then
+                    entered.Set()
+                    release.Wait(TimeSpan.FromSeconds 3.) |> ignore)
+
+            let feed () =
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+            try
+                runtime.Connect(simulator.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                runtime.Submit EnableArmJoints
+                do! until runtime false (phase HoldingArms)
+                runtime.Submit(PlanArmAction(TranslateHand(LeftArm, { Forward = 0.; Left = 0.; Up = 0.03 })))
+                do! until runtime false (phase ReadyArmPlan)
+                let plan = runtime.Snapshot.Telemetry.Value.Plan.Value
+                feed ()
+                runtime.Submit(StartArmPlan plan.Id)
+                let waiting = Stopwatch.StartNew()
+
+                while not entered.IsSet && waiting.Elapsed < TimeSpan.FromSeconds 3. do
+                    feed ()
+                    do! Task.Delay 10
+
+                Assert.True(entered.IsSet, "Moving receipt did not arrive")
+
+                let read =
+                    Task.Factory.StartNew(
+                        (fun () -> runtime.Snapshot),
+                        CancellationToken.None,
+                        TaskCreationOptions.LongRunning,
+                        TaskScheduler.Default
+                    )
+
+                for index in 1..40 do
+                    if keepInput then
+                        feed ()
+
+                    if requestStop && index = 10 then
+                        runtime.Stop()
+
+                    do! Task.Delay 10
+
+                let responsive = read.IsCompleted
+                release.Set()
+                let! _ = read.WaitAsync(TimeSpan.FromSeconds 2.)
+
+                for _ in 1..20 do
+                    feed ()
+                    do! Task.Delay 10
+
+                let status = runtime.Snapshot.Telemetry.Value
+
+                if keepInput && not requestStop then
+                    Assert.True(
+                        status.Phase = MovingArms,
+                        $"Fresh heartbeat stopped during delayed status: {status.Reason}"
+                    )
+                else
+                    Assert.Equal(HoldingArms, status.Phase)
+                    Assert.True(status.Plan.IsNone, "Fresh input must not resume an expired plan")
+
+                Assert.True(responsive, "UI snapshot read waited for arm-command/status processing")
+            finally
+                release.Set()
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
 module ArmTimeoutTests =
     [<Theory>]
     [<InlineData(1.0, false, false)>]
@@ -1129,3 +1210,28 @@ module PolicyProtocolTests =
                 (TaskCommand("task_pulse", sprintf "{\"%s\":null}" field))
             |> ignore)
         |> ignore
+
+
+module FingertipFloorProtocolTests =
+    [<Fact>]
+    let ``Manual operator plans preserve height without granting movement authority`` () =
+        let token = Guid.NewGuid()
+
+        let command =
+            PlanOperatorAction
+                { Action = AdjustJoint(LeftArm, Wrist3, 0.01)
+                  Workspace = None
+                  MinimumTipHeight = Some 0.51
+                  Token = token
+                  Planner = SdkPlanner
+                  Checks = FullChecks }
+
+        use document =
+            JsonDocument.Parse(ArmProtocol.encode (ArmFixtures.telemetry ()) 1L ArmAuthority.empty command)
+
+        let wire = document.RootElement
+        Assert.Equal(0.51, wire.GetProperty("minimum_tip_height").GetDouble())
+        Assert.Equal(2, wire.GetProperty("tip_height_version").GetInt32())
+        Assert.Equal("model_led", wire.GetProperty("table_mode").GetString())
+        Assert.Equal(string token, wire.GetProperty("operator_token").GetString())
+        Assert.False(fst (wire.TryGetProperty "can_move"))

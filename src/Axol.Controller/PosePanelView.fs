@@ -421,7 +421,7 @@ module PosePanelView =
               if presentation.Active then
                   text presentation.Status 12. ]
 
-    let view (model: Model) dispatch : IView =
+    let legacyView (model: Model) dispatch : IView =
         let ui = model.PosePanel
         let presentation = PosePresentation.derive model
         let preparation = model.Workspace.Preparation
@@ -609,3 +609,54 @@ module PosePanelView =
                           ScrollViewer.content content ] ] ]
         |> View.withKey "focused-pose-panel"
         :> IView
+
+
+    let view (model: Model) dispatch : IView =
+        let selected = model.PosePanel.Selected
+        let target = selected |> Option.defaultValue Axol.Motion.VrReady
+
+        let available =
+            model.Workspace.Run.IsNone
+            && (model.Arms.Telemetry
+                |> Option.forall (fun arm -> arm.Phase <> MovingArms && arm.Phase <> PlanningArms))
+
+        let canAct = selected.IsSome && OperatorControls.poseActionsAvailable model
+
+        stack
+            [ button "BackFromPoses" "← Back" true (PoseControls ClosePosePanel) dispatch
+              text "Set pose" 20.
+              if model.Workspace.TipHeightEnabled then
+                  text
+                      (match PolicyTrial.minimumTipHeight model.Policy with
+                       | Ok height -> $"Gripper surfaces ≥ {height + Axol.Motion.SurfacePolicy.Margin:F3} m"
+                       | Error error -> error)
+                      12.
+              for pose, description in
+                  [ Axol.Motion.VrReady, "Slightly bent elbows"
+                    Axol.Motion.TableReady, "Recorded operating pose" ] do
+                  button
+                      (if pose = Axol.Motion.VrReady then
+                           "SelectVrReady"
+                       else
+                           "SelectTableReady")
+                      (Axol.Motion.DefaultPose.name pose + " · " + description)
+                      available
+                      (PoseControls(SelectDefaultPose pose))
+                      dispatch
+              row
+                  [ button
+                        "PreviewOperatorPose"
+                        "Preview"
+                        canAct
+                        (Operator(RequestOperator(PreviewOperatorPose target)))
+                        dispatch
+                    button
+                        "MoveOperatorPose"
+                        ("Move to " + Axol.Motion.DefaultPose.name target)
+                        canAct
+                        (Operator(RequestOperator(MoveOperatorPose target)))
+                        dispatch ]
+              text model.Operator.Notice 13.
+              match model.Operator.Stage with
+              | OperatorProblem _ -> button "PoseFailureDetails" "Details" true (Operator OpenOperatorDetails) dispatch
+              | _ -> () ]

@@ -6,6 +6,7 @@ import base64
 import asyncio
 import io
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -66,6 +67,49 @@ def write_worker(output, header, jpeg=b""):
     output.flush()
 
 
+def policy_receipt(header, captured, published):
+    """Robot-local proof of a fresh native capture; previews cannot mint one."""
+    sequence=header.get('sequence')
+    if (not header.get('policy_images') or type(sequence) is not int or sequence<1
+        or not all(math.isfinite(value) for value in (captured,published))
+        or not 0<=published-captured<=.5):
+        return None
+    receipt=dict(sequence=sequence,seen=captured,published=published)
+    if 'policy_latest_at' in header:
+        latest=header['policy_latest_at']
+        if not math.isfinite(latest) or not captured<=latest<=published or latest-captured>.15:
+            return None
+        receipt['latest_seen']=latest
+    return receipt
+
+
+def read_policy_frames(selected):
+    """Freeze native inputs before encoding; use SDK receive times, not pipe arrival."""
+    frames={}
+    times=[]
+    for name,source in selected.items():
+        raw,_,received=source.read_latest_bgra_with_ts()
+        age=time.perf_counter()-received
+        if raw.shape[:2]!=(600,960) or not math.isfinite(age) or not 0<=age<=.5:
+            raise ValueError("Policy requires fresh native 960x600 camera frames")
+        times.append(time.monotonic()-age)
+        frames[name]=raw[:,:,:3].copy()
+    if not times or max(times)-min(times)>.15:
+        raise ValueError("Policy stereo views are not synchronized within 150 ms")
+    return frames,min(times),max(times)
+
+
+async def capture_policy_batch(captures):
+    """Recapture a bounded number of times rather than accepting misaligned views."""
+    spread=0.
+    for _ in range(3):
+        batch=await asyncio.gather(*(asyncio.to_thread(capture.policy_snapshot) for capture in captures))
+        spread=max(item.get("latest_seen",item["seen"]) for item in batch)-min(item["seen"] for item in batch)
+        if spread<=.15:
+            return batch
+    raise ValueError(f"Policy views are not synchronized within 150 ms ({spread*1000:.1f} ms); capture fresh views")
+
+
 def worker(spec, simulate):
     # Native camera open/grab is isolated from the base and the other cameras.
     # Keep SDK/native logs away from the binary frame pipe.
@@ -118,25 +162,25 @@ def worker(spec, simulate):
         def policy_images():
             if simulate:
                 from PIL import Image
+                seen=time.monotonic()
                 jpeg, _, _, _ = capture()
                 image = Image.open(io.BytesIO(jpeg)).convert("RGB").resize((960,600))
                 out = io.BytesIO(); image.save(out,format="PNG")
                 encoded = base64.b64encode(out.getvalue()).decode()
-                return ({"head_left":encoded,"head_right":encoded} if spec["slot"]=="overhead"
+                images=({"head_left":encoded,"head_right":encoded} if spec["slot"]=="overhead"
                         else {("left_wrist" if spec["slot"]=="left_arm" else "right_wrist"):encoded})
+                return images,seen,seen
             selected = ({"head_left":camera.left_view,"head_right":camera.right_view} if spec["slot"]=="overhead" and stereo
                         else {("left_wrist" if spec["slot"]=="left_arm" else "right_wrist"):view})
             if spec["slot"]=="overhead" and not stereo:
                 raise ValueError("Policy requires the head stereo pair")
+            frames,seen,latest=read_policy_frames(selected)
             result = {}
-            for name, source in selected.items():
-                raw, _, received = source.read_latest_bgra_with_ts()
-                if raw.shape[:2]!=(600,960) or time.perf_counter()-received>.5:
-                    raise ValueError("Policy requires fresh native 960x600 camera frames")
-                ok, encoded = cv2.imencode(".png",raw[:,:,:3])
+            for name,raw in frames.items():
+                ok, encoded = cv2.imencode(".png",raw)
                 if not ok: raise ValueError("Policy PNG encoding failed")
                 result[name] = base64.b64encode(encoded).decode()
-            return result
+            return result,seen,latest
         sequence = 0
         for line in sys.stdin.buffer:
             if line not in (b"GET\n", b"POLICY\n"):
@@ -148,9 +192,9 @@ def worker(spec, simulate):
                 sequence += 1
                 header = dict(status="live", sequence=sequence, width=width, height=height, capture_age_ms=capture_age_ms, length=len(jpeg))
                 if line == b"POLICY\n":
-                    began = time.monotonic()
-                    header["policy_images"] = policy_images()
-                    header["capture_age_ms"] += (time.monotonic()-began)*1000
+                    images,seen,latest=policy_images()
+                    header.update(policy_images=images,policy_captured_at=seen,policy_latest_at=latest)
+                    header["capture_age_ms"]=(time.monotonic()-seen)*1000
                 write_worker(output, header, jpeg)
             except Exception as error:
                 write_worker(output, dict(status="fault", detail=str(error)[:200], length=0))
@@ -201,35 +245,48 @@ class Capture:
         health = Interlock()
         source = str(uuid.uuid4())
         history = []
+        policy_history = []
         try:
             header, _ = self.read_packet()
             if header["status"] != "ready":
                 raise RuntimeError(header.get("detail", "Camera startup failed"))
             while self.process.poll() is None:
                 want_policy = self.policy_request.is_set()
-                self.policy_request.clear()
+                if want_policy:self.policy_request.clear()
                 self.process.stdin.write(b"POLICY\n" if want_policy else b"GET\n")
                 self.process.stdin.flush()
                 header, jpeg = self.read_packet()
+                receipt=None
                 if jpeg:
-                    # Worker reports capture age, so buffering cannot refresh an old frame.
-                    captured = time.monotonic() - header.get('capture_age_ms', 60000) / 1000
+                    # Native exposure timestamps survive PNG encoding/pipe transfer.
+                    # Preview-only frames retain their existing age-based timestamp.
+                    published = time.monotonic()
+                    captured = (header['policy_captured_at'] if 'policy_images' in header else
+                                published-header.get('capture_age_ms',60000)/1000)
                     header['source_id'] = source
                     history = (history + [{'sequence': header['sequence'], 'seen': captured}])[-32:]
+                    # Attest native policy frames locally, before their PNGs cross
+                    # the remote link. Preview frames are never capture receipts.
+                    receipt=policy_receipt(header,captured,published)
+                    if receipt is not None:
+                        policy_history = (policy_history + [receipt])[-8:]
                     health.publish_snapshot('.camera-' + self.spec['slot'],
-                        {'live': True, 'seen': captured, 'source_id': source, 'history': history})
+                        {'live': True, 'seen': captured, 'source_id': source,
+                         'history': history, 'policy_history': policy_history})
                 else:
                     health.publish_snapshot('.camera-' + self.spec['slot'], {'live': False})
                 if want_policy:
                     with self.gate:
                         self.policy = ({"slot":self.spec["slot"],"source_id":source,"sequence":header.get("sequence"),
-                                        "seen":captured,"images":header.get("policy_images",{})} if jpeg and "policy_images" in header else None)
+                                        "seen":captured,"latest_seen":header.get("policy_latest_at",captured),
+                                        "images":header.get("policy_images",{})} if receipt is not None else None)
                     self.policy_ready.set()
                 with self.gate:
                     self.status = header["status"]
                     self.detail = header.get("detail", f"Preview only · {self.spec['eye']} eye" if self.spec["slot"] == "overhead" else "Preview only")
                     self.latest = (header, jpeg, time.monotonic()) if jpeg else None
-                time.sleep(1 / PREVIEW_FPS)
+                # Preview cadence must not stagger a requested multi-camera shot.
+                self.policy_request.wait(1 / PREVIEW_FPS)
         except Exception as error:
             health.publish_snapshot('.camera-' + self.spec['slot'], {'live': False})
             with self.gate:
@@ -284,6 +341,8 @@ async def serve(args):
     specs = camera_specs(settings)
     owner = None
     captures = []
+    native_captures = []
+    policy_gate=asyncio.Lock()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -292,18 +351,45 @@ async def serve(args):
             pass
 
     async def handle(socket):
-        nonlocal owner, captures
+        nonlocal owner, captures, native_captures
         try:
             hello = json.loads(await asyncio.wait_for(socket.recv(), 5))
             if hello != {"version": 1, "kind": "hello", "token": token}:
                 await socket.close(1008, "Invalid camera session")
+                return
+            if not args.simulate and socket.request.path != "/stream":
+                await socket.close(1008, "This adapter requires the H.265 streaming app")
+                return
+            if socket.request.path == "/stream":
+                if owner is not None:
+                    raise ValueError("Camera viewer already connected")
+                await socket.send(json.dumps(dict(supported=not args.simulate, version=2, clock=time.monotonic())))
+                if args.simulate:
+                    return
+                owner = socket
+                from video_stream import stream
+                try:
+                    await stream(socket, specs, args.simulate, args.lock_fd, native_captures)
+                except Exception as error:
+                    await socket.close(1011, str(error)[:120])
+                finally:
+                    for capture in native_captures:
+                        await asyncio.to_thread(capture.stop)
+                    owner = None
+                    native_captures = []
                 return
             if socket.request.path == "/policy":
                 if not captures:
                     raise ValueError("Connect the normal camera previews first")
                 if json.loads(await asyncio.wait_for(socket.recv(),5)) != {"kind":"capture_policy"}:
                     raise ValueError("Expected policy snapshot request")
-                captured = await asyncio.gather(*(asyncio.to_thread(capture.policy_snapshot) for capture in captures))
+                try:
+                    async with policy_gate:
+                        captured=await asyncio.wait_for(capture_policy_batch(captures),3.)
+                except (ValueError,asyncio.TimeoutError) as error:
+                    reason=str(error) or "Native camera capture timed out; capture fresh views"
+                    await socket.send(json.dumps(dict(version=1,kind="policy_capture_failed",error=reason[:200],simulation=args.simulate)))
+                    return
                 await socket.send(json.dumps({"version":1,"kind":"policy_observation","cameras":captured,
                     "simulation":args.simulate},allow_nan=False))
                 return
@@ -346,7 +432,14 @@ async def serve(args):
     async with websocket_server(handle, "127.0.0.1", args.port, max_size=4096, max_queue=1, compression=None):
         # Open the physical cameras before the motor adapter begins timed traffic.
         # Native camera initialization can stall the shared Jetson capture daemon.
-        captures = [Capture(spec, args.simulate, args.lock_fd) for spec in specs]
+        if args.simulate:
+            captures = [Capture(spec, args.simulate, args.lock_fd) for spec in specs]
+        else:
+            from video_stream import NativeCapture
+            native_captures = [NativeCapture(spec, False, args.lock_fd) for spec in specs if spec["status"] == "opening"]
+            deadline = time.monotonic() + 26
+            while any(c.snapshot() is None and c.error is None for c in native_captures) and time.monotonic() < deadline:
+                await asyncio.sleep(.05)
         deadline = time.monotonic() + 26
         while any(capture.snapshot()[0]["status"] == "opening" for capture in captures) and time.monotonic() < deadline and not stop.is_set():
             await asyncio.sleep(.05)
@@ -355,7 +448,7 @@ async def serve(args):
                 capture.stop()
         print(f"VIDEO_READY port={args.port}", flush=True)
         await stop.wait()
-        for capture in captures:
+        for capture in captures + native_captures:
             capture.stop()
 
 

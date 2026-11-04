@@ -1,0 +1,50 @@
+{
+  "live_read_only": {
+    "age_ms": 473.1703313300386,
+    "bytes": 119815662,
+    "fps": 10,
+    "frames": 3191,
+    "max_age_ms": 995.2328278450295,
+    "seconds": 334.1073357,
+    "actual_fps": 9.550822921365745,
+    "video_mbps": 2.8689142487451225
+  },
+  "display": {
+    "blank_transitions": 0,
+    "max_gap_ms": 932.1863,
+    "presented": 7612
+  },
+  "local_recorded_fixture": {
+    "encoder": "PC NVENC HEVC QP22, no B frames",
+    "fixture": "recorded training start",
+    "max_gripper_delta": 0.01953125,
+    "max_joint_delta_degrees": 1.7904931097838226,
+    "prepared_image_max_rgb_error": 2,
+    "prepared_image_mean_rgb_error": 0.24857855902777778,
+    "repeat_max_delta": 0
+  },
+  "qualification": "Read-only stream and repeated task Preview. Recorded-image comparison used PC NVENC; uploading that fixture to Jetson was not approved.",
+  "final_live_read_only": {
+    "age_ms": 337.96146197710186,
+    "bytes": 51139216,
+    "fps": 10,
+    "frames": 1393,
+    "max_age_ms": 1014.7641280200332,
+    "seconds": 144.3339716,
+    "actual_fps": 9.65122752847466,
+    "video_mbps": 2.8344936639989196
+  },
+  "final_display": {
+    "blank_transitions": 0,
+    "max_gap_ms": 1050.1616,
+    "presented": 3141
+  },
+  "validation": {
+    "fsharp": 381,
+    "python": 339,
+    "benchmark_build": "passed",
+    "fantomas": "passed",
+    "live_preview": "passed",
+    "physical_motion": "not performed"
+  }
+}

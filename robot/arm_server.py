@@ -23,6 +23,7 @@ import numpy as np
 from arm_interlock import Interlock
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS
 from task_executor import TaskExecutor
+from tip_height import height_floor, bind_height, check_rows, require_binding
 from arm_model import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE
 from sdk_reset import reset_profile, validate_reset_config
 
@@ -159,6 +160,15 @@ class HardwareArms:
         await self.robot.motion_control(left=np.r_[q[:7], self.gripper_target[0] if self.policy_enabled else 0].astype(np.float32),
                                         right=np.r_[q[7:], self.gripper_target[1] if self.policy_enabled else 0].astype(np.float32))
 
+    def commanded_target(self):
+        # Diagnostic-only cache read: detect SDK clipping or silently dropped targets.
+        try:
+            robot=self.robot._robot
+            values=[np.asarray(arm._last_q_commanded,dtype=float) for arm in (robot.left,robot.right)]
+            if any(q.ndim!=1 or len(q)<7 or not np.isfinite(q[:7]).all() for q in values):return None
+            return np.concatenate([q[:7] for q in values])
+        except (AttributeError,TypeError,ValueError):return None
+
     def begin_rest_guard(self, threshold):
         from almond_axol.robot.control import ContactWatchdog
         if not hasattr(self.robot, "torque_residuals"):
@@ -286,10 +296,9 @@ class PlanningSession:
                 identity = str(uuid.uuid4())
                 self.process.stdin.write(json.dumps(dict(request, request_id=identity), allow_nan=False).encode()+b"\n")
                 await asyncio.wait_for(self.process.stdin.drain(), 3)
-                raw = await asyncio.wait_for(self.process.stdout.readline(), 300)
-                if not raw.endswith(b"\n") or len(raw) > (32 if request.get("action",{}).get("kind","").startswith("preparation_") else 8)*1024*1024:
-                    raise ValueError("Planner result exceeded bounds or worker exited")
-                result = json.loads(raw)
+                from planner_wire import read_response
+                result = await read_response(self.process.stdout,
+                    (32 if request.get("action",{}).get("kind","").startswith("preparation_") else 8)*1024*1024)
                 if result.get("request_id") != identity:
                     raise ValueError("Stale/reordered planner response")
                 return result
@@ -303,12 +312,12 @@ class PlanningSession:
 
 
 class ArmController:
-    def __init__(self, backend, interlock, clock=time.monotonic, remote_authority_required=False):
+    def __init__(self, backend, interlock, clock=time.monotonic, remote_authority_required=False, remote_timeout_ms=500):
         self.backend = backend
         self.interlock = interlock
         self.clock = clock
         from arm_authority import RemoteAuthority
-        self.remote_authority=RemoteAuthority(clock,remote_authority_required)
+        self.remote_authority=RemoteAuthority(clock,remote_authority_required,remote_timeout_ms)
         self.state = State()
         self.operation = None  # at most one enabling/planning resource
         self.navigation_pose = None
@@ -316,12 +325,15 @@ class ArmController:
         self.preparation = Preparation(self)
         self.target = None     # latest target only, never a network trajectory queue
         self.last_tick = clock()
+        self.planner_warmup = None
         self.closed = False
         self.planning_session = PlanningSession(backend.simulation, lambda: dict(generation=self.state.generation, epoch=self.state.epoch))
         self.policy_observation = None
         self.policy_delivery = None
         self.policy_sent_plan = None
         self.policy_initialized = False
+        from operator_control import OperatorControl
+        self.operator = OperatorControl(self)
         self.tasks = TaskExecutor(self)
 
     def readonly_reason(self, q, reason):
@@ -347,6 +359,8 @@ class ArmController:
         from preparation import Preparation
         self.preparation = Preparation(self)
         self.policy_initialized = False
+        from operator_control import OperatorControl
+        self.operator = OperatorControl(self)
         self.state = State(phase="connecting", generation=str(uuid.uuid4()), epoch=self.state.epoch + 1)
         try:
             await self.backend.open()
@@ -357,13 +371,33 @@ class ArmController:
                                  measured=tuple(q), seen=self.clock()-age,
                                  baseline=tuple(q) if self.backend.simulation else None,
                                  reason=str(fault) if fault else self.readonly_reason(q, self.state.reason))
+            self.planner_warmup = asyncio.create_task(self.warm_planner())
         except Exception as error:
             self.state = replace(self.state, phase="faulted", fault=str(error), reason=str(error))
 
+    async def warm_planner(self):
+        try:
+            began = self.clock()
+            result = await self.planning_session.request(dict(warmup=True))
+            if not result.get('ok'):
+                raise ValueError(result.get('error', 'Planner warmup failed'))
+            self.tasks.diagnostic('planner_warmed', seconds=self.clock()-began,
+                                  worker_seconds=result.get('worker_seconds'),stages=result.get('timings'))
+            self.interlock.publish_snapshot('.planner',dict(phase='ready',generation=self.state.generation,
+                worker_seconds=result.get('worker_seconds'),stages=result.get('timings'),seen=self.clock()))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.tasks.diagnostic('planner_warmup_failed', reason=str(error))
+
     def stop(self, reason):
+        pose_plan = self.state.plan if self.state.plan and self.state.plan.get("preparation_profile") else None
+        self.operator.revoke()
         self.remote_authority.revoke()
         self.preparation.interrupt(reason)
         task_run = (self.tasks.run or {}).get("id")
+        continuous_diagnostics = self.tasks.continuous()
+        self.tasks.diagnostic("stop",reason=reason)
         self.tasks.cancel()
         state = self.state
         self.policy_observation = None
@@ -384,9 +418,14 @@ class ArmController:
         self.state = replace(state, epoch=state.epoch+1, phase=phase, plan=None,
                              last_authority=0, reason=reason)
         if task_run is not None:
-            self.policy_delivery = dict(kind="task_failed",run_id=task_run,reason=reason)
+            self.policy_delivery = dict(kind="task_failed",run_id=task_run,reason=reason,**(dict(diagnostics=list(self.tasks.trace)[-24:]) if continuous_diagnostics else {}))
+        elif pose_plan is not None:
+            # Preserve the triggering targets before Stop replaces them with hold.
+            # A diagnostic receipt grants no authority and survives operator-token revocation.
+            self.policy_delivery = dict(kind="task_motion_diagnostics",generation=state.generation,
+                epoch=self.state.epoch,plan_id=pose_plan["id"],diagnostics=list(self.tasks.trace)[-24:])
 
-    async def enable(self, policy=False):
+    async def enable(self, policy=False, notify=True):
         try:
             deadline = self.clock() + 3
             while not self.interlock.stationary():
@@ -404,7 +443,7 @@ class ArmController:
             if policy:
                 await self.backend.enable_policy()
                 self.policy_initialized = True
-                self.policy_delivery = {"kind":"initialized"}
+                if notify:self.policy_delivery = {"kind":"initialized"}
             else:
                 await self.backend.enable()
             q, age = await self.backend.read()
@@ -461,7 +500,7 @@ class ArmController:
         if self.state.phase == "moving":
             paused = ("Native SDK reset exceeded its 30-second playback limit" if self.state.plan.get("native_reset") and now-self.state.started >= 30 else
                       f"Control-loop gap {gap*1000:.1f} ms exceeds 50 ms" if gap > .05 else
-                      "Remote movement authority expired; 500 ms budget" if self.remote_authority.expired(self.state.last_authority) else
+                      f"Remote movement authority expired; {self.remote_authority.timeout_ms} ms budget" if self.remote_authority.expired(self.state.last_authority) else
                       f"Arm telemetry age {(now-self.state.seen)*1000:.1f} ms exceeds 100 ms" if now-self.state.seen > .100 else
                       self.interlock.stationary_error())
             if paused is not None:
@@ -495,9 +534,31 @@ class ArmController:
                 else:
                     index = self.preparation.path_index(plan) if plan.get("preparation_profile") else min(int((now-self.state.started)*RATE), len(plan["path"])-1)
                     if index is None:return
+                    previous_target = self.target
                     self.target = np.asarray(plan["path"][index])
+                    if plan.get("preparation_profile"):
+                        last_id,last_at=getattr(self,'pose_tracking_sample',(None,float('-inf')))
+                        if last_id!=plan['id'] or now-last_at>=.25:
+                            self.pose_tracking_sample=(plan['id'],now)
+                            sdk_target=getattr(self.backend,'commanded_target',lambda:None)()
+                            self.tasks.diagnostic('joint_tracking_sample',plan_id=plan['id'],elapsed_s=now-self.state.started,
+                                measured_deg=np.rad2deg(self.state.measured).tolist(),
+                                target_deg=np.rad2deg(self.target).tolist(),
+                                sdk_target_deg=np.rad2deg(sdk_target).tolist() if sdk_target is not None else None,
+                                feedback_age_ms=(now-self.state.seen)*1000)
                     if (plan.get("policy") or plan.get("preparation_profile")) and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(2):
-                        self.stop("Preparation joint tracking error exceeds two degrees" if plan.get("preparation_profile") else "Policy joint tracking error exceeds two degrees")
+                        joint = int(np.argmax(np.abs(np.asarray(self.state.measured)-self.target)))
+                        measured = math.degrees(self.state.measured[joint])
+                        target = math.degrees(self.target[joint])
+                        name = self.backend.model.names[joint]
+                        self.tasks.diagnostic("joint_tracking_failure",plan_id=plan["id"],joint=name,joint_index=joint,
+                            measured_deg=measured,target_deg=target,error_deg=abs(measured-target),
+                            command_step_deg=math.degrees(float(np.max(np.abs(self.target-previous_target)))) if previous_target is not None else None,
+                            path_index=index,elapsed_s=now-self.state.started,
+                            feedback_age_ms=(now-self.state.seen)*1000,loop_gap_ms=gap*1000)
+                        kind = "Preparation" if plan.get("preparation_profile") else "Policy"
+                        self.stop(f"{kind} joint tracking error exceeds two degrees: {name} {abs(measured-target):.2f} deg "
+                                  f"(measured {measured:.2f}, target {target:.2f}; feedback {(now-self.state.seen)*1000:.1f} ms)")
                         return
                     if plan.get("policy"):
                         self.backend.gripper_target = np.asarray(plan["path16"][index])[GRIP_SLOTS]
@@ -519,7 +580,10 @@ class ArmController:
                         self.state = replace(self.state, phase="holding", plan=None,
                                              baseline=tuple(plan["target"]) if plan.get("baseline") == "vr_settled_rest" else self.state.baseline,
                                              reason=f"Target reached; holding (max error {math.degrees(error):.2f}°)")
-                        if plan.get("preparation_profile"): self.preparation.completed(plan)
+                        if plan.get('preparation_binding',{}).get('operator_token') is not None:
+                            self.preparation.stage='idle'
+                            self.operator.event('pose_complete',plan_id=plan['id'])
+                        elif plan.get("preparation_profile"): self.preparation.completed(plan)
                     elif now-self.state.started > plan["duration"]+5:
                         self.stop("Target not reached within 2° tolerance; inspect measured error")
         if self.state.phase == 'navigation':
@@ -532,9 +596,15 @@ class ArmController:
         if self.backend.enabled and self.target is not None:
             if self.state.phase == "moving":
                 self.backend.model.validate(self.target)
+                try:
+                    check_rows(self.backend.model,[self.state.measured,self.target],height_floor(self.state.plan or {}))
+                except ValueError as error:
+                    self.tasks.diagnostic('tip_height_violation',reason=str(error))
+                    self.stop(str(error))
             else:
                 self.backend.model.validate_measured(self.target)
             await self.backend.command(self.target)
+        self.operator.publish()
         self.preparation.publish()
         self.interlock.publish_snapshot('.navigation', {
             'phase': self.state.phase, 'arm_generation': self.state.generation,
@@ -556,7 +626,7 @@ class ArmController:
 
     def status(self):
         state = self.state
-        preview = ({key: value for key, value in state.plan.items() if key not in ("path","path16","links","preparation_preview")}
+        preview = ({key: value for key, value in state.plan.items() if key not in ("path","path16","velocity16","acceleration16","links","preparation_preview","task_trajectory","surface_repair")}
                    if state.plan is not None else None)
         error = (float(np.max(np.abs(np.asarray(state.measured)-self.target)))
                  if state.measured and self.target is not None else 0)
@@ -571,6 +641,7 @@ class ArmController:
     async def handle(self, message):
         sequence = message.get("sequence", 0)
         error = None
+        valid_session = False
         try:
             if message.get("version") != 1 or type(message.get("version")) is not int:
                 raise ValueError("Unsupported protocol")
@@ -579,8 +650,10 @@ class ArmController:
             if type(sequence) is not int or sequence <= self.state.sequence:
                 raise ValueError("Stale or invalid sequence")
             self.state = replace(self.state, sequence=sequence)
-            # Expire before a delayed pulse can renew authority.
+            # Expire before a delayed pulse can renew authority. A control-loop
+            # failure still takes the normal Stop path, including for old pulses.
             await self.tick()
+            valid_session = True
             kind = message.get("kind")
             if kind == "stop":
                 self.stop("Stopped; arm torque retained")
@@ -588,6 +661,10 @@ class ArmController:
                 pass
             elif message.get("epoch") != self.state.epoch or type(message.get("epoch")) is not int:
                 raise ValueError(f"Expired motion epoch (received {message.get('epoch')!r}, current {self.state.epoch}); {self.state.reason}. Review and start a new plan")
+            elif isinstance(kind,str) and kind.startswith("task_operator_"):
+                await self.operator.handle(message)
+            elif self.state.phase == 'operator_wheels' and kind not in ('pulse','task_capabilities'):
+                raise ValueError('Select Arms before arm or task commands')
             elif isinstance(kind,str) and kind.startswith("task_preparation_"):
                 await self.preparation.handle(message)
             elif self.state.phase == "positioning" and kind not in ("pulse",):
@@ -601,7 +678,7 @@ class ArmController:
                     self.preparation.stage="idle";self.preparation.message="Task started explicitly from the verified recorded ready pose"
             elif self.tasks.run is not None and kind not in ("pulse",):
                 raise ValueError("Freeze the active task before manual control")
-            elif self.policy_initialized and kind in ("navigation_hold","exit_navigation","enable"):
+            elif self.policy_initialized and self.operator.mode!='arms' and kind in ("navigation_hold","exit_navigation","enable"):
                 raise ValueError("Policy mode keeps the base parked; disconnect to change control modes")
             elif kind == 'navigation_hold':
                 if self.state.phase != 'holding' or not self.backend.enabled or self.state.fault:
@@ -676,11 +753,19 @@ class ArmController:
                     raise ValueError("Enable arms and hold before planning")
                 if self.clock()-self.state.seen > .100:
                     raise ValueError("Arm telemetry is stale")
-                if self.policy_initialized:
+                if self.policy_initialized and self.operator.mode!='arms':
                     raise ValueError("Leave the policy session by disconnecting before using ordinary arm plans")
                 action = message.get("action")
                 if not isinstance(action, dict):
                     raise ValueError("A typed action is required")
+                if message.get('operator_direct') is True:
+                    self.operator.require(message)
+                    table=self.operator.environment(message)
+                    base=self.interlock.read_snapshot('.base')
+                    check_rows(self.backend.model,[self.state.measured],height_floor(message))
+                    action=dict(action,operator_environment=bind_height(dict(token=self.operator.token,mode=message['table_mode'],base_generation=base['generation'],frame_epoch=base['frame_epoch'],workspace=table),message))
+                    bind_height(action,message)
+                    if table is not None:action['workspace']=table
                 planner = message.get("planner", "sdk")
                 extra_checks = message.get("extra_checks", True)
                 if type(extra_checks) is not bool or (planner != "mathnet" and not extra_checks):
@@ -711,6 +796,14 @@ class ArmController:
                         raise ValueError("Start rejected: " + base_error)
                     if np.max(np.abs(np.asarray(self.state.measured)-plan["start"])) > math.radians(2):
                         raise ValueError("Arm moved since planning; plan again")
+                    environment=plan.get('operator_environment')
+                    if environment is not None:
+                        self.operator.require(dict(operator_token=environment['token']))
+                        require_binding(plan,environment)
+                        check_rows(self.backend.model,[self.state.measured],height_floor(plan))
+                        base=self.interlock.read_snapshot('.base')
+                        if base['generation']!=environment['base_generation'] or base['frame_epoch']!=environment['frame_epoch'] or self.operator.environment(dict(table_mode=environment['mode'],workspace=environment['workspace']))!=environment['workspace']:
+                            raise ValueError('Arm plan environment changed; plan again')
                     if plan.get("preparation_profile"):
                         raise ValueError("Use the explicitly reviewed preparation Start command")
                     if plan.get("policy"):
@@ -745,10 +838,27 @@ class ArmController:
                 self.policy_delivery=dict(kind="task_visualization_failed",request_id=message.get("request_id"),reason=error)
             elif message.get("kind")=="task_predict" and self.tasks.run is not None and self.state.phase=="moving":
                 self.tasks.pause(f"Replacement rejected: {error}",failed=True)
+            elif (valid_session and message.get("kind")=="task_pulse"
+                  and (self.tasks.run is None or message.get("run_id")!=self.tasks.run["id"])):
+                # A local stop may have revoked the run in tick(), before this
+                # in-flight heartbeat arrives. Preserve its failure delivery and
+                # epoch instead of replacing the cause with another Stop. An old
+                # run's heartbeat must not cancel a newly authorized run either.
+                if self.policy_delivery is None:
+                    reason=("Task stopped: "+self.state.reason if self.tasks.run is None
+                            and error=="Expired task authority" else error)
+                    self.policy_delivery=dict(kind="task_failed",run_id=message.get("run_id"),reason=reason)
             else:
+                failed_token=message.get('token') if message.get('kind')=='task_operator_prepare' else self.operator.token
                 self.stop(f"Command rejected: {error}")
+                if str(message.get('kind','')).startswith('task_operator_'):
+                    self.policy_delivery=dict(kind='task_operator',version=1,token=failed_token,stage='failed',reason=error,request_id=message.get('request_id'))
+                elif message.get('kind') in ('task_begin','task_return','task_observe','task_predict'):
+                    self.policy_delivery=dict(kind='task_failed',run_id=message.get('run_id'),reason=error)
         payload = self.policy_delivery
         self.policy_delivery = None
+        if payload is None:
+            payload = self.tasks.delivery()
         if payload is None:
             payload = self.preparation.feedback()
         if payload is None:
@@ -775,6 +885,44 @@ class ArmController:
                 times.append(seen)
         if times and max(times)-min(times)>.25: raise ValueError("Camera skew exceeds 250 ms")
 
+    def task_snapshot_times(self, cameras):
+        """Separate local live-feed health from bounded frozen-image transfer."""
+        # Retain the original three-camera/source and 500 ms live-feed checks.
+        self.check_policy_cameras(cameras, compare_sequence=False)
+        times=[]
+        bounds=[]
+        for camera in cameras:
+            if type(camera.get('sequence')) is not int or camera['sequence'] < 1:
+                raise ValueError('Invalid native camera capture sequence')
+            health=self.interlock.read_snapshot('.camera-'+camera['slot'])
+            now=self.clock()
+            if (not health.get('live') or health.get('source_id') != camera.get('source_id')
+                or not 0 <= now-health['seen'] <= .5):
+                raise ValueError('Policy camera stale or restarted')
+            receipt=next((frame for frame in health.get('policy_history', [])
+                          if frame['sequence']==camera['sequence']), None)
+            if receipt is None:
+                raise ValueError('Native camera capture receipt unavailable; recapture or reconnect')
+            if 'stream_generation' in receipt:
+                if (camera.get('stream_generation') != receipt['stream_generation']
+                    or camera.get('frame_id') != receipt['frame_id']):
+                    raise ValueError('Stream frame identity mismatch')
+            seen,published=receipt['seen'],receipt['published']
+            if not all(math.isfinite(value) for value in (seen,published)) or not 0 <= published-seen <= .5:
+                raise ValueError('Native camera frame was stale before transfer')
+            age=now-seen
+            if not 0 <= now-published or not 0 <= age <= 5.:
+                raise ValueError(f'Camera snapshot transfer expired ({age:.3f} s; limit 5 s); capture fresh views')
+            latest=receipt.get('latest_seen',seen)
+            if not math.isfinite(latest) or not seen<=latest<=published:
+                raise ValueError('Invalid native camera exposure range')
+            bounds.extend((seen,latest))
+            times.append((seen+latest)/2)
+        spread=max(bounds)-min(bounds)
+        if spread > .15:
+            raise ValueError(f'Policy views are not synchronized within 150 ms ({spread*1000:.1f} ms)')
+        return times
+
     @staticmethod
     def check_policy_pose(actual,expected):
         expected=np.asarray(expected)
@@ -788,6 +936,9 @@ class ArmController:
         if self.operation is not None:
             # Let transactional enable finish holding; planning was cancelled.
             await asyncio.gather(self.operation, return_exceptions=True)
+        if self.planner_warmup is not None and not self.planner_warmup.done():
+            self.planner_warmup.cancel()
+            await asyncio.gather(self.planner_warmup, return_exceptions=True)
         await self.planning_session.close()
         await self.backend.close()
         self.interlock.leave()  # only after SDK confirms bus/core teardown
@@ -799,7 +950,8 @@ async def serve(backend, interlock, port, token, stopped):
     from websockets.asyncio.server import serve as websocket_server
     from websockets.exceptions import ConnectionClosed
     from websockets.protocol import State as SocketState
-    controller = ArmController(backend, interlock, remote_authority_required=True)
+    from remote_link import configured_timeout_ms
+    controller = ArmController(backend, interlock, remote_authority_required=True,remote_timeout_ms=configured_timeout_ms())
     owner = None
     owner_released = asyncio.Event()
     owner_released.set()
@@ -810,7 +962,7 @@ async def serve(backend, interlock, port, token, stopped):
         try:
             if socket.request.path == "/authority":
                 from arm_authority import serve_authority
-                await serve_authority(socket,controller,token,lambda:owner is not None and owner.state==SocketState.OPEN)
+                await serve_authority(socket,controller,token,lambda:owner is not None and owner.state==SocketState.OPEN,controller.tasks.diagnostic)
                 return
             if socket.request.path != "/arms":
                 raise ValueError("Use /arms")
@@ -827,7 +979,7 @@ async def serve(backend, interlock, port, token, stopped):
             claimed = True
             await controller.claim()
             await socket.send(json.dumps({"version": 1, "kind": "hello", "sequence": 0, "ok": controller.state.fault is None,
-                                          "error": controller.state.fault, "status": controller.status(), "remote_authority":{"version":1,"budget_ms":500}}, allow_nan=False))
+                                          "error": controller.state.fault, "status": controller.status(), "remote_authority":{"version":1,"budget_ms":controller.remote_authority.timeout_ms}}, allow_nan=False))
             async for raw in socket:
                 if not isinstance(raw, str):
                     raise ValueError("Text JSON required")

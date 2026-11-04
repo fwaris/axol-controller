@@ -12,17 +12,25 @@ module BasicPlanner =
         | Ok value -> value
         | Error error -> invalidOp error
 
-    let timing (model: MotionModel) (points: float list list) maximum cancellation =
+    let private timingAtScale scale (model: MotionModel) (points: float list list) maximum cancellation =
         let limits =
             { Rate = 120
-              Velocity = List.replicate 14 0.1
-              Acceleration = List.replicate 14 0.2
-              TipSpeed = 0.02
+              Velocity = List.replicate 14 (0.1 * scale)
+              Acceleration = List.replicate 14 (0.2 * scale * scale)
+              TipSpeed = 0.02 * scale
               MaxSegmentSeconds = 150.
               MaxTotalSeconds = maximum }
 
         CoordinatedTiming.retime limits (MotionGeometry.tips model) points cancellation
         |> require
+
+    let timing (model: MotionModel) (points: float list list) maximum cancellation =
+        timingAtScale 1. model points maximum cancellation
+
+    /// Table-ready moves allow extra settling time for the compliant SDK controller.
+    /// Retiming changes the validated schedule; it never relaxes tracking limits.
+    let tableReadyTiming (model: MotionModel) (points: float list list) maximum cancellation =
+        timingAtScale 0.5 model points maximum cancellation
 
     let private allowedTarget (model: MotionModel) (target: float list) =
         if target.Length <> 14 || not (List.forall Double.IsFinite target) then
@@ -217,7 +225,19 @@ module BasicPlanner =
                 [], rows, adjustments
             | _ -> invalidArg "kind" "Unsupported app arm planner request"
 
-        MotionResult.create model request path adjustments additional
+        let table =
+            MotionJson.optional "workspace" action |> Option.map MotionGeometry.table
+
+        if table.IsSome then
+            MotionGeometry.checkPath model path None None table cancellation |> ignore
+
+        let environment =
+            [ for name in [ "operator_environment"; "workspace" ] do
+                  match MotionJson.optional name action with
+                  | Some value -> yield name, MotionResult.raw value
+                  | None -> () ]
+
+        MotionResult.create model request path adjustments (additional @ environment)
 
     let visualization (model: MotionModel) (input: JsonElement) =
         let action = input.GetProperty "action"

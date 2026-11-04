@@ -173,6 +173,16 @@ class Interlock:
         except (OSError,KeyError,ValueError,TypeError):
             return "Positioning health unavailable"
 
+    def operator_hold_error(self,binding):
+        try:
+            state=self.read_snapshot('.operator_hold')
+            if not self.locked or state.get('phase')!='held' or not state.get('enabled'):return 'Operator arm hold is not active'
+            if not 0<=self.clock()-state['seen']<=.100 or not 0<=self.clock()-state['feedback_seen']<=.100:return 'Operator arm hold feedback is stale'
+            if state.get('fault') or not 0<=state['error_rad']<=2*3.141592653589793/180:return 'Operator arm hold fault or tracking error'
+            if any(state.get(key)!=binding.get(key) for key in ('token','arm_generation','arm_epoch','model_id','pose_digest')):return 'Operator hold binding expired'
+            return None
+        except (OSError,KeyError,ValueError,TypeError):return 'Operator arm hold unavailable'
+
     def stationary(self):
         return self.stationary_error() is None
 

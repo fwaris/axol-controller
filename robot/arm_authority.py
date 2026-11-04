@@ -6,8 +6,8 @@ import json
 import math
 import time
 import uuid
+from remote_link import DEFAULT_TIMEOUT_MS, validate_timeout_ms
 
-REMOTE_AUTHORITY_SECONDS=.500
 UI_SNAPSHOT_MS=100.
 AUTHORITY_VERSION=1
 
@@ -21,19 +21,26 @@ class Lease:
     deadline:float
 
 class RemoteAuthority:
-    def __init__(self,clock,required=False):
+    def __init__(self,clock,required=False,timeout_ms=DEFAULT_TIMEOUT_MS):
+        self.timeout_ms=validate_timeout_ms(timeout_ms)
+        self.timeout_seconds=self.timeout_ms/1000.
         self.clock=clock
         self.required=required
         self.lease=None
         self.connected=False
         self.revoked=()
+        self.loss_reason=None
 
     def remember_revocation(self,identity):
         if identity not in self.revoked:self.revoked=(*self.revoked,identity)[-128:]
 
-    def revoke(self):
+    def revoke(self,reason=None):
+        if self.loss_reason is None and reason is not None:self.loss_reason=reason
         if self.lease is not None:self.remember_revocation((self.lease.identifier,self.lease.source_epoch))
         self.lease=None
+
+    def failure_reason(self):
+        return self.loss_reason or f'Remote movement authority expired; {self.timeout_ms} ms budget'
 
     @staticmethod
     def identity(message):
@@ -47,7 +54,7 @@ class RemoteAuthority:
         deadline=message.get('authority_deadline')
         if type(deadline) not in (int,float) or not math.isfinite(deadline):raise ValueError('Finite remote authority deadline required')
         remaining=deadline-self.clock()
-        if not 0<remaining<=REMOTE_AUTHORITY_SECONDS:raise ValueError('Remote authority deadline expired or exceeds 500 ms')
+        if not 0<remaining<=self.timeout_seconds:raise ValueError(f'Remote authority deadline expired or exceeds {self.timeout_ms} ms')
         return deadline
 
     def begin(self,message):
@@ -60,9 +67,10 @@ class RemoteAuthority:
         if type(age) not in (int,float) or not math.isfinite(age) or not 0<=age<=UI_SNAPSHOT_MS or message.get('can_move') is not True:
             raise ValueError('Fresh focused UI snapshot required for remote authority')
         self.lease=Lease(identifier,epoch,self.deadline(message))
+        self.loss_reason=None
 
     def expired(self,last_authority):
-        if not self.required:return self.clock()-last_authority>=REMOTE_AUTHORITY_SECONDS
+        if not self.required:return self.clock()-last_authority>=self.timeout_seconds
         return self.lease is None or self.clock()>=self.lease.deadline
 
     def renew(self,message):
@@ -82,7 +90,7 @@ class RemoteAuthority:
         self.lease=Lease(identifier,epoch,deadline)
         return 'renewed'
 
-async def serve_authority(socket,controller,token,is_owner):
+async def serve_authority(socket,controller,token,is_owner,report=None):
     """One reader and bounded latest-only clock replies; sending never gates renewal."""
     from websockets.exceptions import ConnectionClosed
     generation=controller.state.generation
@@ -97,7 +105,7 @@ async def serve_authority(socket,controller,token,is_owner):
             raise ValueError('Invalid authority session')
         if controller.remote_authority.connected:raise ValueError('Another authority channel owns this session')
         controller.remote_authority.connected=True;claimed=True
-        await socket.send(json.dumps(dict(version=1,kind='authority_hello',generation=generation,budget_ms=500,
+        await socket.send(json.dumps(dict(version=1,kind='authority_hello',generation=generation,budget_ms=controller.remote_authority.timeout_ms,
                                          server_time=clock_lower_bound(controller.clock))))
         async def publish():
             while True:await socket.send(await replies.get())
@@ -114,17 +122,19 @@ async def serve_authority(socket,controller,token,is_owner):
             outcome='clock'
             if message.get('authority_id') is not None:
                 outcome=controller.remote_authority.renew(message)
+                if outcome in ('expired','revoked','expired_packet'):
+                    if report is not None:report('authority_packet',outcome=outcome,ui_age_ms=message.get('age_ms'),sequence=sequence,
+                        deadline_remaining_ms=(controller.remote_authority.lease.deadline-controller.clock())*1000 if controller.remote_authority.lease else None)
                 if outcome=='renewed':
                     from dataclasses import replace
                     controller.state=replace(controller.state,last_authority=controller.clock())
                 elif outcome in ('expired','revoked'):
-                    if controller.state.phase=='moving':
-                        age=message.get('age_ms')
-                        reason=('Remote movement authority expired; 500 ms input deadline elapsed' if outcome=='expired' else
-                                f'UI authority snapshot stale: {age:.1f} ms exceeds 100 ms' if type(age) in (int,float) and age>UI_SNAPSHOT_MS else
-                                'Movement authority explicitly revoked by the app')
-                        controller.stop(reason+'; hold retained')
-                    else:controller.remote_authority.revoke()
+                    age=message.get('age_ms')
+                    reason=(f'Remote movement authority expired; {controller.remote_authority.timeout_ms} ms input deadline elapsed' if outcome=='expired' else
+                            f'UI authority snapshot stale: {age:.1f} ms exceeds 100 ms' if type(age) in (int,float) and age>UI_SNAPSHOT_MS else
+                            'Movement authority explicitly revoked by the app')
+                    controller.remote_authority.revoke(reason)
+                    if controller.state.phase=='moving':controller.stop(reason+'; hold retained')
             reply=json.dumps(dict(version=1,kind='authority_ack',generation=generation,sequence=sequence,
                                   server_time=clock_lower_bound(controller.clock),outcome=outcome))
             if replies.full():replies.get_nowait()
@@ -135,6 +145,7 @@ async def serve_authority(socket,controller,token,is_owner):
         if writer is not None:
             writer.cancel();await asyncio.gather(writer,return_exceptions=True)
         if claimed and controller.state.generation==generation:
+            if report is not None:report("authority_channel_lost")
             controller.remote_authority.connected=False
-            controller.remote_authority.revoke()
+            controller.remote_authority.revoke('Remote authority channel disconnected; hold retained')
             if controller.state.phase=='moving':controller.stop('Remote authority channel disconnected; hold retained')

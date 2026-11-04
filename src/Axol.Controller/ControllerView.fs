@@ -66,6 +66,31 @@ module ControllerView =
                               subPatchOptions = SubPatchOptions.OnChangeOf value
                           ) ] ] ]
 
+    let private remoteTimeoutSettings (settings: ConnectionSettings) offline dispatch : IView list =
+        let choices =
+            settings.RemoteTimeoutMilliseconds :: [ 100..50..1000 ]
+            |> List.distinct
+            |> List.sort
+
+        [ label "Remote link timeout (ms)" text 14.
+          ComboBox.create
+              [ ComboBox.name "RemoteLinkTimeout"
+                ComboBox.dataItems choices
+                ComboBox.selectedIndex (choices |> List.findIndex ((=) settings.RemoteTimeoutMilliseconds))
+                ComboBox.isEnabled offline
+                ComboBox.onSelectedIndexChanged (fun index ->
+                    if index >= 0 && index < choices.Length then
+                        let value = choices[index]
+
+                        if value <> settings.RemoteTimeoutMilliseconds then
+                            dispatch (RemoteTimeoutChanged value)) ]
+          :> IView
+          label "Arms and Wheels · 100–1,000 ms · default 500 ms. Saved automatically; applies on reconnect." muted 12.
+          label
+              "Higher values tolerate longer delivery gaps and allow a longer interval before stopping on link loss."
+              muted
+              12. ]
+
     let view model dispatch (cameras: Control) =
         let robot = model.Runtime.Robot
         let connected = model.Runtime.Connection = ConnectionState.Connected
@@ -93,6 +118,7 @@ module ControllerView =
 
         let settingsFields =
             [ label "CONNECTION SETTINGS" accent 14.0
+              yield! remoteTimeoutSettings settings offline dispatch
               field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
               field
                   "User ID · existing Axol Linux username"
@@ -284,6 +310,7 @@ module ControllerView =
 
         let settingsFields =
             [ label "CONNECTION SETTINGS" accent 14.0
+              yield! remoteTimeoutSettings settings offline dispatch
               field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
               field
                   "User ID · existing Axol Linux username"

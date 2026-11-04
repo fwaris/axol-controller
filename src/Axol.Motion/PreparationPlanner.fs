@@ -11,7 +11,8 @@ type private PreparationCandidate =
     { Points: float list list
       Bounds: SweepBounds
       Limits: SweepLimits
-      Score: float * float * float * float }
+      Score: float * float * float * float
+      SurfaceAdjustment: (int * float) option }
 
 module PreparationPlanner =
     let private radians degrees = degrees * Math.PI / 180.
@@ -302,7 +303,11 @@ module PreparationPlanner =
                 let location = MotionJson.text (binding.GetProperty "location")
 
                 if
-                    not (List.contains location [ "away_from_table"; "at_table" ])
+                    (location = "unmodeled_scene"
+                     && (MotionJson.optional "operator_direct" action
+                         |> Option.map (fun v -> v.ValueKind = JsonValueKind.True))
+                        <> Some true)
+                    || not (List.contains location [ "away_from_table"; "at_table"; "unmodeled_scene" ])
                     || (location = "at_table") <> (MotionJson.optional "workspace" action).IsSome
                 then
                     invalidArg "location" "Confirm the current default-pose workspace"
@@ -414,11 +419,14 @@ module PreparationPlanner =
             let errors = ResizeArray<string>()
             let mutable fullyChecked = 0
 
-            let mutable accepted: (SweepBounds * FsMotion.CoordinatedTrajectory * SweepLimits) list =
+            let mutable accepted
+                : (SweepBounds * FsMotion.CoordinatedTrajectory * SweepLimits * (int * float) option) list =
                 []
 
             let tryCandidate (points, limits) =
                 try
+                    let points, corrected, maximumLift = SurfaceClearance.raiseRoute model points token
+
                     let bounds =
                         MotionGeometry.checkPath model (sampled points) (Some reference) (Some limits) table token
 
@@ -432,9 +440,11 @@ module PreparationPlanner =
                         { Points = points
                           Bounds = bounds
                           Limits = limits
-                          Score = score }
+                          Score = score
+                          SurfaceAdjustment = if corrected > 0 then Some(corrected, maximumLift) else None }
                 with
                 | :? OperationCanceledException as error -> raise error
+                | SurfaceRejected reason -> Choice2Of2(SurfaceClearance.describe reason)
                 | MotionGeometryRejected reason -> Choice2Of2(MotionGeometry.describe reason)
                 | :? InvalidOperationException as error -> Choice2Of2 error.Message
                 | :? ArgumentException as error -> Choice2Of2 error.Message
@@ -473,7 +483,7 @@ module PreparationPlanner =
                             let dominated =
                                 not accepted.IsEmpty
                                 && candidate.Bounds.Forward > (accepted
-                                                               |> List.map (fun (b, _, _) -> b.Forward)
+                                                               |> List.map (fun (b, _, _, _) -> b.Forward)
                                                                |> List.min)
                                                               + (if destination.IsSome then 1e-7 else 0.05)
                                                               + 1e-9
@@ -483,8 +493,14 @@ module PreparationPlanner =
                                 emit "Retiming and checking complete trajectories" fullyChecked 8
 
                                 try
+                                    let retime =
+                                        if destination = Some TableReady then
+                                            BasicPlanner.tableReadyTiming
+                                        else
+                                            BasicPlanner.timing
+
                                     let trajectory =
-                                        BasicPlanner.timing
+                                        retime
                                             model
                                             candidate.Points
                                             (600. - 0.2 * float (max 0 (candidate.Points.Length - 2)))
@@ -500,10 +516,13 @@ module PreparationPlanner =
                                             token
                                         |> MotionGeometry.merge candidate.Bounds
 
-                                    accepted <- (bounds, trajectory, candidate.Limits) :: accepted
+                                    SurfaceClearance.checkPath model trajectory.Positions token
+
+                                    accepted <-
+                                        (bounds, trajectory, candidate.Limits, candidate.SurfaceAdjustment) :: accepted
                                 with
                                 | :? OperationCanceledException as error -> raise error
-                                | error -> errors.Add error.Message
+                                | error -> errors.Add(MotionGeometry.errorText error)
 
                     return not accepted.IsEmpty
                 }
@@ -563,7 +582,7 @@ module PreparationPlanner =
                                 Ok points
                             with
                             | :? OperationCanceledException as error -> raise error
-                            | error -> Error error.Message)
+                            | error -> Error(MotionGeometry.errorText error))
 
                     for result in adaptive do
                         match result with
@@ -627,6 +646,7 @@ module PreparationPlanner =
                                         Some((bounds.Forward, -height, bounds.Rear, bounds.Width), points)
                                 with
                                 | :? OperationCanceledException as error -> raise error
+                                | SurfaceRejected _ -> None
                                 | MotionGeometryRejected reason -> None
                                 | :? InvalidOperationException -> None
                                 | :? ArgumentException -> None)
@@ -666,13 +686,14 @@ module PreparationPlanner =
                     + details
                 )
 
-            let bounds, trajectory, limits =
+            let bounds, trajectory, limits, surfaceAdjustment =
                 accepted
                 |> (if destination.IsSome then
-                        List.sortBy (fun (bounds, trajectory, _) ->
+                        List.sortBy (fun (bounds, trajectory, _, _) ->
                             bounds.Forward, bounds.Width, bounds.Rear, trajectory.Duration)
                     else
-                        CarryPolicy.rank (fun (bounds, _, _) -> bounds) (fun (_, trajectory, _) -> trajectory.Duration))
+                        CarryPolicy.rank (fun (bounds, _, _, _) -> bounds) (fun (_, trajectory, _, _) ->
+                            trajectory.Duration))
                 |> List.head
 
             emit "Plan calculated; waiting for robot acceptance" 1 1
@@ -725,6 +746,14 @@ module PreparationPlanner =
                        |> MotionResult.objectOf
                        |> fun item -> item :> System.Text.Json.Nodes.JsonNode)
                       "preparation_binding", MotionResult.raw (action.GetProperty "preparation_binding") ]
+
+            surfaceAdjustment
+            |> Option.iter (fun (count, maximumLift) ->
+                preview["surface_adjustment"] <-
+                    MotionResult.value
+                        {| version = SurfacePolicy.Version
+                           corrected_waypoints = count
+                           maximum_lift_m = maximumLift |})
 
             if table.IsSome then
                 preview["workspace"] <- MotionResult.raw (action.GetProperty "workspace")

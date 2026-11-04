@@ -9,6 +9,8 @@ import struct
 import subprocess
 import sys
 import unittest
+from unittest.mock import Mock, patch
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import video_server
@@ -77,6 +79,8 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
                         captured=json.loads(await snapshot.recv())
                         self.assertTrue(captured["simulation"])
                         self.assertEqual(3,len(captured["cameras"]))
+                        self.assertLessEqual(max(camera['latest_seen'] for camera in captured['cameras'])-
+                                             min(camera['seen'] for camera in captured['cameras']),.15)
                         images={name:png for camera in captured["cameras"] for name,png in camera["images"].items()}
                         self.assertEqual({"head_left","head_right","left_wrist","right_wrist"},set(images))
                         from PIL import Image
@@ -96,6 +100,64 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
                 process.wait()
             process.stdout.close()
             process.stderr.close()
+
+
+
+
+
+class NativeCaptureTests(unittest.TestCase):
+    def test_native_exposures_are_frozen_before_encoding_and_pipe_delivery(self):
+        raw=np.full((600,960,4),7,dtype=np.uint8)
+        sources={name:Mock(read_latest_bgra_with_ts=Mock(return_value=(raw,0.,received)))
+                 for name,received in [('head_left',99.98),('head_right',99.99)]}
+        with patch('video_server.time.perf_counter',side_effect=[100.,100.01]),patch('video_server.time.monotonic',side_effect=[200.,200.01]):
+            frames,seen,latest=video_server.read_policy_frames(sources)
+        raw[:]=0
+        self.assertAlmostEqual(199.98,seen)
+        self.assertAlmostEqual(199.99,latest)
+        for frame in frames.values():
+            self.assertEqual((600,960,3),frame.shape)
+            self.assertTrue(np.all(frame==7))
+
+    def test_stale_future_and_wrong_size_native_frames_are_rejected(self):
+        for received,shape in [(99.49,(600,960,4)),(100.01,(600,960,4)),(99.99,(480,640,4))]:
+            source=Mock(read_latest_bgra_with_ts=Mock(return_value=(np.zeros(shape,dtype=np.uint8),0.,received)))
+            with self.subTest(received=received,shape=shape),patch('video_server.time.perf_counter',return_value=100.),self.assertRaisesRegex(ValueError,'fresh native'):
+                video_server.read_policy_frames({'head_left':source})
+
+    def test_stereo_exposure_skew_is_not_hidden_by_encoding(self):
+        raw=np.zeros((600,960,4),dtype=np.uint8)
+        sources={name:Mock(read_latest_bgra_with_ts=Mock(return_value=(raw,0.,received)))
+                 for name,received in [('head_left',99.8),('head_right',99.98)]}
+        with patch('video_server.time.perf_counter',return_value=100.),patch('video_server.time.monotonic',return_value=200.),self.assertRaisesRegex(ValueError,'150 ms'):
+            video_server.read_policy_frames(sources)
+
+
+class CoordinatedCaptureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_misaligned_batch_is_recaptured_as_a_whole(self):
+        captures=[]
+        for first,second in [(100.,101.),(100.2,101.01),(100.01,101.02)]:
+            captures.append(Mock(policy_snapshot=Mock(side_effect=[dict(seen=first),dict(seen=second)])))
+        batch=await video_server.capture_policy_batch(captures)
+        self.assertEqual([101.,101.01,101.02],[item['seen'] for item in batch])
+        self.assertTrue(all(capture.policy_snapshot.call_count==2 for capture in captures))
+
+    async def test_retries_remain_bounded_and_include_stereo_latest_time(self):
+        captures=[Mock(policy_snapshot=Mock(return_value=value)) for value in
+                  [dict(seen=100.,latest_seen=100.14),dict(seen=99.98),dict(seen=100.)]]
+        with self.assertRaisesRegex(ValueError,'150 ms'):
+            await video_server.capture_policy_batch(captures)
+        self.assertTrue(all(capture.policy_snapshot.call_count==3 for capture in captures))
+
+
+class NativeReceiptTests(unittest.TestCase):
+    def test_only_locally_fresh_native_captures_mint_receipts(self):
+        header=dict(sequence=12,policy_images={'left_wrist':'fixture'})
+        self.assertEqual(dict(sequence=12,seen=100.,published=100.5),video_server.policy_receipt(header,100.,100.5))
+        for captured,published in [(100.,100.501),(100.,99.99),(float('nan'),100.)]:
+            self.assertIsNone(video_server.policy_receipt(header,captured,published))
+        self.assertIsNone(video_server.policy_receipt(dict(sequence=12),100.,100.01))
+        self.assertIsNone(video_server.policy_receipt(dict(sequence=12,policy_images={}),100.,100.01))
 
 
 if __name__ == "__main__":

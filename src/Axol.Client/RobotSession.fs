@@ -357,8 +357,11 @@ type SshRobotSession
                       "sdk_collision.py"
                       "preparation_geometry.py"
                       "native_actions.py"
+                      "tip_height.py"
                       "task_trajectory.py"
+                      "continuous_trajectory.py"
                       "planning_worker.py"
+                      "planner_wire.py"
                       "preparation_kinematics.py"
                       "preparation.py"
                       "preparation_geometry.json"
@@ -366,10 +369,13 @@ type SshRobotSession
                       "adapter.py"
                       "session.py"
                       "video_server.py"
+                      "video_stream.py"
                       "arm_interlock.py"
                       "arm_server.py"
                       "arm_authority.py"
+                      "remote_link.py"
                       "task_executor.py"
+                      "operator_control.py"
                       "axol_arms.urdf"
                       "AXOL_SDK_LICENSE" ]
 
@@ -497,7 +503,7 @@ type SshRobotSession
 
                 let remote =
                     ssh.CreateCommand(
-                        $"sudo -S -p '__AXOL_SUDO_PASSWORD__' -- python3 -u '{directory}/session.py' run --stdin-control --port {settings.RemotePort}{flags}"
+                        $"sudo -S -p '__AXOL_SUDO_PASSWORD__' -- python3 -u '{directory}/session.py' run --stdin-control --port {settings.RemotePort} --remote-timeout-ms {settings.RemoteTimeoutMilliseconds}{flags}"
                     )
 
                 command <- Some remote

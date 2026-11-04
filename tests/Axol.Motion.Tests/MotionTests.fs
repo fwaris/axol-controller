@@ -698,7 +698,7 @@ type ForwardCarryTests() =
             Assert.ThrowsAny<ArgumentException>(fun () -> Fixture.run (action mode supervised absent actions) |> ignore)
             |> ignore
 
-        let invalid = actions |> List.map (List.mapi (fun i q -> if i = 7 then 1.1 else q))
+        let invalid = actions |> List.map (List.mapi (fun i q -> if i = 0 then 100. else q))
 
         Assert.ThrowsAny<ArgumentException>(fun () -> Fixture.run (action "model_led" true absent invalid) |> ignore)
         |> ignore
@@ -792,3 +792,1113 @@ type DefaultPoseTests() =
                 MotionGeometry.check model (MotionJson.numbers 14 row) None None None |> ignore
 
             Assert.False(plan.TryGetProperty("native_reset") |> fst)
+
+    [<Theory>]
+    [<InlineData(1.0, 1.3359375, 1.0)>]
+    [<InlineData(0.0, -0.3359375, 0.0)>]
+    member _.``Model gripper saturation preserves raw values and strict native trajectory bounds``
+        (startGrip, rawGrip, endpoint)
+        =
+        let start =
+            Fixture.native
+            |> List.mapi (fun index q ->
+                if index = 7 then startGrip
+                elif index = 15 then 1.
+                else q)
+
+        let actions =
+            [ for step in 1..32 ->
+                  start
+                  |> List.mapi (fun index q ->
+                      if index = 7 then rawGrip
+                      elif index = 15 then 1.1953125
+                      elif index = 6 then q + float step * 0.0001
+                      else q) ]
+
+        let action =
+            Fixture.element
+                {| kind = "task_policy"
+                   state = start
+                   actions = actions
+                   workspace = Fixture.table
+                   run_id = "run"
+                   observation_id = "obs"
+                   latency_budget = 1. |}
+
+        let before = action.GetRawText()
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                Fixture.model
+                (Fixture.request action)
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        Assert.Equal(before, action.GetRawText())
+        Assert.Equal(rawGrip, actions.Head[7])
+        Assert.Equal("unit_interval_v1", result.GetProperty("gripper_target_policy").GetString())
+
+        for row in result.GetProperty("path16").EnumerateArray() do
+            let values = MotionJson.numbers 16 row
+            Assert.Equal(endpoint, values[7], 10)
+            Assert.Equal(1., values[15], 10)
+            Assert.True(values[7] >= 0. && values[7] <= 1.)
+
+        for row in result.GetProperty("velocity16").EnumerateArray() do
+            Assert.True(MotionJson.numbers 16 row |> List.forall (fun value -> abs value <= 0.100001))
+
+    [<Fact>]
+    member _.``Gripper conversion cannot repair measured state or enable right arm predictions``() =
+        let make state actions =
+            Fixture.run
+                {| kind = "task_policy"
+                   state = state
+                   actions = actions
+                   workspace = Fixture.table
+                   run_id = "run"
+                   latency_budget = 1. |}
+            |> ignore
+
+        let actions =
+            [ for step in 1..32 ->
+                  Fixture.native
+                  |> List.mapi (fun i q -> if i = 6 then q + float step * 0.0001 else q) ]
+
+        let invalidState = Fixture.native |> List.mapi (fun i q -> if i = 7 then 1.1 else q)
+
+        Assert.ThrowsAny<ArgumentException>(fun () -> make invalidState actions)
+        |> ignore
+
+        let rightMoves =
+            actions |> List.map (List.mapi (fun i q -> if i = 14 then q + 0.01 else q))
+
+        let error =
+            Assert.ThrowsAny<ArgumentException>(fun () -> make Fixture.native rightMoves)
+
+        Assert.Contains("right arm", error.Message)
+
+        let invalidJoint =
+            actions |> List.map (List.mapi (fun i q -> if i = 0 then 100. else q))
+
+        Assert.ThrowsAny<ArgumentException>(fun () -> make Fixture.native invalidJoint)
+        |> ignore
+
+    [<Fact>]
+    member _.``Explicit task intent supports both arms and bounded grippers while legacy stays parked``() =
+        let start =
+            Fixture.native
+            |> List.mapi (fun index q -> if index = 7 || index = 15 then 1. else q)
+
+        let actions =
+            [ for step in 1..32 ->
+                  start
+                  |> List.mapi (fun index q ->
+                      if index = 7 then 1.3359375 - 0.5359375 * float step / 32.
+                      elif index = 15 then 1.1953125
+                      elif index = 6 then q + 0.0001 * float step
+                      elif index = 14 then q - 0.0001 * float step
+                      else q) ]
+
+        let result =
+            Fixture.run
+                {| kind = "task_policy"
+                   state = start
+                   actions = actions
+                   workspace = Fixture.table
+                   run_id = "run"
+                   latency_budget = 1.
+                   operator_direct = true
+                   operator_token = "9f11c31b-537f-4d66-b7b1-b7c2a3f4b334" |}
+
+        let path =
+            result.GetProperty("path16").EnumerateArray()
+            |> Seq.map (MotionJson.numbers 16)
+            |> Seq.toList
+
+        Assert.Equal(0.8, (List.last path)[7], 10)
+        Assert.Equal(1., (List.last path)[15], 10)
+        Assert.Equal((List.last actions)[14], (List.last path)[14], 10)
+        Assert.Equal((List.last actions)[6], (List.last path)[6], 10)
+
+        for row in path do
+            Assert.InRange(row[7], 0., 1.)
+            Assert.InRange(row[15], 0., 1.)
+
+    [<Fact>]
+    member _.``Full chunk retiming tries the exact 24 second boundary``() =
+        let actions =
+            [ for step in 1..32 ->
+                  Fixture.native
+                  |> List.mapi (fun i q -> if i = 6 then q + 0.42 * float step / 32. else q) ]
+
+        let result =
+            Fixture.run
+                {| kind = "task_policy"
+                   state = Fixture.native
+                   actions = actions
+                   workspace = Fixture.table
+                   run_id = "run"
+                   latency_budget = 1. |}
+
+        Assert.Equal(24., result.GetProperty("duration").GetDouble(), 10)
+
+    [<Fact>]
+    member _.``Long explicit chunks fall back to a stopped six second prefix of the first meaningful action``() =
+        let actions =
+            [ for step in 0..31 ->
+                  Fixture.native
+                  |> List.mapi (fun i q ->
+                      if step < 3 then q
+                      elif i = 6 then q + (if step % 2 = 1 then 0.6 else -0.6)
+                      elif i = 14 then q - (if step % 2 = 1 then 0.6 else -0.6)
+                      elif i = 7 then 1.3359375
+                      else q) ]
+
+        let result =
+            Fixture.run
+                {| kind = "task_policy"
+                   state = Fixture.native
+                   actions = actions
+                   workspace = Fixture.table
+                   run_id = "run"
+                   latency_budget = 1.
+                   operator_direct = true
+                   operator_token = "9f11c31b-537f-4d66-b7b1-b7c2a3f4b334"
+                   task_execution_policy = "bounded_prefix_v1" |}
+
+        let prefix = result.GetProperty("task_prefix")
+        Assert.Equal(3, prefix.GetProperty("step").GetInt32())
+        let scale = prefix.GetProperty("scale").GetDouble()
+        Assert.InRange(scale, 1e-6, 1.)
+        Assert.Equal(6., result.GetProperty("duration").GetDouble())
+        Assert.True(result.GetProperty("fresh_after_hold").GetBoolean())
+
+        let path =
+            result.GetProperty("path16").EnumerateArray()
+            |> Seq.map (MotionJson.numbers 16)
+            |> Seq.toList
+
+        Assert.Equal(721, path.Length)
+        Assert.Equal(Fixture.native[6] + 0.6 * scale, (List.last path)[6], 10)
+        Assert.Equal(Fixture.native[14] - 0.6 * scale, (List.last path)[14], 10)
+
+        for name in [ "velocity16"; "acceleration16" ] do
+            let rows =
+                result.GetProperty(name).EnumerateArray()
+                |> Seq.map (MotionJson.numbers 16)
+                |> Seq.toList
+
+            Assert.All(rows.Head @ List.last rows, fun value -> Assert.InRange(abs value, 0., 1e-10))
+
+    [<Fact>]
+    member _.``Bounded task policy preserves complete chunks that already fit``() =
+        let actions =
+            [ for step in 1..32 ->
+                  Fixture.native
+                  |> List.mapi (fun i q -> if i = 6 then q + 0.0001 * float step else q) ]
+
+        let result =
+            Fixture.run
+                {| kind = "task_policy"
+                   state = Fixture.native
+                   actions = actions
+                   workspace = Fixture.table
+                   run_id = "run"
+                   latency_budget = 1.
+                   operator_direct = true
+                   operator_token = "9f11c31b-537f-4d66-b7b1-b7c2a3f4b334"
+                   task_execution_policy = "bounded_prefix_v1" |}
+
+        Assert.False(fst (result.TryGetProperty "task_prefix"))
+        Assert.True(result.GetProperty("fresh_after_hold").GetBoolean())
+        Assert.Equal((List.last actions)[6], (MotionJson.numbers 16 (result.GetProperty("native_target")))[6], 10)
+
+    [<Fact>]
+    member _.``Legacy chunks cannot silently opt into short execution``() =
+        let actions =
+            [ for step in 0..31 ->
+                  Fixture.native
+                  |> List.mapi (fun i q ->
+                      if i = 6 then
+                          q + (if step % 2 = 0 then 0.6 else -0.6)
+                      else
+                          q) ]
+
+        let error =
+            Assert.ThrowsAny<InvalidOperationException>(fun () ->
+                Fixture.run
+                    {| kind = "task_policy"
+                       state = Fixture.native
+                       actions = actions
+                       workspace = Fixture.table
+                       run_id = "run"
+                       latency_budget = 1. |}
+                |> ignore)
+
+        Assert.Contains("24 seconds", error.Message)
+
+    member private _.BoundedPrediction(actions: float list list) =
+        Fixture.run
+            {| kind = "task_policy"
+               state = Fixture.native
+               actions = actions
+               workspace = Fixture.table
+               run_id = "run"
+               latency_budget = 1.
+               operator_direct = true
+               operator_token = "9f11c31b-537f-4d66-b7b1-b7c2a3f4b334"
+               task_execution_policy = "bounded_prefix_v1" |}
+
+    [<Fact>]
+    member this.``Unused out of range elbow tail selects a legal early prefix without changing raw actions``() =
+        let actions =
+            [ for step in 0..31 ->
+                  Fixture.native
+                  |> List.mapi (fun index q ->
+                      if step >= 30 && index = 11 then
+                          (if step = 30 then -2.625 else -2.640625)
+                      elif index = 6 then
+                          q + 0.0001 * float (step + 1)
+                      else
+                          q) ]
+
+        let result = this.BoundedPrediction actions
+        Assert.Equal(6., result.GetProperty("duration").GetDouble())
+        Assert.Equal(0, result.GetProperty("task_prefix").GetProperty("step").GetInt32())
+
+        for row in result.GetProperty("path16").EnumerateArray() do
+            let arms = MotionJson.numbers 16 row |> TaskPlanner.arms
+
+            List.zip Fixture.model.Limits arms
+            |> List.iter (fun (limit, value) -> Assert.InRange(value, limit.Lower, limit.Upper))
+
+        Assert.Equal(-2.625, actions[30][11])
+        Assert.Equal(-2.640625, actions[31][11])
+
+    [<Fact>]
+    member this.``The original first meaningful joint target must be legal even if scaling could hide it``() =
+        let invalid =
+            Fixture.native |> List.mapi (fun index q -> if index = 11 then -2.640625 else q)
+
+        let error =
+            Assert.ThrowsAny<ArgumentException>(fun () -> this.BoundedPrediction(List.replicate 32 invalid) |> ignore)
+
+        Assert.Contains("right_e1_0", error.Message)
+        Assert.Contains("-2.640625", error.Message)
+        Assert.Contains("allowed", error.Message)
+        Assert.Contains("actions[0]", error.Message)
+
+    [<Fact>]
+    member _.``Complete legacy predictions still reject illegal future targets with joint details``() =
+        let actions =
+            [ for step in 0..31 ->
+                  Fixture.native
+                  |> List.mapi (fun index q ->
+                      if step = 31 && index = 11 then -2.640625
+                      elif index = 6 then q + 0.0001
+                      else q) ]
+
+        let error =
+            Assert.ThrowsAny<ArgumentException>(fun () ->
+                Fixture.run
+                    {| kind = "task_policy"
+                       state = Fixture.native
+                       actions = actions
+                       workspace = Fixture.table
+                       run_id = "run"
+                       latency_budget = 1. |}
+                |> ignore)
+
+        Assert.Contains("right_e1_0", error.Message)
+        Assert.Contains("actions[31]", error.Message)
+
+
+    member private _.ProjectedPrediction(state: float list, actions: float list list, policy: string) =
+        Fixture.run
+            {| kind = "task_policy"
+               state = state
+               actions = actions
+               workspace = Fixture.table
+               run_id = "run"
+               latency_budget = 1.
+               operator_direct = true
+               operator_token = "9f11c31b-537f-4d66-b7b1-b7c2a3f4b334"
+               task_execution_policy = "bounded_prefix_v1"
+               joint_target_policy = policy |}
+
+    [<Theory>]
+    [<InlineData(3, true)>]
+    [<InlineData(3, false)>]
+    [<InlineData(11, true)>]
+    [<InlineData(11, false)>]
+    member this.``Model targets at exactly ten percent beyond either elbow limit clamp to the native limit``
+        (slot: int, lower: bool)
+        =
+        let limit = Fixture.model.Limits[if slot < 7 then slot else slot - 1]
+        let bound = if lower then limit.Lower else limit.Upper
+        let raw = bound + (if lower then -0.1 else 0.1) * (limit.Upper - limit.Lower)
+
+        let row =
+            Fixture.native
+            |> List.mapi (fun i q ->
+                if i = slot then raw
+                elif i = 6 then q + 0.0001
+                else q)
+
+        let actions = List.replicate 32 row
+
+        let result =
+            this.ProjectedPrediction(Fixture.native, actions, "range_margin_10pct_v1")
+
+        Assert.Equal(32, result.GetProperty("joint_correction_count").GetInt32())
+        Assert.Equal("range_margin_10pct_v1", result.GetProperty("joint_target_policy").GetString())
+
+        let scale =
+            match result.TryGetProperty "task_prefix" with
+            | true, value -> value.GetProperty("scale").GetDouble()
+            | _ -> 1.
+
+        let target = MotionJson.numbers 16 (result.GetProperty("native_target"))
+        Assert.Equal(bound, Fixture.native[slot] + (target[slot] - Fixture.native[slot]) / scale, 9)
+        Assert.Equal(raw, actions[0][slot])
+
+        for sample in result.GetProperty("path16").EnumerateArray() do
+            List.zip Fixture.model.Limits (MotionJson.numbers 16 sample |> TaskPlanner.arms)
+            |> List.iter (fun (limit, q) -> Assert.InRange(q, limit.Lower, limit.Upper))
+
+    [<Fact>]
+    member this.``Exceeding the ten percent allowance in the unused tail rejects the complete prediction``() =
+        let limit = Fixture.model.Limits[10]
+        let raw = limit.Lower - 0.1 * (limit.Upper - limit.Lower) - 1e-6
+
+        let actions =
+            [ for step in 0..31 ->
+                  Fixture.native
+                  |> List.mapi (fun i q ->
+                      if i = 11 && step = 31 then raw
+                      elif i = 6 then q + 0.6
+                      else q) ]
+
+        let error =
+            Assert.ThrowsAny<ArgumentException>(fun () ->
+                this.ProjectedPrediction(Fixture.native, actions, "range_margin_10pct_v1")
+                |> ignore)
+
+        Assert.Contains("step 31", error.Message)
+        Assert.Contains("right_e1_0", error.Message)
+        Assert.Contains("correction allowance", error.Message)
+
+    [<Fact>]
+    member this.``In range predictions are unchanged and unknown correction policies fail closed``() =
+        let actions =
+            [ for step in 1..32 ->
+                  Fixture.native
+                  |> List.mapi (fun i q -> if i = 6 then q + 0.0001 * float step else q) ]
+
+        let result =
+            this.ProjectedPrediction(Fixture.native, actions, "range_margin_10pct_v1")
+
+        Assert.Equal(0, result.GetProperty("joint_correction_count").GetInt32())
+        Assert.Equal<float list>(List.last actions, MotionJson.numbers 16 (result.GetProperty("native_target")))
+
+        Assert.ThrowsAny<ArgumentException>(fun () ->
+            this.ProjectedPrediction(Fixture.native, actions, "unknown") |> ignore)
+        |> ignore
+
+    [<Fact>]
+    member this.``The model correction policy never corrects measured state``() =
+        let invalid =
+            Fixture.native
+            |> List.mapi (fun i q -> if i = 11 then Fixture.model.Limits[10].Upper + 0.001 else q)
+
+        let error =
+            Assert.ThrowsAny<ArgumentException>(fun () ->
+                this.ProjectedPrediction(invalid, List.replicate 32 invalid, "range_margin_10pct_v1")
+                |> ignore)
+
+        Assert.Contains("state", error.Message)
+
+
+    [<Theory>]
+    [<InlineData(0., false)>]
+    [<InlineData(22., true)>]
+    member _.``Observation lifetime limits full chunks while keeping raw actions and speed limits``
+        (age: float, prefix: bool)
+        =
+        let actions =
+            [ for step in 1..32 ->
+                  Fixture.native
+                  |> List.mapi (fun i q -> if i = 6 then q + 0.0001 * float step else q) ]
+
+        let budget =
+            {| version = 1
+               age_seconds = age
+               force_prefix = false |}
+
+        let result =
+            Fixture.run
+                {| kind = "task_policy"
+                   state = Fixture.native
+                   actions = actions
+                   workspace = Fixture.table
+                   run_id = "run"
+                   latency_budget = 7.
+                   operator_direct = true
+                   operator_token = "9f11c31b-537f-4d66-b7b1-b7c2a3f4b334"
+                   task_execution_policy = "bounded_prefix_v1"
+                   joint_target_policy = "range_margin_10pct_v1"
+                   observation_budget = budget |}
+
+        Assert.Equal(prefix, fst (result.TryGetProperty "task_prefix"))
+        Assert.Equal(age, result.GetProperty("observation_budget").GetProperty("age_seconds").GetDouble())
+        Assert.Equal((if prefix then 6. else 16.), result.GetProperty("duration").GetDouble())
+        Assert.Equal(Fixture.native[6] + 0.0032, (List.last actions)[6], 12)
+
+
+module ContinuousTrajectoryTests =
+    [<Fact>]
+    let ``Smoothing preserves endpoints and grippers and reduces oscillation`` () =
+        let rows =
+            [ for step in 0..31 ->
+                  [ for joint in 0..15 ->
+                        if joint = 6 then
+                            float step * 0.001 + (if step % 2 = 0 then 0.01 else -0.01)
+                        elif joint = 7 then
+                            float step / 31.
+                        else
+                            0. ] ]
+
+        let smoothed, weight =
+            TaskTrajectory.smooth
+                (fun before after -> List.forall2 (fun a b -> abs (a - b) <= 2. * Math.PI / 180.) before after)
+                rows
+
+        Assert.True(weight > 0.)
+        Assert.Equal<float list>(rows.Head, smoothed.Head)
+        Assert.Equal<float list>(List.last rows, List.last smoothed)
+
+        Assert.Equal<float list>(
+            List.map (fun (row: float list) -> row[7]) rows,
+            List.map (fun (row: float list) -> row[7]) smoothed
+        )
+
+        let roughness (values: float list list) =
+            values
+            |> List.map (fun row -> row[6])
+            |> List.pairwise
+            |> List.map (fun (a, b) -> b - a)
+            |> List.pairwise
+            |> List.sumBy (fun (a, b) -> (b - a) * (b - a))
+
+        Assert.True(roughness smoothed < roughness rows)
+        Assert.Equal<float list list>(rows, TaskTrajectory.smooth (fun _ _ -> false) rows |> fst)
+
+    [<Fact>]
+    let ``A moving join matches every boundary derivative and retains a complete stop`` () =
+        let rows =
+            [ for step in 0..32 -> [ for joint in 0..15 -> if joint = 6 then float step * 0.001 else 0. ] ]
+
+        let reference = TaskTrajectory.reference rows (List.replicate 32 0.2)
+        let initial = reference.Evaluate 0.5
+
+        let join: TaskTrajectory.Join =
+            { Initial = initial
+              Offset = 1.
+              Blend = 1. }
+
+        let samples =
+            TaskTrajectory.sample reference (Some join) 5. System.Threading.CancellationToken.None
+
+        Assert.Equal<float list>(initial.Position, samples.Head.Position)
+        Assert.Equal<float list>(initial.Velocity, samples.Head.Velocity)
+        Assert.Equal<float list>(initial.Acceleration, samples.Head.Acceleration)
+        let wanted = reference.Evaluate 2.
+
+        for a, b in List.zip samples[120].Position wanted.Position do
+            Assert.Equal(a, b, 12)
+
+        for a, b in List.zip samples[120].Velocity wanted.Velocity do
+            Assert.Equal(a, b, 12)
+
+        for a, b in List.zip samples[120].Acceleration wanted.Acceleration do
+            Assert.Equal(a, b, 12)
+
+        for value in (List.last samples).Velocity @ (List.last samples).Acceleration do
+            Assert.Equal(0., value, 12)
+
+module ReadyPoseTimingTests =
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``ready poses retain their route while allowing twice the controller tracking time`` vr =
+        let start =
+            [ -0.6778405309
+              -0.4786967635
+              0.1861507893
+              2.065576792
+              0.05001187325
+              -0.3165539503
+              -0.1544268131
+              0.7817662358
+              0.1722884774
+              -0.04049181938
+              -2.239297628
+              0.01827168465
+              0.0933907032
+              -0.1679199934 ]
+
+        let target = DefaultPose.target Fixture.model (if vr then VrReady else TableReady)
+        let points = [ start; target ]
+        let normal = BasicPlanner.timing Fixture.model points 600. CancellationToken.None
+
+        let slower =
+            BasicPlanner.tableReadyTiming Fixture.model points 600. CancellationToken.None
+
+        Assert.True(slower.Duration >= normal.Duration * 1.99)
+        Assert.Equal<float list>(start, slower.Positions.Head)
+        Assert.Equal<float list>(target, List.last slower.Positions)
+        Assert.True(slower.Duration <= 600.)
+
+        for a, b in List.pairwise slower.Positions do
+            Assert.True(List.map2 (fun x y -> abs (y - x) * 120.) a b |> List.max <= 0.05001)
+
+            let tips =
+                List.zip (MotionGeometry.tips Fixture.model a) (MotionGeometry.tips Fixture.model b)
+
+            for a, b in tips do
+                let distance = sqrt ((b.X - a.X) ** 2. + (b.Y - a.Y) ** 2. + (b.Z - a.Z) ** 2.)
+                Assert.True(distance * 120. <= 0.01001)
+
+        for rows in List.windowed 3 slower.Positions do
+            let accelerations =
+                List.map3 (fun a b c -> abs (c - 2. * b + a) * 120. * 120.) rows[0] rows[1] rows[2]
+
+            Assert.True(List.max accelerations <= 0.0501)
+
+
+module FingertipFloorTests =
+    let measured =
+        [ -0.6794567108
+          -0.4794419408
+          0.1808161736
+          2.066818714
+          0.04991650581
+          -0.3234204054
+          -0.1464158297
+          0.7824311256
+          0.1520181894
+          -0.03717541695
+          -2.235766649
+          0.02111840248
+          0.08995747566
+          -0.1858494282 ]
+
+    [<Fact>]
+    let ``All four physical finger centers are authenticated with the model`` () =
+        Assert.Equal(4, Fixture.model.FingerTips.Length)
+
+        let outside =
+            Fixture.model.FingerTips |> List.find (fun tip -> tip.Name = "left_finger_2")
+
+        Assert.Equal(0.07124605958572196, outside.Open.X, 12)
+        Assert.Equal(-0.14962252261964826, outside.Open.Z, 12)
+
+    [<Fact>]
+    let ``Open jaw center can violate the floor while the legacy central tip is above it`` () =
+        let frames = MotionModel.frames Fixture.model measured
+        Assert.True((MotionGeometry.tips Fixture.model measured).Head.Z > 0.46)
+
+        MotionGeometry.checkTipHeight
+            { Fixture.model with
+                MinimumTipHeight = Some 0.43 }
+            frames
+
+        let error =
+            Assert.Throws<SurfaceRejected>(fun () ->
+                MotionGeometry.checkTipHeight
+                    { Fixture.model with
+                        MinimumTipHeight = Some 0.46 }
+                    frames)
+
+        match error :> exn with
+        | SurfaceRejected { Part = name
+                            Height = height
+                            Minimum = minimum } ->
+            Assert.Equal("left_finger_1", name)
+            Assert.Equal(0.4448758070622042, height, 9)
+            Assert.Equal(0.47, minimum, 9)
+        | _ -> failwith "Expected specific fingertip rejection"
+
+    [<Fact>]
+    let ``Every path sample is checked and requests retain the exact floor`` () =
+        let frames = MotionModel.frames Fixture.model measured
+
+        let evaluate (q: float list) =
+            frames
+            |> Map.map (fun name pose ->
+                if name = "left_gripper" && q[6] = 1. then
+                    { pose with
+                        Position =
+                            { pose.Position with
+                                Z = pose.Position.Z - 0.1 } }
+                else
+                    pose)
+
+        let constrained =
+            { Fixture.model with
+                MinimumTipHeight = Some 0.43
+                FrameProvider = Some evaluate }
+
+        let middle =
+            measured |> List.mapi (fun index value -> if index = 6 then 1. else value)
+
+        Assert.Throws<SurfaceRejected>(fun () ->
+            MotionResult.create constrained "bound request" [ measured; middle; measured ] [] []
+            |> ignore)
+        |> ignore
+
+        let accepted =
+            MotionResult.create constrained "bound request" [ measured; measured ] [] []
+
+        Assert.Equal(0.43, accepted.GetProperty("minimum_tip_height").GetDouble())
+        Assert.Equal(2, accepted.GetProperty("tip_height_version").GetInt32())
+
+    [<Fact>]
+    let ``Missing jaw geometry cannot silently disable an active height floor`` () =
+        let old =
+            { Fixture.model with
+                Surfaces = []
+                MinimumTipHeight = Some 0.51 }
+
+        Assert.Throws<InvalidOperationException>(fun () ->
+            MotionGeometry.checkTipHeight old (MotionModel.frames old measured))
+        |> ignore
+
+        MotionGeometry.checkTipHeight { old with MinimumTipHeight = None } (MotionModel.frames old measured)
+
+    [<Fact>]
+    let ``Starting below the chosen table floor rejects movement without altering the pose`` () =
+        let request =
+            Fixture.json
+                {| start = measured
+                   action =
+                    {| kind = "hold"
+                       minimum_tip_height = 0.51
+                       tip_height_version = 2
+                       gripper_surface_margin = SurfacePolicy.Margin
+                       gripper_surface_geometry = SurfacePolicy.GeometryId |} |}
+
+        Assert.Throws<SurfaceRejected>(fun () ->
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                Fixture.model
+                request
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+            |> ignore)
+        |> ignore
+
+    let retained =
+        use document =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "preview-actions.json")))
+
+        document.RootElement.EnumerateArray()
+        |> Seq.map (MotionJson.numbers 16)
+        |> Seq.toList
+
+    [<Fact>]
+    let ``SDK surface hull flags retained step 18 and bounded IK preserves jaws and horizontal pose`` () =
+        let model =
+            { Fixture.model with
+                MinimumTipHeight = Some 0.451 }
+
+        let part, low =
+            SurfaceClearance.lowest model (MotionModel.frames model (TaskPlanner.arms retained[18]))
+
+        Assert.Equal("left_finger_1", part)
+        Assert.Equal(0.43685513568327866, low, 9)
+        let repaired, count = SurfaceClearance.repair model retained CancellationToken.None
+        Assert.Equal(32, count)
+
+        for original, corrected in List.zip retained repaired do
+            Assert.Equal(original[7], corrected[7])
+            Assert.Equal(original[15], corrected[15])
+            SurfaceClearance.checkPose model (TaskPlanner.arms corrected)
+
+            let before, after =
+                MotionModel.frames model (TaskPlanner.arms original),
+                MotionModel.frames model (TaskPlanner.arms corrected)
+
+            for side in [ "left"; "right" ] do
+                let a, b = before[side + "_gripper"], after[side + "_gripper"]
+                let delta = FsIK.Geometry.subtract b.Position a.Position
+                Assert.True(sqrt (delta.X ** 2. + delta.Y ** 2.) <= 0.001)
+                Assert.InRange(delta.Z, -0.0001, 0.030)
+
+                let relative =
+                    FsIK.Geometry.multiply (FsIK.Geometry.conjugate a.Orientation) b.Orientation
+
+                Assert.True(2. * acos (min 1. (abs relative.W)) <= Math.PI / 180.)
+
+    [<Fact>]
+    let ``Surface proof checks between samples and honors cancellation`` () =
+        let frames = MotionModel.frames Fixture.model measured
+
+        let provider (q: float list) =
+            frames
+            |> Map.map (fun name pose ->
+                if name = "left_gripper" then
+                    { pose with
+                        Position =
+                            { pose.Position with
+                                Z = pose.Position.Z + q[6] * q[6] } }
+                else
+                    pose)
+
+        let model =
+            { Fixture.model with
+                MinimumTipHeight = Some 0.451
+                FrameProvider = Some provider }
+
+        let a = measured |> List.mapi (fun i q -> if i = 6 then -0.2 else q)
+        let b = measured |> List.mapi (fun i q -> if i = 6 then 0.2 else q)
+        SurfaceClearance.checkPose model a
+        SurfaceClearance.checkPose model b
+
+        Assert.Throws<SurfaceRejected>(fun () -> SurfaceClearance.checkPath model [ a; b ] CancellationToken.None)
+        |> ignore
+
+        use cancelled = new CancellationTokenSource()
+        cancelled.Cancel()
+
+        Assert.Throws<OperationCanceledException>(fun () -> SurfaceClearance.checkPath model [ a; b ] cancelled.Token)
+        |> ignore
+
+    [<Fact>]
+    let ``Excessive lift retains only the ordered safe prefix and an unsafe start cannot move`` () =
+        let model =
+            { Fixture.model with
+                MinimumTipHeight = Some 0.48 }
+
+        let rows = [ retained[10]; retained[18] ]
+        let repaired, count = SurfaceClearance.repair model rows CancellationToken.None
+        Assert.Equal(1, count)
+        Assert.Equal<float list>(rows.Head, repaired.Head)
+        Assert.Equal<float list>(repaired.Head, repaired[1])
+
+        Assert.Throws<SurfaceRejected>(fun () ->
+            SurfaceClearance.checkPath
+                model
+                [ TaskPlanner.arms retained[18]; TaskPlanner.arms retained[10] ]
+                CancellationToken.None)
+        |> ignore
+
+    [<Fact>]
+    let ``Height preview audits raw data even when no corrected route is possible`` () =
+        let model =
+            { Fixture.model with
+                MinimumTipHeight = Some 0.451 }
+
+        let action =
+            Fixture.element
+                {| kind = "task_visualization"
+                   state = retained[18]
+                   actions = retained |}
+
+        let result =
+            SurfacePreview.create model (Fixture.element {| action = action |}) CancellationToken.None
+
+        let audit = result.GetProperty "surface_audit"
+        Assert.Equal(-1, audit.GetProperty("first_step").GetInt32())
+        Assert.Equal(0.461, audit.GetProperty("minimum").GetDouble(), 9)
+        Assert.Equal(33, result.GetProperty("links").GetArrayLength())
+        Assert.Contains("No corrected route", audit.GetProperty("status").GetString())
+
+
+module CollisionPrefixTests =
+    let requestText =
+        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "clearance-prefix-request.json"))
+
+    let plan text =
+        MotionPlanning.plan
+            MotionPlanning.defaults
+            Fixture.model
+            text
+            (Fixture.element {| |})
+            ignore
+            CancellationToken.None
+        |> Async.RunSynchronously
+
+    let constrained =
+        { Fixture.model with
+            MinimumTipHeight = Some 0.451 }
+
+    [<Fact>]
+    let ``Recorded body clearance rejection retains a complete safe stopping prefix`` () =
+        let result = plan requestText
+        let seconds = result.GetProperty("duration").GetDouble()
+        Assert.InRange(seconds, 2., 11.99)
+        let prefix = result.GetProperty "geometry_prefix"
+        Assert.Equal(seconds, prefix.GetProperty("accepted_seconds").GetDouble())
+        Assert.Contains("base / right_fingers", prefix.GetProperty("reason").GetString())
+        let rows = Fixture.rows "path" result
+
+        MotionGeometry.checkPath constrained rows None None None CancellationToken.None
+        |> ignore
+
+        SurfaceClearance.checkPath constrained rows CancellationToken.None
+
+        for field in [ "velocity16"; "acceleration16" ] do
+            let values = result.GetProperty field
+
+            for value in MotionJson.numbers 16 values[values.GetArrayLength() - 1] do
+                Assert.Equal(0., value, 10)
+
+        Assert.Equal(
+            requestText,
+            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "clearance-prefix-request.json"))
+        )
+
+    [<Fact>]
+    let ``Invalid measured body clearance cannot be bypassed by shortening a route`` () =
+        use request = JsonDocument.Parse requestText
+
+        let actions =
+            request.RootElement.GetProperty("action").GetProperty("actions").EnumerateArray()
+            |> Seq.map (MotionJson.numbers 16)
+            |> Seq.toList
+
+        let bad =
+            actions
+            |> List.find (fun native ->
+                let q = TaskPlanner.arms native
+
+                let legal =
+                    List.forall2
+                        (fun value (limit: FsIK.Limit) -> value >= limit.Lower && value <= limit.Upper)
+                        q
+                        Fixture.model.Limits
+
+                let _, height =
+                    SurfaceClearance.lowest Fixture.model (MotionModel.frames Fixture.model q)
+
+                legal
+                && height >= 0.461
+                && (try
+                        MotionGeometry.collisionAtFrames Fixture.model (MotionModel.frames Fixture.model q)
+                        false
+                    with MotionGeometryRejected(SdkClearance _) ->
+                        true))
+
+        let value =
+            System.Text.Json.Nodes.JsonNode.Parse requestText |> Option.ofObj |> Option.get
+
+        let action = value["action"] |> Option.ofObj |> Option.get
+        value["start"] <- JsonSerializer.SerializeToNode(TaskPlanner.arms bad)
+
+        action["state"] <-
+            JsonSerializer.SerializeToNode(
+                bad
+                |> List.mapi (fun i q -> if i = 7 || i = 15 then Math.Clamp(q, 0., 1.) else q)
+            )
+
+        Assert.Throws<MotionGeometryRejected>(fun () -> plan (value.ToJsonString()) |> ignore)
+        |> ignore
+
+    [<Fact>]
+    let ``Geometry limited moving successor retains its parent boundary derivatives`` () =
+        let parent = plan requestText
+
+        let at (field: string) =
+            MotionJson.numbers 16 (parent.GetProperty(field)[60])
+
+        let value =
+            System.Text.Json.Nodes.JsonNode.Parse requestText |> Option.ofObj |> Option.get
+
+        let action = value["action"] |> Option.ofObj |> Option.get
+
+        action["splice"] <-
+            JsonSerializer.SerializeToNode(
+                {| q = at "path16"
+                   v = at "velocity16"
+                   a = at "acceleration16"
+                   elapsed = 1.
+                   blend = 1.
+                   handoff_delay = 1.
+                   start_at = 123.
+                   parent_plan_id = "00000000-0000-0000-0000-000000000004" |}
+            )
+
+        let joined = plan (value.ToJsonString())
+        Assert.True(fst (joined.TryGetProperty "geometry_prefix"))
+
+        for field in [ "path16"; "velocity16"; "acceleration16" ] do
+            for expected, actual in List.zip (at field) (MotionJson.numbers 16 (joined.GetProperty(field)[0])) do
+                Assert.Equal(expected, actual, 10)
+
+        MotionGeometry.checkPath constrained (Fixture.rows "path" joined) None None None CancellationToken.None
+        |> ignore
+
+
+module RaisedPoseRouteTests =
+    let model =
+        { Fixture.model with
+            MinimumTipHeight = Some 0.451 }
+
+    let low = FingertipFloorTests.measured
+
+    let native q =
+        List.take 7 q @ [ 0.4 ] @ (q |> List.skip 7) @ [ 0.7 ]
+
+    let safe =
+        let lifted, count =
+            SurfaceClearance.repair
+                { model with
+                    MinimumTipHeight = Some 0.455 }
+                [ native low ]
+                CancellationToken.None
+
+        Assert.Equal(1, count)
+        TaskPlanner.arms lifted.Head
+
+    [<Fact>]
+    let ``Upward detour repairs low interior poses while preserving exact endpoints`` () =
+        let original = [ safe; low; safe ]
+
+        let adjusted, count, lift =
+            SurfaceClearance.raiseRoute model original CancellationToken.None
+
+        Assert.True(count > 0)
+        Assert.InRange(lift, 0.001, 0.030)
+        Assert.Equal<float list>(safe, adjusted.Head)
+        Assert.Equal<float list>(safe, List.last adjusted)
+        Assert.Equal<float list>(low, original[1])
+        SurfaceClearance.checkPath model adjusted CancellationToken.None
+        let middle = adjusted[1]
+        let a, b = MotionModel.frames model low, MotionModel.frames model middle
+
+        for side in [ "left"; "right" ] do
+            let before, after = a[side + "_gripper"], b[side + "_gripper"]
+            let delta = FsIK.Geometry.subtract after.Position before.Position
+            Assert.True(sqrt (delta.X * delta.X + delta.Y * delta.Y) <= 0.001)
+            Assert.InRange(delta.Z, -1e-9, 0.030)
+
+    [<Fact>]
+    let ``Height adjustment cannot change an unsafe start or requested destination`` () =
+        Assert.Throws<SurfaceRejected>(fun () ->
+            SurfaceClearance.raiseRoute model [ low; safe ] CancellationToken.None |> ignore)
+        |> ignore
+
+        Assert.Throws<SurfaceRejected>(fun () ->
+            SurfaceClearance.raiseRoute model [ safe; low ] CancellationToken.None |> ignore)
+        |> ignore
+
+        use cancelled = new CancellationTokenSource()
+        cancelled.Cancel()
+
+        Assert.Throws<OperationCanceledException>(fun () ->
+            SurfaceClearance.raiseRoute model [ safe; low; safe ] cancelled.Token |> ignore)
+        |> ignore
+
+        let off, count, lift =
+            SurfaceClearance.raiseRoute
+                { model with MinimumTipHeight = None }
+                [ safe; low; safe ]
+                CancellationToken.None
+
+        Assert.Equal<float list list>([ safe; low; safe ], off)
+        Assert.Equal(0, count)
+        Assert.Equal(0., lift)
+
+    [<Fact>]
+    let ``Table ready search repairs or skips low candidates without aborting the whole batch`` () =
+        use previous = JsonDocument.Parse(CollisionPrefixTests.requestText)
+        let start = MotionJson.numbers 14 (previous.RootElement.GetProperty "start")
+
+        let action =
+            Fixture.element
+                {| kind = "preparation_default_table"
+                   model_id = model.Id
+                   request_id = "raised-route"
+                   carry_policy = "forward_fold_v1"
+                   default_pose_policy = "compact_defaults_v1"
+                   operator_direct = true
+                   minimum_tip_height = 0.451
+                   tip_height_version = SurfacePolicy.Version
+                   gripper_surface_margin = SurfacePolicy.Margin
+                   gripper_surface_geometry = SurfacePolicy.GeometryId
+                   preparation_binding =
+                    {| carry_policy = "forward_fold_v1"
+                       default_pose_policy = "compact_defaults_v1"
+                       location = "unmodeled_scene" |} |}
+
+        let request = Fixture.json {| start = start; action = action |}
+
+        let result =
+            MotionPlanning.plan
+                { MotionPlanning.defaults with
+                    MaxSearchSeconds = 30. }
+                model
+                request
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        let rows = Fixture.rows "path" result
+        Assert.Equal<float list>(model.TrainingReady, List.last rows)
+        SurfaceClearance.checkPath model rows CancellationToken.None
+
+        MotionGeometry.checkPath model rows None None None CancellationToken.None
+        |> ignore
+
+    [<Fact>]
+    let ``Parallel surface rejection errors are readable`` () =
+        let failure =
+            SurfaceRejected
+                { Part = "left_finger_1"
+                  Height = 0.4584
+                  Minimum = 0.461 }
+
+        let error = AggregateException(AggregateException(failure))
+        let text = MotionGeometry.errorText error
+        Assert.Contains("left_finger_1", text)
+        Assert.Contains("0.4610", text)
+        Assert.DoesNotContain("One or more errors", text)
+
+
+    [<Fact>]
+    let ``Adaptive detour fixes an interior dip even when the original waypoints are clear`` () =
+        let start = safe |> List.mapi (fun i q -> if i = 4 then -2. else q)
+        let finish = safe |> List.mapi (fun i q -> if i = 4 then 1.6 else q)
+
+        let controlled =
+            { model with
+                MinimumTipHeight = Some 0.414 }
+
+        SurfaceClearance.checkPose controlled start
+        SurfaceClearance.checkPose controlled finish
+
+        Assert.Throws<SurfaceRejected>(fun () ->
+            SurfaceClearance.checkPath controlled [ start; finish ] CancellationToken.None)
+        |> ignore
+
+        let adjusted, count, lift =
+            SurfaceClearance.raiseRoute controlled [ start; finish ] CancellationToken.None
+
+        Assert.True(adjusted.Length > 2)
+        Assert.True(count > 0)
+        Assert.InRange(lift, 0.001, 0.030)
+        Assert.Equal<float list>(start, adjusted.Head)
+        Assert.Equal<float list>(finish, List.last adjusted)
+        SurfaceClearance.checkPath controlled adjusted CancellationToken.None
+
+        Assert.Throws<InvalidOperationException>(fun () ->
+            SurfaceClearance.raiseRoute model [ start; finish ] CancellationToken.None
+            |> ignore)
+        |> ignore

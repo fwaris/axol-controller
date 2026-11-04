@@ -9,6 +9,10 @@ type TaskExecutionMode =
     | ReviewInference
     | ContinuousTask
 
+type TaskCompletionMode =
+    | StopOrTimeLimit
+    | DetectCompletion
+
 /// Optional environment model for learned-policy tasks, never motor authority.
 type TaskTableMode =
     | MeasuredTable
@@ -54,6 +58,14 @@ type TaskCard =
       Status: TaskCardStatus
       Evidence: string }
 
+type TaskContinuation =
+    | ReplaceInMotion
+    | ObserveAfterHold
+
+type TaskPredictionExtent =
+    | FullPrediction
+    | PredictionPrefix of step: int * scale: float
+
 type MotionPreview =
     { Id: Guid
       Digest: string
@@ -62,16 +74,29 @@ type MotionPreview =
       Rate: float
       Joints: float list list
       Links: float list list list
+      Continuation: TaskContinuation
+      PredictionExtent: TaskPredictionExtent
+      JointCorrections: int
       TableMode: TaskTableMode
+      MinimumTipHeight: float option
       Workspace: PolicyWorkspace option }
 
 /// Display geometry has no trajectory digest, execution plan, or measured table.
+type SurfaceAudit =
+    { FirstStep: int option
+      Part: string
+      Height: float
+      Minimum: float
+      Status: string }
+
 type VisualizationPreview =
     { Generation: Guid
       ModelId: string
       Duration: float
       Links: float list list list
-      GrippersMeasured: bool }
+      GrippersMeasured: bool
+      SurfaceAudit: SurfaceAudit option
+      CorrectedLinks: float list list list }
 
 type VisualizationRequest =
     { Id: Guid
@@ -81,6 +106,7 @@ type VisualizationRequest =
       ModelId: string
       Instruction: string
       Endpoint: string
+      MinimumTipHeight: float option
       Started: int64 }
 
 /// Native model output retained only for inspection, never an execution plan.
@@ -107,13 +133,20 @@ type TaskPipeline =
     | CapturingTask of Guid
     | AwaitingTaskObservation of string
     | PredictingTask of Guid * cameras: string * started: int64
-    | ValidatingTask
+    | ValidatingTask of observationId: Guid
     | AwaitingReplacement
+    | SubmittingPrediction of observationId: Guid
+    | RetryPredictionAt of timestamp: int64
 
 type TaskMotion =
     | NoTaskMotion
     | ReviewingMotion of MotionPreview * played: bool
     | RunningMotion of MotionPreview
+
+type TaskSuccessor =
+    | NoSuccessor
+    | ValidatingSuccessor of observationId: Guid
+    | ScheduledSuccessor of MotionPreview
 
 type CompletionVerdict =
     | StillWorking
@@ -137,9 +170,14 @@ type TaskRun =
       TaskId: Guid
       Remaining: Guid list
       Mode: TaskExecutionMode
+      CompletionMode: TaskCompletionMode
       TableMode: TaskTableMode
+      MinimumTipHeight: float option
       Started: int64
       Pipeline: TaskPipeline
+      Stitching: bool
+      Successor: TaskSuccessor
+      ObservationMetadata: string option
       Motion: TaskMotion
       Verification: VerificationState
       NextCheck: int64
@@ -172,8 +210,12 @@ type TaskWorkspace =
       DoneWhen: string
       LimitText: string
       DraftMode: TaskExecutionMode
+      CompletionMode: TaskCompletionMode
       TableMode: TaskTableMode
+      TipHeightEnabled: bool
+      TipHeightSupported: bool
       ModelLedSupported: bool
+      ContinuitySupported: bool
       Cards: TaskCard list
       Run: TaskRun option
       Status: WorkspaceStatus
@@ -199,7 +241,8 @@ type TaskWorkspace =
       ShowVisualization: bool
       ShowRawActions: bool
       ActionChunk: TaskActionChunk option
-      Notice: string }
+      Notice: string
+      TaskDiagnostics: string list }
 
 type WorkspaceMessage =
     | Preparation of PreparationMessage
@@ -208,12 +251,17 @@ type WorkspaceMessage =
     | TaskConditionChanged of string
     | TaskLimitChanged of string
     | TaskModeChanged of TaskExecutionMode
+    | TaskCardModeChanged of Guid * TaskExecutionMode
+    | TaskMotionChecked of string * Result<unit, string>
     | TaskTableModeChanged of TaskTableMode
+    | TipHeightEnabledChanged of bool
+    | TaskCompletionModeChanged of TaskCompletionMode
     | AddTask
     | RemoveTask of Guid
     | MoveTask of Guid * int
     | EditTask of Guid
     | StartTaskFlow
+    | StartPreparedTask of Guid
     | StartSingleTask of Guid
     | PreviewContinuousTask of Guid
     | VisualizeTask of Guid
@@ -232,6 +280,7 @@ type WorkspaceMessage =
     | TaskClock of int64
     | TaskWireReceived of string
     | TaskCommandQueued of Guid * string * Result<unit, string>
+    | TaskCameraPrepared of Guid * Guid * Result<string * string, string>
     | TaskCameraCaptured of Guid * Guid * Result<string, string>
     | TaskInferenceReady of Guid * Guid * float * Result<float list * float list list, string>
     | TaskVerificationReady of Guid * Guid * bool * float * Result<CompletionEvidence, string>
@@ -247,6 +296,9 @@ type WorkspaceMessage =
     | ShowRawActionsChanged of bool
 
 type WorkspaceEffect =
+    | ParkForOperator of Guid
+    | PrepareOperatorBase of HeldPoseBinding
+    | DispatchWorkspace of WorkspaceMessage
     | PreparePositioningBase of PositioningBinding
     | ArmPositioningBase of PositioningBinding
     | ParkPositioningBase
@@ -255,6 +307,7 @@ type WorkspaceEffect =
     | CaptureTaskObservation of Guid * Guid
     | InferTask of Guid * Guid * string * string * string * string
     | VerifyTask of Guid * Guid * bool * string * string * string
+    | ProbeTaskMotion of string
     | ProbeTaskServices of string * string * string
     | CancelTaskRequests
     | CaptureVisualization of Guid
@@ -263,6 +316,17 @@ type WorkspaceEffect =
     | SaveTaskWorkspace
 
 module TaskWorkspace =
+    [<Literal>]
+    let JointTargetPolicy = "range_margin_10pct_v1"
+
+    let requiresVerifier (mode: TaskExecutionMode) (completion: TaskCompletionMode) : bool =
+        mode = ContinuousTask && completion = DetectCompletion
+
+    let completionDescription =
+        function
+        | StopOrTimeLimit -> "Runs until Stop / Freeze or the time limit."
+        | DetectCompletion -> "Automatic goal detection enabled."
+
     let visualizationRequest =
         function
         | CapturingVisualization request
@@ -317,7 +381,69 @@ module TaskWorkspace =
           ModelId = modelId
           Duration = duration
           Links = links
-          GrippersMeasured = grippersMeasured }
+          GrippersMeasured = grippersMeasured
+          SurfaceAudit =
+            match value.TryGetProperty "surface_audit" with
+            | true, audit when audit.ValueKind = JsonValueKind.Object ->
+                let step =
+                    match audit.TryGetProperty "first_step" with
+                    | true, s when s.ValueKind = JsonValueKind.Number -> Some(s.GetInt32())
+                    | _ -> None
+
+                let height, minimum =
+                    audit.GetProperty("height").GetDouble(), audit.GetProperty("minimum").GetDouble()
+
+                if
+                    not (Double.IsFinite height && Double.IsFinite minimum)
+                    || step |> Option.exists (fun i -> i < -1 || i > 31)
+                then
+                    invalidArg "value" "Invalid surface preview audit"
+
+                Some
+                    { FirstStep = step
+                      Part =
+                        audit.GetProperty("part").GetString()
+                        |> Option.ofObj
+                        |> Option.defaultValue "unknown"
+                      Height = height
+                      Minimum = minimum
+                      Status =
+                        audit.GetProperty("status").GetString()
+                        |> Option.ofObj
+                        |> Option.defaultValue "" }
+            | _ -> None
+          CorrectedLinks =
+            match value.TryGetProperty "corrected_links" with
+            | true, corrected ->
+                let points =
+                    corrected.EnumerateArray()
+                    |> Seq.map (fun frame ->
+                        frame.EnumerateArray()
+                        |> Seq.map (fun point -> point.EnumerateArray() |> Seq.map _.GetDouble() |> Seq.toList)
+                        |> Seq.toList)
+                    |> Seq.toList
+
+                if
+                    points.IsEmpty
+                    || points.Length > 250
+                    || points
+                       |> List.exists (fun frame ->
+                           frame.Length <> 18
+                           || frame
+                              |> List.exists (fun p ->
+                                  p.Length <> 3
+                                  || p |> List.exists (fun n -> not (Double.IsFinite n) || abs n > 3.)))
+                then
+                    invalidArg "value" "Invalid corrected preview geometry"
+
+                points
+            | _ -> [] }
+
+    let minimumTipHeight (workspace: TaskWorkspace) (policy: PolicyTrial) : Result<float option, string> =
+        if workspace.TipHeightEnabled then
+            PolicyTrial.minimumTipHeight policy |> Result.map Some
+        else
+            Ok None
 
     let empty =
         { Page = TasksPage
@@ -326,8 +452,12 @@ module TaskWorkspace =
           DoneWhen = ""
           LimitText = "120"
           DraftMode = ReviewInference
-          TableMode = MeasuredTable
+          CompletionMode = StopOrTimeLimit
+          TableMode = ModelLed
+          TipHeightEnabled = false
+          TipHeightSupported = false
           ModelLedSupported = false
+          ContinuitySupported = false
           Cards = []
           Run = None
           Status = WorkspaceIdle
@@ -353,11 +483,12 @@ module TaskWorkspace =
           ShowVisualization = true
           ShowRawActions = false
           ActionChunk = None
-          Notice = "Describe a task, then preview it or start a continuous flow." }
+          Notice = "Describe a task, then preview it or start a continuous flow."
+          TaskDiagnostics = [] }
 
     let modeName =
         function
-        | ReviewInference -> "Review each inference"
+        | ReviewInference -> "One chunk"
         | ContinuousTask -> "Continuous"
 
     let cardStatus =
@@ -379,8 +510,12 @@ module TaskWorkspace =
             | Some { Verification = WaitingForCompletionHold | CheckingStationary _ } -> "Checking result"
             | Some { Motion = ReviewingMotion(_, false) } -> "Preview ready"
             | Some { Motion = ReviewingMotion(_, true) } -> "Ready to execute"
+            | Some { Motion = RunningMotion _
+                     Stitching = true } -> "Moving · predicting next motion"
+            | Some { Successor = ValidatingSuccessor _
+                     Stitching = true } -> "Planning next motion"
             | Some { Pipeline = PredictingTask _ } -> "Predicting next motion"
-            | Some { Pipeline = ValidatingTask } -> "Validating motion"
+            | Some { Pipeline = ValidatingTask _ } -> "Validating motion"
             | _ -> "Running"
         | WorkspacePaused -> "Paused"
         | FreezeRequested _
@@ -462,6 +597,67 @@ module TaskWorkspace =
         then
             invalidArg "value" "Invalid bounded motion preview"
 
+        let continuous =
+            match value.TryGetProperty "continuity_version" with
+            | true, version -> version.ValueKind = JsonValueKind.Number && version.GetInt32() = 1
+            | _ -> false
+
+        let continuation =
+            match value.TryGetProperty "task_execution_policy" with
+            | true, policy when
+                policy.GetString() = "bounded_prefix_v1"
+                && continuous
+                && (match value.TryGetProperty "fresh_after_hold" with
+                    | true, flag -> flag.ValueKind = JsonValueKind.False
+                    | _ -> false)
+                ->
+                ReplaceInMotion
+            | true, policy when
+                policy.GetString() = "bounded_prefix_v1"
+                && (match value.TryGetProperty "fresh_after_hold" with
+                    | true, fresh -> fresh.ValueKind = JsonValueKind.True
+                    | _ -> false)
+                ->
+                ObserveAfterHold
+            | false, _ when not (fst (value.TryGetProperty "fresh_after_hold")) -> ReplaceInMotion
+            | _ -> invalidArg "value" "Unsupported task execution policy"
+
+        let extent =
+            match value.TryGetProperty "task_prefix" with
+            | false, _ -> FullPrediction
+            | true, prefix ->
+                let step = prefix.GetProperty("step").GetInt32()
+                let scale = prefix.GetProperty("scale").GetDouble()
+
+                if
+                    continuation <> ObserveAfterHold
+                    || prefix.GetProperty("version").GetInt32() <> 1
+                    || duration <> 6.
+                    || step < 0
+                    || step >= 32
+                    || not (Double.IsFinite scale)
+                    || scale <= 0.
+                    || scale > 1.
+                then
+                    invalidArg "value" "Invalid short task prefix"
+
+                PredictionPrefix(step, scale)
+
+        let jointCorrections =
+            match value.TryGetProperty "joint_target_policy" with
+            | true, policy when
+                (continuation = ObserveAfterHold || continuous)
+                && policy.GetString() = JointTargetPolicy
+                ->
+                let count = value.GetProperty("joint_correction_count").GetInt32()
+
+                if count < 0 || count > 448 then
+                    invalidArg "value" "Invalid joint correction count"
+
+                count
+            | false, _ when not (fst (value.TryGetProperty "joint_correction_count")) -> 0
+            | _ -> invalidArg "value" "Unsupported joint prediction correction policy"
+
         { Id = Guid.Parse((value.GetProperty("id").GetString() |> Option.ofObj |> Option.defaultValue ""))
           Digest = digest
           ModelId = model
@@ -469,7 +665,30 @@ module TaskWorkspace =
           Rate = value.GetProperty("preview_rate").GetDouble()
           Joints = joints
           Links = links
+          Continuation = continuation
+          PredictionExtent = extent
+          JointCorrections = jointCorrections
           TableMode = mode
+          MinimumTipHeight =
+            match value.TryGetProperty "minimum_tip_height" with
+            | true, height when height.ValueKind = JsonValueKind.Number ->
+                let floor = height.GetDouble()
+
+                if
+                    not (Double.IsFinite floor)
+                    || floor <= -1.
+                    || floor >= 2.
+                    || (value.GetProperty "tip_height_version").GetInt32()
+                       <> Axol.Motion.SurfacePolicy.Version
+                    || (value.GetProperty "gripper_surface_margin").GetDouble()
+                       <> Axol.Motion.SurfacePolicy.Margin
+                    || (value.GetProperty "gripper_surface_geometry").GetString()
+                       <> Axol.Motion.SurfacePolicy.GeometryId
+                then
+                    invalidArg "value" "Invalid gripper surface constraint"
+
+                Some floor
+            | _ -> None
           Workspace = table }
 
 /// Atomic persistence contains no credentials, frames, or movement authority.
@@ -500,6 +719,9 @@ module TaskWorkspaceStore =
                    show_visualization = workspace.ShowVisualization
                    show_raw_actions = workspace.ShowRawActions
                    task_table_mode = TaskTableMode.wire workspace.TableMode
+                   minimum_tip_height_enabled = workspace.TipHeightEnabled
+                   continuous_default = (workspace.DraftMode = ContinuousTask)
+                   automatic_completion = (workspace.CompletionMode = DetectCompletion)
                    start_pose = workspace.StartPose |> Option.map string |> Option.defaultValue ""
                    start_simulation = workspace.StartPoseSimulation |> Option.toNullable
                    verifier_url = workspace.VerifierUrl
@@ -575,6 +797,7 @@ module TaskWorkspaceStore =
             { TaskWorkspace.empty with
                 ShowVisualization = preference "show_visualization" true
                 ShowRawActions = preference "show_raw_actions" false
+                TipHeightEnabled = preference "minimum_tip_height_enabled" false
                 TableMode =
                     match root.TryGetProperty "task_table_mode" with
                     | true, value ->
@@ -582,7 +805,17 @@ module TaskWorkspaceStore =
                         |> Option.ofObj
                         |> Option.defaultValue ""
                         |> TaskTableMode.parse
-                    | _ -> MeasuredTable
+                    | _ -> ModelLed
+                DraftMode =
+                    if preference "continuous_default" false then
+                        ContinuousTask
+                    else
+                        ReviewInference
+                CompletionMode =
+                    if preference "automatic_completion" false then
+                        DetectCompletion
+                    else
+                        StopOrTimeLimit
                 Cards = cards
                 StartPose = selected
                 StartPoseSimulation = sim
@@ -598,4 +831,4 @@ module TaskWorkspaceStore =
                         |> PolicyTrial.tableHeightOrDefault
                     | _ -> PolicyTrial.defaultTableHeight
                 TableFootprint = text "table_footprint" root
-                Endpoint = text "policy_endpoint" root }
+                Endpoint = text "policy_endpoint" root |> PolicyEndpoint.migrate }

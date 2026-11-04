@@ -31,7 +31,7 @@ module ArmView =
         let canPlanPose =
             model.Policy.Stage = PolicyDisconnected
             && model.Session.Stage = Ready
-            && model.ClearWorkspace
+            && (model.ClearWorkspace || OperatorPolicy.armsReady model)
             && (telemetry |> Option.exists JointControl.canPlan)
 
         let canPlanJoint =

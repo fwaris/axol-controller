@@ -76,6 +76,7 @@ type MainWindow
     let taskStorage = defaultArg taskWorkspacePath (TaskWorkspaceStore.path ())
     let mutable taskWorkspace = TaskWorkspace.empty
     let mutable posePanel = PosePanelState.empty
+    let mutable operatorState = OperatorStateDefaults.empty
     let driveKeysReleased = defaultArg driveKeysReleased PhysicalKeyboard.allReleased
 
     let cameraView =
@@ -99,7 +100,13 @@ type MainWindow
             runtime,
             (fun settings secrets progress -> SshRobotSession(settings, secrets, progress, planningHost = planningHost)),
             simulation,
-            simulationFactory = (fun () -> LocalSimulationSession(planningHost = planningHost) :> IRobotSession)
+            simulationFactory =
+                (fun settings ->
+                    LocalSimulationSession(
+                        planningHost = planningHost,
+                        remoteTimeoutMilliseconds = settings.RemoteTimeoutMilliseconds
+                    )
+                    :> IRobotSession)
         )
 
     let timer = DispatcherTimer(Interval = TimeSpan.FromMilliseconds 20.0)
@@ -195,6 +202,10 @@ type MainWindow
         arms.CaptureAuthority
             { CanMove =
                 active
+                || (operatorState.Supported
+                    && operatorState.Token.IsSome
+                    && operatorState.Intent.IsSome
+                    && active)
                 || TaskWorkspace.permitsAuthority this.IsActive (this.WindowState = WindowState.Minimized) taskWorkspace
               CapturedAt = Stopwatch.GetTimestamp() }
 
@@ -227,13 +238,13 @@ type MainWindow
 
         let allowed =
             (active
-             && not armState.ModeActive
              && taskWorkspace.Page = ManualPage
-             && not posePanel.IsOpen)
+             && (match operatorState.Stage with
+                 | OperatorReady WheelsMode
+                 | OperatorWaitingNeutral _ -> true
+                 | _ -> false)
+             && (armState.Telemetry |> Option.exists (fun arm -> arm.Phase = OperatorWheelHold)))
             || PositioningInput.permitted (context ()) posePanel taskWorkspace armState
-
-        if not allowed then
-            pressed <- Set.empty
 
         runtime.SubmitInput
             { Keys = pressed |> Set.toList |> List.choose Keyboard.driveKey |> Set.ofList
@@ -359,9 +370,6 @@ type MainWindow
                 Action(fun () -> dispatch |> Option.iter (fun send -> send (SessionChanged value)))
             ))
 
-        cameras.TargetPicked.Add(fun target ->
-            dispatch |> Option.iter (fun send -> send (NavigationTargetPicked target)))
-
         video.Changed.Add(fun value ->
             Dispatcher.UIThread.Post(Action(fun () -> dispatch |> Option.iter (fun send -> send (VideoChanged value)))))
 
@@ -434,6 +442,7 @@ type MainWindow
             dispatch <- Some handle
             taskWorkspace <- model.Workspace
             posePanel <- model.PosePanel
+            operatorState <- model.Operator
 
             match model.Workspace.Preparation.Plan, model.Workspace.Visualization with
             | Some plan, VisualizationReady value when obj.ReferenceEquals(plan.Links, value.Links) ->
@@ -462,7 +471,7 @@ type MainWindow
                 model.Workspace.PreviewPosition
             )
 
-            cameras.ShowSelection model.Navigation.Target
+            cameras.ShowSelection None
             observationPanel.Update(model, handle)
             WorkspaceView.view model handle observationPanel
 

@@ -9,7 +9,14 @@ open System.Threading.Tasks
 open Axol.Client
 open Xunit
 
-type SimulatorFixture(?replyDelay: float, ?enableDelay: float, ?replySpikeEvery: int, ?replySpikeDelay: float) =
+type SimulatorFixture
+    (
+        ?replyDelay: float,
+        ?enableDelay: float,
+        ?replySpikeEvery: int,
+        ?replySpikeDelay: float,
+        ?remoteTimeoutMilliseconds: int
+    ) =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
     let python =
@@ -36,6 +43,7 @@ type SimulatorFixture(?replyDelay: float, ?enableDelay: float, ?replySpikeEvery:
         start.ArgumentList.Add(string (defaultArg replySpikeEvery 0))
         start.ArgumentList.Add "--simulation-reply-spike-delay"
         start.ArgumentList.Add(string (defaultArg replySpikeDelay 0.0))
+        start.Environment["AXOL_CONTROLLER_REMOTE_TIMEOUT_MS"] <- string (defaultArg remoteTimeoutMilliseconds 500)
         start.UseShellExecute <- false
         start.CreateNoWindow <- true
         start.RedirectStandardOutput <- true
@@ -572,5 +580,54 @@ module RuntimeTests =
             Assert.Equal(parked.Epoch, runtime.Snapshot.Robot.Value.Epoch)
             Assert.True(runtime.Snapshot.Robot.Value.Parked)
             Assert.Equal(JellyMotion.zero, runtime.Snapshot.Robot.Value.Requested)
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``configured timeout mismatch fails before wheel authority`` () =
+        task {
+            use simulator = new SimulatorFixture(remoteTimeoutMilliseconds = 1000)
+            use runtime = new ControllerRuntime()
+            Assert.Equal(Ok(), runtime.Connect(simulator.Endpoint, remoteTimeoutMilliseconds = 250))
+            let deadline = Stopwatch.StartNew()
+
+            while runtime.Snapshot.Error.IsNone && deadline.Elapsed < TimeSpan.FromSeconds 5. do
+                do! Task.Delay 20
+
+            Assert.True(runtime.Snapshot.Error.IsSome)
+            Assert.Contains("timeout does not match", runtime.Snapshot.Error.Value)
+            Assert.False(runtime.Snapshot.Robot |> Option.exists _.Armed)
+            do! runtime.DisconnectAsync()
+        }
+
+    [<Fact>]
+    let ``one second budget tolerates 800ms replies without starving input`` () =
+        task {
+            use simulator =
+                new SimulatorFixture(replyDelay = 0.8, remoteTimeoutMilliseconds = 1000)
+
+            use runtime = new ControllerRuntime()
+            Assert.Equal(Ok(), runtime.Connect(simulator.Endpoint, remoteTimeoutMilliseconds = 1000))
+            do! feedUntil runtime [] connected
+
+            runtime.SubmitInput
+                { Keys = Set.empty
+                  CanDrive = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            Assert.Equal(Ok(), runtime.Arm())
+            do! feedUntil runtime [] armed
+            let duration = Stopwatch.StartNew()
+
+            while duration.Elapsed < TimeSpan.FromSeconds 2. do
+                runtime.SubmitInput
+                    { Keys = Set.ofList [ DriveKey.Deadman; DriveKey.Forward ]
+                      CanDrive = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                do! Task.Delay 10
+                Assert.True(armed runtime.Snapshot, $"Higher-jitter session stopped: {runtime.Snapshot}")
+
+            runtime.Stop()
             do! runtime.DisconnectAsync()
         }

@@ -522,3 +522,49 @@ module DefaultPoseTests =
             Assert.False restored.Preparation.DefaultsSupported
         finally
             File.Delete path
+
+
+module OperatorPosePreviewTests =
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``Operator table-ready preview is decoded without dispatching motion`` execute =
+        let model, _ = PreparationFixtures.review ()
+        let request = Guid.NewGuid()
+        let token = Guid.NewGuid()
+
+        let plan =
+            { model.Workspace.Preparation.Plan.Value with
+                RequestId = request
+                Kind = MoveToDefault Axol.Motion.TableReady }
+
+        let model =
+            { model with
+                Operator =
+                    { OperatorStateDefaults.empty with
+                        Supported = true
+                        Token = Some token
+                        Request = Some request
+                        Stage = OperatorReady ArmsMode
+                        Intent = Some(MoveOperatorPose Axol.Motion.TableReady) } }
+
+        let raw =
+            JsonSerializer.Serialize
+                {| kind = "task_operator"
+                   version = 1
+                   token = string token
+                   stage = "pose_preview"
+                   request_id = string request
+                   execute = execute
+                   preview = PreparationFixtures.planJson plan |}
+
+        let next, effects = OperatorControls.update (OperatorWire raw) model
+        Assert.Empty effects
+        Assert.True(next.Operator.Request.IsNone)
+        Assert.True(next.Operator.Intent.IsNone)
+        Assert.Equal((if execute then "Moving…" else "Preview ready"), next.Operator.Notice)
+        Assert.Equal(Some plan, next.Workspace.Preparation.Plan)
+
+        match next.Workspace.Visualization with
+        | VisualizationReady preview -> Assert.Equal(plan.ModelId, preview.ModelId)
+        | _ -> failwith "Expected decoded display geometry"

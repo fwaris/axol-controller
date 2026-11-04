@@ -261,3 +261,31 @@ module NotificationTests =
             Assert.Contains("Table height is set", notice.Message)
             Assert.False notice.PoseControls
         | _ -> failwith "Expected the missing-footprint notification"
+
+
+    [<Fact>]
+    let ``task snapshot failures surface as actionable notifications`` () =
+        let before = TaskFixtures.started ReviewInference
+        let run = before.Workspace.Run.Value
+
+        let reason =
+            "Camera snapshot transfer expired (5.010 s; limit 5 s); capture fresh views"
+
+        let raw =
+            System.Text.Json.JsonSerializer.Serialize
+                {| kind = "task_failed"
+                   run_id = string run.Id
+                   reason = reason |}
+
+        let after, _ = TaskState.update (TaskWireReceived raw) before
+        Assert.True after.Workspace.Run.IsNone
+
+        let notices =
+            ControllerNotifications.transition (Work(TaskWireReceived raw)) before after
+
+        Assert.Contains(
+            notices,
+            function
+            | ErrorNotification value -> value.Title = "Task needs attention" && value.Message = reason
+            | _ -> false
+        )

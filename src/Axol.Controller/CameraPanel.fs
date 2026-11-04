@@ -103,6 +103,13 @@ type CameraPanel(video: VideoRuntime) as this =
     let mutable stopped = false
     let diagnostics = Environment.GetEnvironmentVariable "AXOL_VIDEO_DIAGNOSTICS" = "1"
     let mutable presentedFrames = 0L
+    let mutable blankTransitions = 0L
+    let mutable lastPresentation = Map.empty<CameraSlot, int64>
+    let mutable maxPresentationGap = 0.
+    let mutable lastDiagnostic = Stopwatch.GetTimestamp()
+
+    let diagnosticPath =
+        Environment.GetEnvironmentVariable "AXOL_VIDEO_DIAGNOSTICS_PATH" |> Option.ofObj
 
     let arrangeTiles () =
         let ratio = cameraGrid.Bounds.Width / max 1. cameraGrid.Bounds.Height
@@ -156,6 +163,9 @@ type CameraPanel(video: VideoRuntime) as this =
 
             eprintfn "Camera %A cleared: %A; age %.0fms" slot reason age
 
+        if not (isNull image.Source) then
+            blankTransitions <- blankTransitions + 1L
+
         image.Source <- null
         presented <- Map.remove slot presented
 
@@ -171,7 +181,7 @@ type CameraPanel(video: VideoRuntime) as this =
             | VideoStopped -> "Connect to view cameras. Wheels stay disarmed."
             | VideoConnecting -> "Connecting camera previews…"
             | VideoFailed error -> "Video unavailable: " + error
-            | VideoStreaming _ -> "Live previews · up to 5 fps per camera · head shows one stereo eye"
+            | VideoStreaming _ -> "Live cameras · continuous stream · head shows one stereo eye"
 
         for slot in CameraSlot.all do
             let _, status, _ = tiles[slot]
@@ -190,7 +200,13 @@ type CameraPanel(video: VideoRuntime) as this =
                         match feed.Condition with
                         | LiveCamera when fresh -> "LIVE"
                         | LiveCamera
-                        | StaleCamera -> "WAITING FOR FRESH VIDEO"
+                        | StaleCamera ->
+                            "STALE · "
+                            + (shown
+                               |> Map.tryFind slot
+                               |> Option.map (fun (_, stamp, _) ->
+                                   $"{Stopwatch.GetElapsedTime(stamp).TotalSeconds:F1} s")
+                               |> Option.defaultValue "waiting")
                         | OpeningCamera -> "OPENING"
                         | UnassignedCamera -> "UNASSIGNED"
                         | DisabledCamera -> "DISABLED"
@@ -198,10 +214,9 @@ type CameraPanel(video: VideoRuntime) as this =
 
                     status.Text <- $"{condition} · {feed.Serial}\n{feed.Detail}"
 
-                    if feed.Condition <> LiveCamera then
+                    if feed.Condition = UnassignedCamera || feed.Condition = DisabledCamera then
                         clear slot (FeedUnavailable feed.Condition)
-                    elif not fresh then
-                        clear slot FrameExpired
+
                 | None ->
                     status.Text <- "WAITING"
                     clear slot (StreamUnavailable state)
@@ -213,44 +228,54 @@ type CameraPanel(video: VideoRuntime) as this =
         ArrayPool<byte>.Shared.Return(decoded.Pixels, clearArray = true)
 
     let decode frame =
-        try
-            use stream = new MemoryStream(frame.Jpeg, false)
-            use bitmap = new Bitmap(stream)
+        match frame.Bgra with
+        | Some source ->
+            let pixels = ArrayPool<byte>.Shared.Rent source.Length
+            Array.Copy(source, pixels, source.Length)
 
-            if bitmap.PixelSize <> PixelSize(frame.Width, frame.Height) then
-                None
-            else
-                let stride = frame.Width * 4
-                let length = stride * frame.Height
-                let pixels = ArrayPool<byte>.Shared.Rent length
+            Some
+                { Frame = frame
+                  Pixels = pixels
+                  Length = source.Length }
+        | None ->
+            try
+                use stream = new MemoryStream(frame.Jpeg, false)
+                use bitmap = new Bitmap(stream)
 
-                try
-                    let pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned)
+                if bitmap.PixelSize <> PixelSize(frame.Width, frame.Height) then
+                    None
+                else
+                    let stride = frame.Width * 4
+                    let length = stride * frame.Height
+                    let pixels = ArrayPool<byte>.Shared.Rent length
 
                     try
-                        use buffer =
-                            new LockedFramebuffer(
-                                pinned.AddrOfPinnedObject(),
-                                bitmap.PixelSize,
-                                stride,
-                                Vector(96., 96.),
-                                PixelFormat.Bgra8888,
-                                Action ignore
-                            )
+                        let pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned)
 
-                        bitmap.CopyPixels(buffer, AlphaFormat.Opaque)
+                        try
+                            use buffer =
+                                new LockedFramebuffer(
+                                    pinned.AddrOfPinnedObject(),
+                                    bitmap.PixelSize,
+                                    stride,
+                                    Vector(96., 96.),
+                                    PixelFormat.Bgra8888,
+                                    Action ignore
+                                )
 
-                        Some
-                            { Frame = frame
-                              Pixels = pixels
-                              Length = length }
-                    finally
-                        pinned.Free()
-                with _ ->
-                    ArrayPool<byte>.Shared.Return(pixels, clearArray = true)
-                    None
-        with _ ->
-            None
+                            bitmap.CopyPixels(buffer, AlphaFormat.Opaque)
+
+                            Some
+                                { Frame = frame
+                                  Pixels = pixels
+                                  Length = length }
+                        finally
+                            pinned.Free()
+                    with _ ->
+                        ArrayPool<byte>.Shared.Return(pixels, clearArray = true)
+                        None
+            with _ ->
+                None
 
     // The decoder never posts frames to the UI dispatcher. It independently
     // replaces one pending pixel buffer per camera, even while the UI is busy.
@@ -333,7 +358,30 @@ type CameraPanel(video: VideoRuntime) as this =
                                 )
 
                     image.InvalidateVisual()
+                    let stamp = Stopwatch.GetTimestamp()
+
+                    lastPresentation
+                    |> Map.tryFind frame.Slot
+                    |> Option.iter (fun previous ->
+                        maxPresentationGap <-
+                            max maxPresentationGap (Stopwatch.GetElapsedTime(previous, stamp).TotalMilliseconds))
+
+                    lastPresentation <- Map.add frame.Slot stamp lastPresentation
                     presentedFrames <- presentedFrames + 1L
+
+                    if Stopwatch.GetElapsedTime(lastDiagnostic).TotalSeconds >= 1. then
+                        diagnosticPath
+                        |> Option.iter (fun path ->
+                            File.WriteAllText(
+                                path + ".display.json",
+                                Text.Json.JsonSerializer.Serialize
+                                    {| presented = presentedFrames
+                                       blank_transitions = blankTransitions
+                                       max_gap_ms = maxPresentationGap |}
+                            ))
+
+                        lastDiagnostic <- stamp
+
                     presented <- Map.add frame.Slot frame presented
                     shown <- Map.add frame.Slot (frame.Session, frame.ReceivedAt, bitmap) shown
 

@@ -88,8 +88,8 @@ class TaskTrajectoryTests(unittest.TestCase):
         value["action"]["splice"]=dict(q=q.tolist(),v=v.tolist(),a=a.tolist(),start_at=100.,
             elapsed=1.,blend=1.)
         result=numerical_plan(value,True)
-        # Numerical continuity and robot acceptance are distinct contracts.
-        with self.assertRaisesRegex(ValueError,"velocity/acceleration"):plan(value,True)
+        accepted=plan(value,True)
+        np.testing.assert_allclose(accepted['velocity16'][0],v,atol=1e-12)
         for key,expected in zip(("path16","velocity16","acceleration16"),(q,v,a)):
             np.testing.assert_allclose(result[key][0],expected,atol=1e-12)
         check_dynamics(*(np.asarray(result[k]) for k in ("path16","velocity16","acceleration16")))
@@ -111,7 +111,7 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         self.cameras=[]
         for slot in ("overhead","left_arm","right_arm"):
             self.interlock.publish_snapshot(".camera-"+slot,dict(live=True,seen=self.now,source_id=slot,
-                history=[dict(sequence=1,seen=self.now)]))
+                history=[dict(sequence=1,seen=self.now)],policy_history=[dict(sequence=1,seen=self.now,published=self.now)]))
             self.cameras.append(dict(slot=slot,source_id=slot,sequence=1))
     async def send(self,kind,**extra):
         self.sequence+=1
@@ -149,6 +149,91 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
             await self.controller.tick()
     async def asyncTearDown(self):
         await self.controller.release();self.directory.cleanup()
+    async def test_late_heartbeat_preserves_original_stop_and_failure_delivery(self):
+        await self.begin()
+        reason="Camera input expired during observation"
+        self.controller.stop(reason)
+        epoch=self.controller.state.epoch
+        for _ in range(3):
+            reply=await self.send("task_pulse",run_id=self.run)
+            self.assertFalse(reply["ok"])
+            self.assertEqual(epoch,self.controller.state.epoch)
+            self.assertEqual(reason,self.controller.state.reason)
+            self.assertEqual("task_failed",reply["policy"]["kind"])
+            self.assertEqual(self.run,reply["policy"]["run_id"])
+            self.assertIn(reason,reply["policy"]["reason"])
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertEqual("holding",self.controller.state.phase)
+
+    async def test_stop_inside_heartbeat_tick_delivers_the_original_failure(self):
+        await self.begin()
+        epoch=self.controller.state.epoch
+        reason="Motion paused: Arm telemetry age 101 ms exceeds 100 ms"
+        async def stopped_tick():
+            self.controller.stop(reason)
+        with patch.object(self.controller,"tick",side_effect=stopped_tick):
+            reply=await self.send("task_pulse",run_id=self.run)
+        self.assertFalse(reply["ok"])
+        self.assertEqual(epoch+1,self.controller.state.epoch)
+        self.assertEqual(reason,self.controller.state.reason)
+        self.assertEqual(dict(kind="task_failed",run_id=self.run,reason=reason),reply["policy"])
+
+    async def test_old_heartbeat_cannot_stop_or_renew_a_new_run(self):
+        await self.begin()
+        old=self.run
+        self.run=str(uuid.uuid4())
+        await self.begin()
+        epoch=self.controller.state.epoch
+        authority=self.controller.state.last_authority
+        self.now+=.01;self.refresh();await self.controller.read_state()
+        reply=await self.send("task_pulse",run_id=old)
+        self.assertFalse(reply["ok"])
+        self.assertEqual(epoch,self.controller.state.epoch)
+        self.assertEqual(self.run,self.controller.tasks.run["id"])
+        self.assertEqual(authority,self.controller.state.last_authority)
+        self.assertEqual(old,reply["policy"]["run_id"])
+        self.assertIsNone(self.controller.state.plan)
+
+    async def test_chunk_completion_during_heartbeat_tick_is_not_overwritten(self):
+        await self.begin()
+        plan=await self.predict()
+        self.controller.tasks.run["execution_intent"]="one_chunk"
+        self.controller.tasks.start(plan,None)
+        self.now+=plan["duration"]+.01
+        self.refresh();await self.controller.read_state()
+        self.controller.last_tick=self.now
+        self.controller.state=replace(self.controller.state,last_authority=self.now)
+        epoch=self.controller.state.epoch
+        reply=await self.send("task_pulse",run_id=self.run)
+        self.assertEqual(dict(kind="task_chunk_complete",run_id=self.run),reply["policy"])
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertEqual("holding",self.controller.state.phase)
+        self.assertEqual("Chunk complete; holding",self.controller.state.reason)
+        self.assertEqual(epoch,self.controller.state.epoch)
+
+    async def test_old_heartbeat_does_not_mask_a_local_control_loop_failure(self):
+        await self.begin()
+        old=self.run
+        self.run=str(uuid.uuid4())
+        await self.begin()
+        with patch.object(self.controller,"tick",side_effect=RuntimeError("SDK hold command failed")):
+            reply=await self.send("task_pulse",run_id=old)
+        self.assertFalse(reply["ok"])
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertIn("SDK hold command failed",self.controller.state.reason)
+        self.assertEqual(self.run,reply["policy"]["run_id"])
+        self.assertEqual("task_failed",reply["policy"]["kind"])
+
+    async def test_current_heartbeat_still_rejects_stale_local_arm_feedback(self):
+        await self.begin()
+        self.now+=.101;self.refresh()
+        reply=await self.send("task_pulse",run_id=self.run)
+        self.assertFalse(reply["ok"])
+        self.assertIn("fresh feedback",reply["error"])
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertEqual("task_failed",reply["policy"]["kind"])
+        self.assertEqual(self.run,reply["policy"]["run_id"])
+
     async def test_model_led_begin_without_measurements_never_skips_review(self):
         reply=await self.send('task_begin',run_id=self.run,source_epoch=self.controller.state.epoch,
             table_mode='model_led',supervised=True,workspace=None,mode='reviewed',max_seconds=120,task='Move left hand')
@@ -303,10 +388,127 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.controller.tasks.run)
         self.assertEqual("holding",self.controller.state.phase)
 
+    def test_routine_status_keeps_motor_buffers_local_and_payload_size_bounded(self):
+        import json
+        source=native(self.backend.q,self.backend.grippers).tolist()
+        sizes=[]
+        for count in (721,2881):
+            plan=dict(id=str(uuid.uuid4()),duration=(count-1)/RATE,task=True,
+                start=self.backend.q.tolist(),target=self.backend.q.tolist(),
+                path=[self.backend.q.tolist() for _ in range(count)],
+                path16=[source.copy() for _ in range(count)],
+                velocity16=[[.00123456789*(index+1)/(joint+1) for joint in range(16)] for index in range(count)],
+                acceleration16=[[.000123456789*(index+1)/(joint+1) for joint in range(16)] for index in range(count)],
+                links=[[[0.,0.,0.]]*18]*61,preparation_preview={'links':[]})
+            self.controller.state=replace(self.controller.state,plan=plan)
+            payload=self.controller.status()
+            wire=json.dumps(payload,separators=(',',':')).encode()
+            sizes.append(len(wire))
+            for key in ('path','path16','velocity16','acceleration16','links','preparation_preview'):
+                self.assertFalse(key in payload['plan'], 'Motor buffers leaked into routine status: '+key)
+            # Projection must not mutate the exact buffers used by execution.
+            self.assertIs(plan,self.controller.state.plan)
+            self.assertEqual(count,len(plan['velocity16']))
+            self.assertEqual(count,len(plan['acceleration16']))
+            self.assertEqual(plan['id'],payload['plan']['id'])
+        self.assertLess(max(sizes),4096)
+        self.assertLess(abs(sizes[0]-sizes[1]),32)
+        self.controller.state=replace(self.controller.state,plan=None)
+
+    def transferred_capture(self, captured, published=None, receipts=True):
+        for camera in self.cameras:
+            receipt=dict(sequence=camera['sequence'],seen=captured,
+                         published=captured+.01 if published is None else published)
+            self.interlock.publish_snapshot('.camera-'+camera['slot'],dict(
+                live=True,seen=self.now,source_id=camera['source_id'],
+                history=[dict(sequence=camera['sequence'],seen=captured),dict(sequence=999,seen=self.now)],
+                policy_history=[receipt] if receipts else []))
+
+    async def test_remote_native_transfer_uses_attested_capture_time_and_historical_pose(self):
+        await self.begin()
+        captured=self.now
+        original=native(self.backend.q,self.backend.grippers).copy()
+        for _ in range(480):
+            self.now+=1/RATE
+            self.backend.q[0]+=.000001
+            await self.controller.read_state()
+        self.refresh()
+        self.transferred_capture(captured)
+        # Strict local/legacy frame expiry remains unchanged.
+        with self.assertRaisesRegex(ValueError,'Frozen policy camera frame expired'):
+            self.controller.check_policy_cameras(self.cameras)
+        reply=await self.send('task_observe',run_id=self.run,cameras=self.cameras)
+        self.assertTrue(reply['ok'],reply['error'])
+        observation=reply['policy']['observation']
+        self.assertAlmostEqual(captured,observation['seen'])
+        np.testing.assert_allclose(original,observation['state'])
+        self.assertGreater(observation['transfer_age_ms'],3900)
+        self.assertEqual('holding',self.controller.state.phase)
+        self.assertIsNone(self.controller.state.plan)
+
+    async def test_receiver_checks_the_full_stereo_and_cross_camera_exposure_range(self):
+        await self.begin()
+        captured=self.now
+        self.now+=.3;self.refresh();await self.controller.read_state()
+        self.transferred_capture(captured,published=self.now)
+        for slot in ('overhead','left_arm'):
+            health=self.interlock.read_snapshot('.camera-'+slot)
+            receipt=health['policy_history'][0]
+            if slot=='overhead':receipt['latest_seen']=captured+.14
+            else:receipt['seen']=captured-.02
+            self.interlock.publish_snapshot('.camera-'+slot,health)
+        reply=await self.send('task_observe',run_id=self.run,cameras=self.cameras)
+        self.assertFalse(reply['ok'])
+        self.assertIn('150 ms',reply['error'])
+        self.assertEqual('task_failed',reply['policy']['kind'])
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertIsNone(self.controller.state.plan)
+
+    async def test_transfer_beyond_five_seconds_notifies_and_revokes_run(self):
+        await self.begin();captured=self.now
+        self.now+=5.01;self.refresh();await self.controller.read_state()
+        self.transferred_capture(captured)
+        reply=await self.send('task_observe',run_id=self.run,cameras=self.cameras)
+        self.assertFalse(reply['ok'])
+        self.assertIn('snapshot transfer expired',reply['error'])
+        self.assertEqual('task_failed',reply['policy']['kind'])
+        self.assertEqual(self.run,reply['policy']['run_id'])
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertIsNone(self.controller.state.plan)
+
+    async def test_live_preview_sequence_is_not_a_native_capture_receipt(self):
+        await self.begin();self.transferred_capture(self.now,receipts=False)
+        reply=await self.send('task_observe',run_id=self.run,cameras=self.cameras)
+        self.assertFalse(reply['ok'])
+        self.assertIn('receipt unavailable',reply['error'])
+        self.assertEqual('task_failed',reply['policy']['kind'])
+
+    async def test_native_staleness_before_transfer_is_still_rejected(self):
+        await self.begin();captured=self.now-.7
+        self.transferred_capture(captured,published=self.now)
+        reply=await self.send('task_observe',run_id=self.run,cameras=self.cameras)
+        self.assertFalse(reply['ok'])
+        self.assertIn('stale before transfer',reply['error'])
+
+    async def test_capture_receipt_does_not_override_stale_live_feed(self):
+        await self.begin();self.transferred_capture(self.now)
+        old={camera['slot']:self.interlock.read_snapshot('.camera-'+camera['slot']) for camera in self.cameras}
+        self.now+=.501;self.refresh();await self.controller.read_state()
+        for slot,snapshot in old.items():self.interlock.publish_snapshot('.camera-'+slot,snapshot)
+        reply=await self.send('task_observe',run_id=self.run,cameras=self.cameras)
+        self.assertFalse(reply['ok'])
+        self.assertIn('camera stale',reply['error'])
+
+    async def test_capture_receipt_does_not_override_arm_feedback_age(self):
+        await self.begin();self.now+=.101;self.refresh();self.transferred_capture(self.now-.05)
+        reply=await self.send('task_observe',run_id=self.run,cameras=self.cameras)
+        self.assertFalse(reply['ok'])
+        self.assertIn('fresh feedback',reply['error'])
+
     async def test_changed_camera_source_invalidates_run(self):
         await self.begin("continuous");await self.predict();await self.ticks(.1)
         self.interlock.publish_snapshot(".camera-overhead",dict(live=True,seen=self.now,source_id="new",
-            history=[dict(sequence=1,seen=self.now)]))
+            history=[dict(sequence=1,seen=self.now)],policy_history=[dict(sequence=1,seen=self.now,published=self.now)]))
         self.cameras[0]["source_id"]="new"
         reply=await self.send("task_observe",run_id=self.run,cameras=self.cameras)
         self.assertFalse(reply["ok"])
@@ -352,3 +554,24 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__=="__main__":unittest.main()
+
+
+class StreamIdentityTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = TaskControllerTests.asyncSetUp
+    asyncTearDown = TaskControllerTests.asyncTearDown
+    begin = TaskControllerTests.begin
+    transferred_capture = TaskControllerTests.transferred_capture
+    refresh = TaskControllerTests.refresh
+    send = TaskControllerTests.send
+    async def test_stream_receipt_rejects_mismatched_generation_or_frame(self):
+        await self.begin()
+        self.transferred_capture(self.now, published=self.now)
+        for camera in self.cameras:
+            health=self.controller.interlock.read_snapshot('.camera-'+camera['slot'])
+            health['policy_history'][0].update(stream_generation='stream-a',frame_id=42)
+            self.controller.interlock.publish_snapshot('.camera-'+camera['slot'],health)
+            camera.update(stream_generation='stream-a',frame_id=42)
+        self.controller.task_snapshot_times(self.cameras)
+        self.cameras[0]['stream_generation']='stream-b'
+        with self.assertRaisesRegex(ValueError,'Stream frame identity'):
+            self.controller.task_snapshot_times(self.cameras)

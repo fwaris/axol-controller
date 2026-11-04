@@ -192,6 +192,25 @@ class AuthorityWireTests(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda:bool(self.stops))
         self.assertIn('explicitly revoked',self.stops[0])
 
+    async def test_planning_revocation_keeps_specific_cause_until_a_new_explicit_start(self):
+        self.begin();self.controller.state=replace(self.controller.state,phase='planning')
+        await self.socket.incoming.put(self.message(1,age_ms=140,can_move=False))
+        await self.until(lambda:self.controller.remote_authority.lease is None)
+        self.assertFalse(self.stops)
+        self.assertIn('UI authority snapshot stale: 140.0 ms',self.controller.remote_authority.failure_reason())
+        self.controller.remote_authority.revoke('Later channel shutdown')
+        self.assertIn('UI authority snapshot stale',self.controller.remote_authority.failure_reason())
+        with self.assertRaisesRegex(ValueError,'revoked'):self.controller.remote_authority.begin(self.message(2))
+        self.identifier=str(uuid.uuid4());self.controller.remote_authority.begin(self.message(3))
+        self.assertIsNone(self.controller.remote_authority.loss_reason)
+
+    async def test_channel_loss_while_planning_is_not_labelled_network_deadline(self):
+        self.begin();self.controller.state=replace(self.controller.state,phase='planning')
+        await self.socket.incoming.put(None);await self.server
+        self.assertIn('channel disconnected',self.controller.remote_authority.failure_reason())
+        self.assertTrue(self.controller.remote_authority.expired(100.))
+        self.assertFalse(self.stops)
+
 class TaskAuthorityBindingTests(unittest.IsolatedAsyncioTestCase):
     async def test_task_setup_epoch_change_keeps_original_heartbeat_binding(self):
         import importlib

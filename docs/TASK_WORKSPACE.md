@@ -1,3 +1,10 @@
+# Task workspace reference
+
+The current interface and execution workflow are documented in
+[Arms / Wheels controls](OPERATOR_CONTROLS.md). The sections below describe
+retained camera/action presentation and legacy reviewed-protocol behavior;
+legacy checkbox/playback flows are not exposed by the current operator UI.
+
 # Axol task workspace
 
 The desktop opens on **Tasks**: instructions and ordered task cards on the left, live head/wrist views and an embedded motion preview on the right. **Manual controls** contains driving, navigation and individual arm controls. **Setup** contains connection settings, measured table geometry, saved poses and local model configuration. At compact window sizes, switch between cameras and preview. The bottom stop controls remain outside scrolling content.
@@ -14,29 +21,16 @@ Build with `dotnet build Axol.slnx -c Release`, then launch:
 .\scripts\Start-Controller.ps1 -Simulation
 ```
 
-Connect explicitly. Simulation uses the existing local adapter, arm and camera processes; connection alone enables no motors. In Tasks or Setup, choose Model-led (clear the measured-table checkbox) or measured-table checking. Confirm supervision and explicitly prepare the policy/grippers in Setup. Measured-table mode additionally requires actual table coordinates. Initial gripper preparation may calibrate/open them.
+Connect explicitly. Simulation uses the existing local adapter, arm and camera processes; connection alone enables no motors. Use Arms / Wheels controls; select the optional table model under Setup → Advanced. Initial gripper preparation may calibrate/open them.
 
 Start the fine-tuned motion service with **Start fine-tuned model**, or `scripts/Start-PolicyServer.ps1`. Its health/model contract must identify `local-v1/iter_000001000`. Configure a separately running local Cosmos vision service with an OpenAI-compatible `/chat/completions` endpoint and structured JSON output. The initial completion settings come from the existing Cosmos configuration; subsequent task settings are independent. **Check local models** checks both services, including an uncertain-evidence vision probe. Both must pass before starting tasks. There is no cloud completion fallback. The simulator's green camera images cannot establish a real object-task success.
 
-## Instructions, review and continuous execution
+## Current operator flow
 
-**Visualize only** on a task card captures the current cameras and read-only arm pose, asks the fine-tuned motion model for one prediction, and displays illustrative geometry. It requires a connected robot with a parked, disarmed base and fresh cameras/arm feedback. It does not require table measurements, **Prepare robot**, a completion model, or motor enabling. Start the fine-tuned motion model in Setup if it is not running.
-
-This display is labeled **Visualization only**. It has no executable plan or playback receipt; **Execute this motion** stays disabled. Table clearance, collisions, actuator limits and motion timing are unvalidated, and the four-second playback is illustrative. Where read-only gripper telemetry is unavailable, the display explicitly notes the assumed open grippers. Transferred display snapshots retain exact camera/pose bindings within a separate five-second transfer window; execution retains its existing freshness limits. Configure the measured workspace and generate a new validated preview through **Preview inference** before executing anything. Visualization is discarded by Freeze or disconnect; it cannot be promoted into execution.
-
-Sending text adds a pending card; it never starts motion. Set **Done when** and the run limit (default 120 seconds, range 1–600). The instruction is passed directly to the fine-tuned policy without automatic task decomposition. Move cards up to arrange a flow; **Start queued flow** authorizes the displayed pending sequence. Messages sent afterward remain pending for a later flow.
-
-**Review each inference** is the default. The app captures synchronized views, binds them to robot-time measured pose history, infers, independently validates, and displays the trajectory. Play the complete current preview, then press **Execute this motion**. The robot verifies the exact plan ID and digest and consumes its playback receipt. Scrubbing or changing playback speed requires complete playback again. Motion completion prepares a new preview.
-
-**Continuous** explicitly authorizes repeated inference and motion. **Start task** begins directly; **Preview first motion** adds a one-time playback/execution review before continuous execution. Playback itself grants no motion authority. Task cards carry current state and significant evidence rather than one message per inference.
-
-Inference and app-side F# trajectory planning run alongside robot-local execution at 120 Hz. The retained `Axol.Motion` service computes curves and geometry from the robot's authenticated model; the robot independently validates them before execution. Only one validated replacement can wait for handoff. Quintic transitions preserve position, velocity and acceleration; elapsed prediction prefixes are discarded. Motion is retimed conservatively, with lookahead covering two measured inference/planning latencies plus stopping/transport margins. If a valid replacement cannot arrive in time, the validated path ends at rest. Invalid replacements use a bounded stopping path. Interrupted runs require Resume or a new Start, as appropriate.
-
-Task motion uses the separate authenticated arm heartbeat channel with a 500 ms input-to-robot authority budget. Heartbeat sending and reading run independently of serialized command acknowledgements. Local servo/feedback/tracking and SDK watchdogs are unchanged; delayed or expired packets cannot resume motion. See [the arm authority protocol](ARM_CONTROLLER.md#independent-remote-arm-authority).
-
-Typing a subsequent prompt does not interrupt an authorized task. Manual keyboard driving still requires focus. Continuous tasks and explicit returns can continue unfocused/minimized while application heartbeats remain fresh. App exit, lost connections, stale cameras/telemetry, faults and Freeze revoke authority.
-
-**Pause** retains the task and its authorized remaining flow, cancels predictions, and requests a controlled hold. **Resume** starts a new run from fresh views. Editing a paused card discards the previous run and returns the edited instruction to the composer.
+The operator interface is now **Arms / Wheels / Setup**. See
+[Arms / Wheels controls](OPERATOR_CONTROLS.md) for the current workflow and
+protocol/authority behavior. **One chunk / Continuous** replaces mandatory
+per-inference review. Preview is optional; Start validates fresh data and executes.
 
 ## Persistent stop controls
 
@@ -129,8 +123,25 @@ mode. Preferences use optional `task_table_mode` workspace storage; older files
 retain measured-table mode, and no confirmation or authority is restored.
 
 All existing SDK/self-collision, joint, gripper, trajectory, camera/feedback,
-tracking, stationary-base, contact-torque, and 500 ms remote authority checks
+tracking, stationary-base, contact-torque, and configured remote authority checks
 remain. The recorded pose, preparation carry/unfold, parked-frame/table handoff,
 and return-to-start remain unchanged. Already confirmed table geometry, when
 available, is retained as a binding for that unchanged preparation handoff; it
 is not represented as a checked table in a model-led task preview.
+
+### Task failure delivery
+
+A robot-local stop emits a run-bound failure notification immediately. An
+in-flight task heartbeat received after that stop preserves the original reason
+and epoch; it cannot replace the cause with repeated “Expired task authority”
+errors or stop/renew a newer run. A one-chunk completion arriving during the
+heartbeat tick is preserved as well, rather than being replaced by an expiry. The app stops its pending inference and reports
+the failure instead of waiting for the overall task time limit. This does not
+extend the selected remote movement authority budget or the robot-local safety deadlines.
+
+Task cards use their task identity as a stable rendering key. Named editor,
+button and expandable controls also retain stable keys as optional descriptions
+appear or disappear. Editing/removing a task or changing the draft execution
+mode must not reuse another task's styled controls, callbacks or displayed mode.
+The headless UI regression edits one of two tasks, repeatedly changes draft mode,
+and checks that the remaining card and its Edit action still target the same ID.

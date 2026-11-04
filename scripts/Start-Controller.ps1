@@ -46,6 +46,8 @@ if ($RestoreAfterCrash) {
     if ($LASTEXITCODE -ne 0) { throw 'Recovery refused. Confirm the adapter has exited before restoring the service.' }
     return
 }
+& dotnet fsi (Join-Path $repoRoot 'scripts/Restore-VideoDecoder.fsx')
+if ($LASTEXITCODE -ne 0) { throw 'Video decoder restore failed.' }
 & dotnet build $project -c Release --nologo
 if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
 

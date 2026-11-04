@@ -134,8 +134,60 @@ module PositioningInput =
                 && binding.ModelId = arm.ModelId
             | _ -> false)
 
+type OperatorMode =
+    | ArmsMode
+    | WheelsMode
+
+type OperatorIntent =
+    | SelectOperatorMode of OperatorMode
+    | MoveOperatorPose of Axol.Motion.DefaultPose
+    | PreviewOperatorPose of Axol.Motion.DefaultPose
+    | FoldOperatorArms of execute: bool
+    | StartOperatorTask of Guid
+
+type OperatorStage =
+    | OperatorInactive
+    | OperatorAwaitSupport of OperatorMode
+    | OperatorParking of OperatorMode
+    | OperatorPreparing of OperatorMode
+    | OperatorWaitingNeutral of HeldPoseBinding
+    | OperatorReady of OperatorMode
+    | OperatorProblem of string
+
+type OperatorState =
+    { Supported: bool
+      Stage: OperatorStage
+      Token: Guid option
+      Intent: OperatorIntent option
+      Request: Guid option
+      GrippersInitialized: bool
+      Notice: string }
+
+module OperatorStateDefaults =
+    let empty =
+        { Supported = false
+          Stage = OperatorInactive
+          Token = None
+          Intent = None
+          Request = None
+          GrippersInitialized = false
+          Notice = "Select Arms or Wheels." }
+
+type OperatorMessage =
+    | RequestOperator of OperatorIntent
+    | OperatorParked of Guid * Result<RobotStatus, string>
+    | OperatorBasePrepared of Guid * Result<unit, string>
+    | OperatorWire of string
+    | OperatorTransportFailed of Guid * string
+    | OpenOperatorDetails
+    | OperatorRetry
+    | SaveOperatorTable
+    | StartOperatorDraft
+    | PreviewOperatorDraft
+
 type Model =
-    { Settings: ConnectionSettings
+    { Operator: OperatorState
+      Settings: ConnectionSettings
       Secrets: LoginSecrets
       PosePanel: PosePanelState
       SettingsOpen: bool
@@ -162,7 +214,17 @@ type Model =
 
     member this.Simulation = this.Mode.IsSimulation
 
+module OperatorPolicy =
+    let armsReady (model: Model) =
+        model.Operator.Supported && model.Operator.Stage = OperatorReady ArmsMode
+
+    let active (model: Model) =
+        model.Operator.Supported
+        && model.Operator.Token.IsSome
+        && model.Operator.Intent.IsSome
+
 type Msg =
+    | Operator of OperatorMessage
     | PoseControls of PosePanelMessage
     | Work of WorkspaceMessage
     | PolicyInitialize
@@ -183,6 +245,7 @@ type Msg =
     | PolicyStartServer
     | PolicyServerStarted of Result<string, string>
     | SettingsChanged of ConnectionSettings
+    | RemoteTimeoutChanged of int
     | HostChanged of string
     | UsernameChanged of string
     | UseSshPasswordForSudoChanged of bool
@@ -290,7 +353,11 @@ module PolicyState =
 
     let private observe (model: Model) =
         match model.Arms.Telemetry, PolicyTrial.workspace model.Policy with
-        | Some arms, Ok _ when model.Session.Stage = Ready && model.ClearWorkspace && JointControl.canPlan arms ->
+        | Some arms, Ok _ when
+            model.Session.Stage = Ready
+            && (model.ClearWorkspace || OperatorPolicy.armsReady model)
+            && JointControl.canPlan arms
+            ->
             let id = Guid.NewGuid()
 
             { model with
@@ -347,7 +414,7 @@ module PolicyState =
                     fail "Reconnect the matching robot adapter before preparing model-led tasks." model
                 | Some arm, Ok _ when
                     model.Session.Stage = Ready
-                    && model.ClearWorkspace
+                    && (model.ClearWorkspace || OperatorPolicy.armsReady model)
                     && arm.Fault.IsNone
                     && (arm.Phase = ReadOnlyArms || JointControl.canPlan arm)
                     ->
@@ -499,7 +566,7 @@ module PolicyState =
             | PolicyRunSegment ->
                 match model.Policy.Stage, model.Arms.Telemetry with
                 | PolicyReviewed plan, Some arms when
-                    model.ClearWorkspace
+                    (model.ClearWorkspace || OperatorPolicy.armsReady model)
                     && model.Policy.SceneClear
                     && JointControl.canPlan arms
                     && arms.Phase = ReadyArmPlan
@@ -560,7 +627,8 @@ module ControllerState =
             not simulation
             && (error.IsSome || (ConnectionSettings.validate settings secrets |> Result.isError))
 
-        { Settings = settings
+        { Operator = OperatorStateDefaults.empty
+          Settings = settings
           Secrets = secrets
           PosePanel = PosePanelState.empty
           SettingsOpen = needsSetup
@@ -608,7 +676,7 @@ module ControllerState =
     let proposalForPlanning (model: Model) =
         if model.Session.Stage <> Ready then
             Error "Connect to the robot before applying a proposal."
-        elif not model.ClearWorkspace then
+        elif not (model.ClearWorkspace || OperatorPolicy.armsReady model) then
             Error "Check the clear-workspace confirmation above Enable Arms / Hold."
         else
             match model.Arms.Telemetry, model.ArmProposal with
@@ -655,12 +723,17 @@ module ControllerState =
             [ "Axol arm diagnostics (joint angles in radians; tip positions in metres)"
               "Mode: " + (if model.Simulation then "simulation" else "real")
               "Robot: " + model.Settings.Host
-              sprintf "Session: %A; workspace confirmed: %b" model.Session.Stage model.ClearWorkspace
+              sprintf
+                  "Session: %A; workspace confirmed: %b"
+                  model.Session.Stage
+                  (model.ClearWorkspace || OperatorPolicy.armsReady model)
               "Session message: " + model.Session.Progress
               "Session error: " + Option.defaultValue "none" model.Session.Error
               "Base transport error: " + Option.defaultValue "none" model.Runtime.Error
               sprintf "Navigation: %A" model.Navigation.Stage
               "UI error: " + Option.defaultValue "none" model.Error
+              sprintf "Task status: %A" model.Workspace.Status
+              "Task message: " + model.Workspace.Notice
               "Arm telemetry age: " + age
               "Hand translation planner: " + ArmPlanner.name model.HandPlanner
               sprintf "FsIK extra geometry audit: %b" (model.HandChecks = FullChecks)
@@ -670,6 +743,8 @@ module ControllerState =
               sprintf "Current proposal:\n%A" model.ArmProposal
               "Retained arm status / Stop events (oldest first):\n"
               + String.concat "\n" model.ArmJournal
+              "Task timing / authority diagnostics:\n"
+              + String.concat "\n" model.Workspace.TaskDiagnostics
               "Recent chat / planning feedback:\n" + transcript ]
 
     let private synchronizeNavigation (runtime: RuntimeSnapshot) (arms: ArmSnapshot) (model: Model) =
@@ -855,7 +930,7 @@ module ControllerState =
             match selected, model.Arms.Telemetry with
             | Some pose, Some arms when
                 model.Session.Stage = Ready
-                && model.ClearWorkspace
+                && (model.ClearWorkspace || OperatorPolicy.armsReady model)
                 && JointControl.canPlan arms
                 && ArmAction.validate (robotIdentity model) arms.ModelId (MoveToSavedPose pose) = Ok()
                 ->
@@ -1043,7 +1118,7 @@ module ControllerState =
             match model.Navigation.Stage, model.Arms.Telemetry with
             | ReviewingNavigation proposal, Some arms when
                 model.Session.Stage = Ready
-                && model.ClearWorkspace
+                && (model.ClearWorkspace || OperatorPolicy.armsReady model)
                 && model.Navigation.ClearanceConfirmed
                 && Navigation.proposalFresh proposal
                 && arms.Phase = NavigationHoldingArms
@@ -1110,6 +1185,18 @@ module ControllerState =
         | SelectHandPlanner _ -> model, []
         | SelectFsIKChecks value when canSelectHandPlanner model -> { model with HandChecks = value }, []
         | SelectFsIKChecks _ -> model, []
+        | RemoteTimeoutChanged value when model.Session.Stage = Offline ->
+            match RemoteLinkTimeout.create value with
+            | Error reason -> { model with Error = Some reason }, []
+            | Ok _ ->
+                let next, effects =
+                    updateCore
+                        (SettingsChanged
+                            { model.Settings with
+                                RemoteTimeoutMilliseconds = value })
+                        model
+
+                next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
         | HostChanged value -> updateCore (SettingsChanged { model.Settings with Host = value }) model
         | UsernameChanged value -> updateCore (SettingsChanged { model.Settings with Username = value }) model
         | UseSshPasswordForSudoChanged value ->
@@ -1337,7 +1424,7 @@ module ControllerState =
             match model.Arms.Telemetry, JointControl.stepRadians model.JointStepDegrees with
             | Some telemetry, Ok step when
                 model.Session.Stage = Ready
-                && model.ClearWorkspace
+                && (model.ClearWorkspace || OperatorPolicy.armsReady model)
                 && JointControl.canPlan telemetry
                 ->
                 let delta = if direction = IncreaseAngle then step else -step
@@ -1475,7 +1562,10 @@ module ControllerState =
                     ArmHistory = model.ArmHistory @ [ "assistant", text ] },
                 []
             | _ -> model, []
-        | EnableArms when model.Session.Stage = Ready && model.ClearWorkspace ->
+        | EnableArms when
+            model.Session.Stage = Ready
+            && (model.ClearWorkspace || OperatorPolicy.armsReady model)
+            ->
             match model.Arms.Telemetry with
             | Some telemetry when telemetry.Phase = ReadOnlyArms && telemetry.Fault.IsNone ->
                 model, [ StopWheels; SendArmCommand EnableArmJoints ]
@@ -1525,7 +1615,7 @@ module ControllerState =
             []
         | ArmCommandQueued(_, Ok()) -> model, []
         | StartReviewedPlan when
-            model.ClearWorkspace
+            (model.ClearWorkspace || OperatorPolicy.armsReady model)
             && not (Preparation.blocksTasks model.Workspace.Preparation)
             ->
             match model.Arms.Telemetry with
@@ -1575,7 +1665,11 @@ module ControllerState =
                         model.ArmProposal
                     else
                         NoArmProposal
-                ClearWorkspace = if value.Stage = Ready then model.ClearWorkspace else false
+                ClearWorkspace =
+                    if value.Stage = Ready then
+                        (model.ClearWorkspace || OperatorPolicy.armsReady model)
+                    else
+                        false
                 SettingsOpen = (model.SettingsOpen && value.Stage = Offline) || value.HostKey.IsSome },
             effects
         | InputRejected error
@@ -1797,7 +1891,54 @@ module ControllerEffects =
                 Cmd.ofMsg (NavigationCommandFinished(runtime.PrepareNavigation(generation, pose)))
             | ExecuteNavigationStep step -> Cmd.ofMsg (NavigationCommandFinished(runtime.StartNavigation step))
             | SendArmCommand armCommand ->
-                Cmd.OfAsync.perform arms.TrySubmitAsync armCommand (fun result -> ArmCommandQueued(armCommand, result))
+                let planned =
+                    match armCommand with
+                    | PlanArmAction action -> Some(action, SdkPlanner, FullChecks)
+                    | PlanMathNetTranslation(side, delta) ->
+                        Some(TranslateHand(side, delta), MathNetPlanner, FullChecks)
+                    | PlanMathNetTranslationWithChecks(side, delta, checks) ->
+                        Some(TranslateHand(side, delta), MathNetPlanner, checks)
+                    | _ -> None
+
+                match planned, model.Operator.Token with
+                | Some(action, planner, checks), Some token when OperatorPolicy.armsReady model ->
+                    match
+                        TaskTableMode.workspace model.Workspace.TableMode model.Policy,
+                        TaskWorkspace.minimumTipHeight model.Workspace model.Policy
+                    with
+                    | _, _ when model.Workspace.TipHeightEnabled && not model.Workspace.TipHeightSupported ->
+                        Cmd.ofMsg (
+                            ArmCommandQueued(
+                                armCommand,
+                                Error "Reconnect the matching adapter for gripper surface clearance support."
+                            )
+                        )
+                    | Error reason, _
+                    | _, Error reason -> Cmd.ofMsg (ArmCommandQueued(armCommand, Error reason))
+                    | Ok table, Ok minimum ->
+                        let table = if model.Workspace.TableMode = ModelLed then None else table
+
+                        let wire =
+                            PlanOperatorAction
+                                { Action = action
+                                  Workspace = table
+                                  MinimumTipHeight = minimum
+                                  Token = token
+                                  Planner = planner
+                                  Checks = checks }
+
+                        Cmd.OfAsync.perform arms.TrySubmitAsync wire (fun result ->
+                            ArmCommandQueued(armCommand, result))
+                | Some _, _ when model.Workspace.TipHeightEnabled ->
+                    Cmd.ofMsg (
+                        ArmCommandQueued(
+                            armCommand,
+                            Error "Select Arms mode before planning with gripper surface clearance."
+                        )
+                    )
+                | _ ->
+                    Cmd.OfAsync.perform arms.TrySubmitAsync armCommand (fun result ->
+                        ArmCommandQueued(armCommand, result))
             | InterpretArmRequest(id, settings, request) ->
                 Cmd.OfTask.perform
                     (fun () ->
@@ -1854,7 +1995,12 @@ module ControllerEffects =
                                 | StartArmConnection ->
                                     if connection.Snapshot.Stage = Ready then
                                         connection.ArmAccess
-                                        |> Option.iter (fun access -> arms.Connect(access, connection.Simulation))
+                                        |> Option.iter (fun access ->
+                                            arms.Connect(
+                                                access,
+                                                connection.Simulation,
+                                                remoteTimeoutMilliseconds = model.Settings.RemoteTimeoutMilliseconds
+                                            ))
 
                                     return Ok()
                                 | StopArms ->

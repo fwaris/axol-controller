@@ -17,12 +17,18 @@
     <Compile Include="RobotSession.fs" />
     <Compile Include="LocalSimulationSession.fs" />
     <Compile Include="ManagedConnection.fs" />
+    <Compile Include="HevcDecoder.fs" />
+    <Compile Include="StreamFrames.fs" />
     <Compile Include="Video.fs" />
+    <Compile Include="PolicyImages.fs" />
+    <Compile Include="PolicyVllm.fs" />
     <Compile Include="PolicyClient.fs" />
     <Compile Include="TaskServices.fs" />
     <Compile Include="Navigation.fs" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="FFmpeg.AutoGen" />
+    <PackageReference Include="SkiaSharp" />
     <PackageReference Include="SSH.NET" />
     <ProjectReference Include="../Axol.Motion/Axol.Motion.fsproj" />
   </ItemGroup>
@@ -33,8 +39,11 @@
     <EmbeddedResource Include="../../robot/sdk_reset.py" LogicalName="Axol.Robot.sdk_reset.py" />
     <EmbeddedResource Include="../../robot/sdk_collision.py" LogicalName="Axol.Robot.sdk_collision.py" />
     <EmbeddedResource Include="../../robot/preparation_geometry.py" LogicalName="Axol.Robot.preparation_geometry.py" />
+    <EmbeddedResource Include="../../robot/tip_height.py" LogicalName="Axol.Robot.tip_height.py" />
     <EmbeddedResource Include="../../robot/native_actions.py" LogicalName="Axol.Robot.native_actions.py" />
     <EmbeddedResource Include="../../robot/task_trajectory.py" LogicalName="Axol.Robot.task_trajectory.py" />
+    <EmbeddedResource Include="../../robot/continuous_trajectory.py" LogicalName="Axol.Robot.continuous_trajectory.py" />
+    <EmbeddedResource Include="../../robot/planner_wire.py" LogicalName="Axol.Robot.planner_wire.py" />
     <EmbeddedResource Include="../../robot/planning_worker.py" LogicalName="Axol.Robot.planning_worker.py" />
     <EmbeddedResource Include="../../robot/preparation_kinematics.py" LogicalName="Axol.Robot.preparation_kinematics.py" />
     <EmbeddedResource Include="../../robot/app_motion_model.py" LogicalName="Axol.Robot.app_motion_model.py" />
@@ -43,12 +52,19 @@
     <EmbeddedResource Include="../../robot/preparation_geometry.json" LogicalName="Axol.Robot.preparation_geometry.json" />
     <EmbeddedResource Include="../../robot/adapter.py" LogicalName="Axol.Robot.adapter.py" />
     <EmbeddedResource Include="../../robot/session.py" LogicalName="Axol.Robot.session.py" />
+    <EmbeddedResource Include="../../robot/video_stream.py" LogicalName="Axol.Robot.video_stream.py" />
     <EmbeddedResource Include="../../robot/video_server.py" LogicalName="Axol.Robot.video_server.py" />
     <EmbeddedResource Include="../../robot/arm_interlock.py" LogicalName="Axol.Robot.arm_interlock.py" />
+    <EmbeddedResource Include="../../robot/remote_link.py" LogicalName="Axol.Robot.remote_link.py" />
     <EmbeddedResource Include="../../robot/arm_authority.py" LogicalName="Axol.Robot.arm_authority.py" />
     <EmbeddedResource Include="../../robot/arm_server.py" LogicalName="Axol.Robot.arm_server.py" />
+    <EmbeddedResource Include="../../robot/operator_control.py" LogicalName="Axol.Robot.operator_control.py" />
     <EmbeddedResource Include="../../robot/task_executor.py" LogicalName="Axol.Robot.task_executor.py" />
     <EmbeddedResource Include="../../robot/axol_arms.urdf" LogicalName="Axol.Robot.axol_arms.urdf" />
     <EmbeddedResource Include="../../robot/AXOL_SDK_LICENSE" LogicalName="Axol.Robot.AXOL_SDK_LICENSE" />
+  </ItemGroup>
+<ItemGroup>
+    <Content Include="../../artifacts/video/runtime/**/bin/*.dll" Link="video/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../artifacts/video/runtime/**/LICENSE*" Link="video/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
