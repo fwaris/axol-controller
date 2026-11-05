@@ -431,6 +431,10 @@ continues to serialize commands and acknowledgements; `/authority` uses its own
 authenticated socket on the same forwarded port and cannot claim motor ownership.
 Its 20 ms sender and reply reader run independently. A slow Start acknowledgement,
 preview reply, or clock acknowledgement does not gate heartbeat delivery.
+Read-only arm status requests use a bounded 3-second reply wait in every phase,
+so a delayed status packet does not tear down the independent authority channel.
+This wait never renews authority: input expiry and faults still stop the robot.
+Move/Start command reply deadlines retain their negotiated allowance.
 
 Each explicit Start creates a unique authority ID bound to that request's motion
 epoch and arm-session generation. Ordinary plans, preparation raise/unfold,
@@ -439,10 +443,12 @@ original Start epoch remains the heartbeat binding when task setup advances the
 control epoch internally. Ordinary command generation/sequence/epoch checks are
 unchanged.
 
-Heartbeats use only the latest UI capture, still limited to 100 ms age. A
+New explicit Start requires a focused UI capture no older than 100 ms. Ongoing
+arm heartbeats use the configured remote budget for input age as well as delivery. A
 conservative monotonic robot-clock estimate with a 5 ms reserve sets an absolute
 deadline at most the configured remote timeout after that capture; time in transit consumes the budget.
-Robot checks reject excessive deadlines. Expired, queued, superseded or old-ID
+Robot checks independently require input age plus remaining lease time to fit
+that same budget, rejecting excessive deadlines. Expired, queued, superseded or old-ID
 packets cannot extend or revive expired authority. Clock replies have one pending
 latest-only slot, and network writes use the selected remote timeout. Stop/focus revocation is
 latched for the current ID, including when revocation arrives before Start. A
@@ -476,5 +482,7 @@ No timeout choice, persistence, or connection restores an old motion grant.
 The wheel watchdog and absolute input deadlines use this budget. The bounded
 outstanding request/reply capacity scales from 32 at 500 ms to 57 at 1,000 ms;
 movement acknowledgement timeouts have a bounded margin. The independent arm
-publisher uses the same budget for grants and network sends. UI snapshot age,
-robot feedback, servo timing, tracking, collision and contact limits do not change.
+publisher uses the same budget for ongoing UI snapshot age, grants and network
+sends. These consume one shared interval from input capture; repeated heartbeats
+cannot restart it. New Start still requires a 100 ms focused capture. Robot
+feedback, servo timing, tracking, collision and contact limits do not change.

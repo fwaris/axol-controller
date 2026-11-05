@@ -94,12 +94,28 @@ module InputSnapshot =
               Left = 0.2 * left / magnitude
               Counterclockwise = 0.2 * axis DriveKey.Counterclockwise DriveKey.Clockwise }
 
+type LiftAttempt = { Token: Guid; Summary: string }
+
+type CenterLiftStatus =
+    { MaximumHoldSeconds: float
+      Percent: float option
+      Issue: string option
+      Moving: bool
+      Commanded: bool
+      Neutral: bool
+      Token: Guid option
+      IdleEnd: Guid option
+      LastRaise: Guid option
+      LastAttempt: LiftAttempt option
+      Frame: int64 }
+
 type RobotStatus =
     { Generation: Guid
       Epoch: int64
       Armed: bool
       Enabled: bool
       Requested: JellyMotion
+      Lift: CenterLiftStatus option
       Parked: bool
       Fault: string option
       Simulation: bool
@@ -159,6 +175,8 @@ type ControlCommand =
     | Arm
     | Stop
     | Sample of InputSnapshot
+    | LiftPrepare of HeldPoseBinding
+    | LiftSample of HeldPoseBinding * InputSnapshot
     | OperatorPrepare of HeldPoseBinding
     | OperatorArm of HeldPoseBinding
     | OperatorSample of HeldPoseBinding * InputSnapshot

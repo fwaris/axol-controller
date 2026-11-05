@@ -495,7 +495,23 @@ module TaskState =
                 | _ -> model
 
             match model.Workspace.Run with
-            | _ when text "kind" value = "task_motion_diagnostics" -> model, []
+            | _ when text "kind" value = "task_motion_diagnostics" ->
+                match
+                    value.TryGetProperty "request_id", value.TryGetProperty "generation", value.TryGetProperty "reason"
+                with
+                | (true, request), (true, generation), (true, reason) when
+                    request.ValueKind = JsonValueKind.String
+                    && generation.ValueKind = JsonValueKind.String
+                    && reason.ValueKind = JsonValueKind.String
+                    ->
+                    OperatorControls.update
+                        (OperatorMotionStopped(
+                            request.GetGuid(),
+                            generation.GetGuid(),
+                            reason.GetString() |> Option.ofObj |> Option.defaultValue "Pose stopped"
+                        ))
+                        model
+                | _ -> model, []
             | _ when (text "kind" value).StartsWith("task_visualization_", StringComparison.Ordinal) ->
                 visualizationWire value model
             | _ when text "kind" value = "task_capabilities" ->
@@ -508,6 +524,16 @@ module TaskState =
                     { model with
                         Operator =
                             { model.Operator with
+                                StereoReviewSupported =
+                                    supported
+                                    && (match value.TryGetProperty "stereo_review_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
+                                DepthSupported =
+                                    supported
+                                    && (match value.TryGetProperty "pose_depth_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
                                 RetractionSupported =
                                     supported
                                     && (match value.TryGetProperty "pose_retraction_version" with
@@ -1869,6 +1895,8 @@ module TaskEffects =
                         })
                     ()
                     (fun result -> Operator(OperatorParked(token, result)))
+            | PrepareLiftBase binding ->
+                Cmd.ofMsg (Operator(OperatorBasePrepared(binding.Token, runtime.PrepareLift binding)))
             | PrepareOperatorBase binding ->
                 Cmd.ofMsg (Operator(OperatorBasePrepared(binding.Token, runtime.PrepareOperator binding)))
             | PreparePositioningBase binding ->

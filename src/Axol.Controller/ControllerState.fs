@@ -142,6 +142,10 @@ type OperatorIntent =
     | SelectOperatorMode of OperatorMode
     | MoveOperatorPose of Axol.Motion.DefaultPose
     | PreviewOperatorPose of Axol.Motion.DefaultPose
+    | ReviewStereoRoute
+    | HoldForStereoReview
+    | AdjustTableHeight
+    | MoveReviewedStereo of planId: Guid
     | FoldOperatorArms of execute: bool
     | LiftForClearance of execute: bool
     | StartOperatorTask of Guid
@@ -152,17 +156,22 @@ type OperatorStage =
     | OperatorParking of OperatorMode
     | OperatorPreparing of OperatorMode
     | OperatorWaitingNeutral of HeldPoseBinding
+    | OperatorAdjustingHeight of HeldPoseBinding
     | OperatorReady of OperatorMode
     | OperatorProblem of string
 
 type OperatorState =
     { Supported: bool
       RecoverySupported: bool
+      StereoReviewSupported: bool
+      DepthSupported: bool
       RetractionSupported: bool
       Stage: OperatorStage
       Token: Guid option
       Intent: OperatorIntent option
       Request: Guid option
+      PreviewDestination: Axol.Motion.DefaultPose option
+      DepthRequest: Guid option
       GrippersInitialized: bool
       Notice: string }
 
@@ -170,11 +179,15 @@ module OperatorStateDefaults =
     let empty =
         { Supported = false
           RecoverySupported = false
+          StereoReviewSupported = false
+          DepthSupported = false
           RetractionSupported = false
           Stage = OperatorInactive
           Token = None
           Intent = None
           Request = None
+          PreviewDestination = None
+          DepthRequest = None
           GrippersInitialized = false
           Notice = "Select Arms or Wheels." }
 
@@ -184,6 +197,7 @@ type OperatorMessage =
     | OperatorBasePrepared of Guid * Result<unit, string>
     | OperatorWire of string
     | OperatorTransportFailed of Guid * string
+    | OperatorMotionStopped of request: Guid * generation: Guid * reason: string
     | OpenOperatorDetails
     | OperatorRetry
     | SaveOperatorTable
@@ -861,7 +875,8 @@ module ControllerState =
                 | EditPoseTable ->
                     { ui with
                         IsOpen = false
-                        EditingTable = true },
+                        EditingTable = true
+                        Expanded = Set.add "SetupAdvanced" ui.Expanded },
                     SetupPage
                 | ReturnToPosePanel ->
                     { ui with

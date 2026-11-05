@@ -54,7 +54,10 @@ class RemoteAuthority:
         deadline=message.get('authority_deadline')
         if type(deadline) not in (int,float) or not math.isfinite(deadline):raise ValueError('Finite remote authority deadline required')
         remaining=deadline-self.clock()
-        if not 0<remaining<=self.timeout_seconds:raise ValueError(f'Remote authority deadline expired or exceeds {self.timeout_ms} ms')
+        age=message.get('age_ms')
+        if (type(age) not in (int,float) or not math.isfinite(age) or age<0
+            or not 0<remaining or remaining+age/1000.>self.timeout_seconds+1e-9):
+            raise ValueError(f'Remote authority deadline expired or exceeds {self.timeout_ms} ms from input capture')
         return deadline
 
     def begin(self,message):
@@ -77,7 +80,7 @@ class RemoteAuthority:
         """Ignore old identities; an expired lease can only be replaced by Start."""
         identifier,epoch=self.identity(message)
         age=message.get('age_ms')
-        fresh=message.get('can_move') is True and type(age) in (int,float) and math.isfinite(age) and 0<=age<=UI_SNAPSHOT_MS
+        fresh=message.get('can_move') is True and type(age) in (int,float) and math.isfinite(age) and 0<=age<=self.timeout_ms
         if not fresh:self.remember_revocation((identifier,epoch))
         if self.lease is None:return 'inactive'
         if (identifier,epoch)!=(self.lease.identifier,self.lease.source_epoch):return 'stale'
@@ -131,7 +134,7 @@ async def serve_authority(socket,controller,token,is_owner,report=None):
                 elif outcome in ('expired','revoked'):
                     age=message.get('age_ms')
                     reason=(f'Remote movement authority expired; {controller.remote_authority.timeout_ms} ms input deadline elapsed' if outcome=='expired' else
-                            f'UI authority snapshot stale: {age:.1f} ms exceeds 100 ms' if type(age) in (int,float) and age>UI_SNAPSHOT_MS else
+                            f'UI authority snapshot stale: {age:.1f} ms exceeds {controller.remote_authority.timeout_ms} ms' if type(age) in (int,float) and age>controller.remote_authority.timeout_ms else
                             'Movement authority explicitly revoked by the app')
                     controller.remote_authority.revoke(reason)
                     if controller.state.phase=='moving':controller.stop(reason+'; hold retained')

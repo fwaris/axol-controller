@@ -137,6 +137,9 @@ module MotionResult =
             result["gripper_surface_geometry"] <- value SurfacePolicy.GeometryId
         | None -> ()
 
+        model.DepthScene
+        |> Option.iter (fun (grid, _) -> result["depth_request"] <- value (string grid.Request))
+
         for name, node in extras do
             result[name] <- node
 

@@ -200,7 +200,7 @@ def restore_saved_service():
         path = Path(prefix)
         if path.parent != STATE.parent or not path.name.startswith("axol-controller-session-"):
             raise RuntimeError("Invalid saved interlock path")
-        for extension in (".arms", ".base", ".base.new", ".navigation", ".navigation.new", ".camera-left_arm", ".camera-left_arm.new", ".camera-right_arm", ".camera-right_arm.new", ".camera-overhead", ".camera-overhead.new"):
+        for extension in (".pose-depth.sock", ".arms", ".base", ".base.new", ".navigation", ".navigation.new", ".camera-left_arm", ".camera-left_arm.new", ".camera-right_arm", ".camera-right_arm.new", ".camera-overhead", ".camera-overhead.new"):
             path.with_suffix(extension).unlink(missing_ok=True)
     if saved["service_was_active"]:
         command("systemctl", "start", SERVICE)

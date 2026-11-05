@@ -45,20 +45,23 @@ type MainWindow
         ?armWorkspace: ArmWorkspace,
         ?armChat: IArmChat,
         ?driveKeysReleased: unit -> bool,
+        ?simulatedLiftKey: unit -> bool,
+        ?diagnosticDirectory: string,
         ?taskWorkspacePath: string,
         ?planningService: AppPlanningHost
     ) as this =
     inherit HostWindow()
 
     let runtime =
-        new ControllerRuntime(
-            diagnosticPath =
+        let directory =
+            diagnosticDirectory
+            |> Option.defaultWith (fun () ->
                 IO.Path.Combine(
                     Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData,
-                    "Axol.Controller",
-                    "wheel-fault.log"
-                )
-        )
+                    "Axol.Controller"
+                ))
+
+        new ControllerRuntime(diagnosticPath = IO.Path.Combine(directory, "wheel-fault.log"))
 
     let repository = defaultArg settingsRepository (SettingsRepository.Default())
 
@@ -246,10 +249,43 @@ type MainWindow
              && (armState.Telemetry |> Option.exists (fun arm -> arm.Phase = OperatorWheelHold)))
             || PositioningInput.permitted (context ()) posePanel taskWorkspace armState
 
+        let lifting =
+            match operatorState.Stage with
+            | OperatorAdjustingHeight binding ->
+                active
+                && posePanel.IsOpen
+                && posePanel.Expanded.Contains "CenterLift"
+                && (armState.Telemetry
+                    |> Option.exists (fun arm ->
+                        arm.Phase = OperatorWheelHold
+                        && arm.Epoch = binding.ArmEpoch
+                        && arm.Generation = binding.ArmGeneration))
+            | _ -> false
+
+        let pageUp =
+            lifting
+            && (match simulationMode, simulatedLiftKey with
+                | true, Some read -> read ()
+                | _ -> (int (PhysicalKeyboard.GetAsyncKeyState 0x21) &&& 0x8000) <> 0)
+
+        let captured = Stopwatch.GetTimestamp()
+
         runtime.SubmitInput
             { Keys = pressed |> Set.toList |> List.choose Keyboard.driveKey |> Set.ofList
-              CanDrive = allowed || (active && navigationHold)
-              CapturedAt = Stopwatch.GetTimestamp() }
+              CanDrive = not lifting && (allowed || (active && navigationHold))
+              CapturedAt = captured }
+
+        runtime.SubmitLiftInput(
+            match operatorState.Stage with
+            | OperatorAdjustingHeight binding when lifting ->
+                Some(
+                    binding.Token,
+                    { Keys = if pageUp then Set.singleton DriveKey.Deadman else Set.empty
+                      CanDrive = true
+                      CapturedAt = captured }
+                )
+            | _ -> None
+        )
 
         captureArmAuthority ()
 
@@ -287,6 +323,9 @@ type MainWindow
                     args.Handled <- true
                 elif ControllerPolicy.canDrive (context ()) then
                     match args.Key, Keyboard.driveKey args.Key with
+                    | Key.PageUp, _ when posePanel.IsOpen && posePanel.Expanded.Contains "CenterLift" ->
+                        capture ()
+                        args.Handled <- true
                     | Key.Space, _ ->
                         stop KeyboardStop
                         args.Handled <- true
@@ -443,6 +482,12 @@ type MainWindow
             taskWorkspace <- model.Workspace
             posePanel <- model.PosePanel
             operatorState <- model.Operator
+
+            motionCanvas.SetDepth(
+                match model.Workspace.Visualization with
+                | VisualizationReady value -> value.Depth
+                | _ -> None
+            )
 
             match model.Workspace.Preparation.Plan, model.Workspace.Visualization with
             | Some plan, VisualizationReady value when obj.ReferenceEquals(plan.Links, value.Links) ->

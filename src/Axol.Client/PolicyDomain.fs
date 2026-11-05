@@ -127,7 +127,7 @@ module PolicyTrial =
             value.TableFootprint.Split([| ' '; ','; ';' |], StringSplitOptions.RemoveEmptyEntries)
             |> Array.map parse
 
-        let location = "Setup → Workspace and preparation"
+        let location = "Setup → Advanced → Table model"
 
         match parse value.TableHeight with
         | None ->

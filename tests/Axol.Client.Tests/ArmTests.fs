@@ -170,7 +170,7 @@ type ArmSimulator() =
                 if File.Exists(prefix + suffix) then
                     File.Delete(prefix + suffix)
 
-type ArmLatencyProxy(access: ArmAccess, replyDelay: float, authorityDelay: float) =
+type ArmLatencyProxy(access: ArmAccess, replyDelay: float, authorityDelay: float, ?statusReplyDelay: float) =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
     let port = ArmFixtures.freePort ()
     let info = ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
@@ -192,6 +192,11 @@ type ArmLatencyProxy(access: ArmAccess, replyDelay: float, authorityDelay: float
               "--authority-delay"
               string authorityDelay ] do
             info.ArgumentList.Add argument
+
+        statusReplyDelay
+        |> Option.iter (fun delay ->
+            info.ArgumentList.Add "--status-reply-delay"
+            info.ArgumentList.Add(delay.ToString(System.Globalization.CultureInfo.InvariantCulture)))
 
     let child = Process.Start info |> Option.ofObj |> Option.get
 
@@ -393,6 +398,28 @@ module ArmTests =
             |> Encoding.UTF8.GetBytes
 
         Assert.True(ArmProtocol.decode altered |> Result.isError)
+
+    [<Theory>]
+    [<InlineData(100, 80., true)>]
+    [<InlineData(100, 113.3, false)>]
+    [<InlineData(500, 113.3, true)>]
+    [<InlineData(500, 499., true)>]
+    [<InlineData(500, 501., false)>]
+    [<InlineData(1000, 650., true)>]
+    [<InlineData(1000, 1001., false)>]
+    let ``ongoing arm input uses the configured remote budget while Start stays fresh`` budget age expected =
+        let now = Stopwatch.GetTimestamp()
+
+        let input =
+            { CanMove = true
+              CapturedAt = now - int64 (age * float Stopwatch.Frequency / 1000.) }
+
+        let timeout = RemoteLinkTimeout.require budget
+        Assert.Equal(expected, ArmAuthority.freshForRemoteLink timeout now input)
+        Assert.Equal(age <= 100., ArmAuthority.fresh now input)
+        Assert.False(ArmAuthority.freshForRemoteLink timeout now { input with CanMove = false })
+        Assert.False(ArmAuthority.freshForRemoteLink timeout now { input with CapturedAt = now + 1L })
+        Assert.False(ArmAuthority.freshForRemoteLink timeout now ArmAuthority.empty)
 
     [<Fact>]
     let ``expired UI authority is never serialized as fresh`` () =
@@ -841,6 +868,104 @@ module ArmTests =
                 else
                     do! until runtime true (phase HoldingArms)
                     Assert.StartsWith("Target reached; holding", runtime.Snapshot.Telemetry.Value.Reason)
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
+    [<Theory>]
+    [<InlineData(true)>]
+    [<InlineData(false)>]
+    let ``delayed moving status keeps the channel while independent authority still expires`` keepInput =
+        task {
+            use simulator = new ArmSimulator()
+            use proxy = new ArmLatencyProxy(simulator.Access, 0., 0., statusReplyDelay = 1.1)
+            let runtime = ArmRuntime()
+
+            try
+                runtime.Connect(proxy.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                runtime.Submit EnableArmJoints
+                do! until runtime false (phase HoldingArms)
+                runtime.Submit(PlanArmAction(TranslateHand(LeftArm, { Forward = 0.; Left = 0.; Up = 0.0508 })))
+                do! until runtime false (phase ReadyArmPlan)
+                let plan = runtime.Snapshot.Telemetry.Value.Plan.Value
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                runtime.Submit(StartArmPlan plan.Id)
+                do! until runtime true (phase MovingArms)
+                let watch = Stopwatch.StartNew()
+
+                while watch.Elapsed.TotalSeconds < 1.4 do
+                    if keepInput then
+                        runtime.CaptureAuthority
+                            { CanMove = true
+                              CapturedAt = Stopwatch.GetTimestamp() }
+
+                    Assert.True(runtime.Snapshot.Telemetry.IsSome, sprintf "%A" runtime.Snapshot)
+                    do! Task.Delay 10
+
+                do! until runtime keepInput (phase HoldingArms)
+                let status = runtime.Snapshot.Telemetry.Value
+
+                if keepInput then
+                    Assert.StartsWith("Target reached; holding", status.Reason)
+                else
+                    Assert.False(status.Reason.StartsWith("Target reached"), "Lost authority must stop early")
+                    Assert.True(status.Plan.IsNone)
+
+                    runtime.CaptureAuthority
+                        { CanMove = true
+                          CapturedAt = Stopwatch.GetTimestamp() }
+
+                    do! Task.Delay 150
+                    Assert.True(phase HoldingArms runtime.Snapshot, "Fresh input cannot resume expired motion")
+            finally
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``arm heartbeat tolerates input jitter but expires from the original capture`` () =
+        task {
+            use simulator = new ArmSimulator()
+            let runtime = ArmRuntime()
+
+            try
+                runtime.Connect(simulator.Access, true)
+                do! until runtime false (phase ReadOnlyArms)
+                runtime.Submit EnableArmJoints
+                do! until runtime false (phase HoldingArms)
+                runtime.Submit(PlanArmAction(TranslateHand(LeftArm, { Forward = 0.; Left = 0.; Up = 0.0508 })))
+                do! until runtime false (phase ReadyArmPlan)
+                let plan = runtime.Snapshot.Telemetry.Value.Plan.Value
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                runtime.Submit(StartArmPlan plan.Id)
+                do! until runtime true (phase MovingArms)
+                let capturedAt = Stopwatch.GetTimestamp()
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = capturedAt }
+
+                do! Task.Delay 300
+                Assert.True(phase MovingArms runtime.Snapshot, sprintf "%A" runtime.Snapshot)
+                // Continue sending heartbeats, but never publish a new input sample.
+                do! until runtime false (phase HoldingArms)
+                Assert.True(Stopwatch.GetElapsedTime(capturedAt).TotalMilliseconds < 1000.)
+                Assert.True(runtime.Snapshot.Telemetry.Value.Plan.IsNone)
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                do! Task.Delay 150
+                Assert.True(phase HoldingArms runtime.Snapshot, "Fresh input cannot resume expired motion")
             finally
                 runtime.DisconnectAsync().GetAwaiter().GetResult()
         }

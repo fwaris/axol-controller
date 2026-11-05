@@ -62,7 +62,7 @@ Recovery requires the inherited session lock to be free and no Jelly Rust contro
 
 Recovery does not require an E-Stop or power cycle. Fan noise is not a session indicator: Jetson performance and cooling settings can remain active while no operation is running. Use operation status and process ownership to diagnose a blocked connection; do not disable cooling or blindly delete the interrupted-session record.
 
-Control acknowledgements have separate transport deadlines: 3 s for stationary/disarmed commands, 1 s for armed base replies, and 750 ms for arm movement/Start replies. These reply deadlines do not renew motion authority. Manual wheels stop/disarm after 500 ms without fresh input (navigation retains 150 ms). Arms use a separate authenticated heartbeat channel with a 500 ms input-to-robot authority deadline; the local servo, feedback and SDK watchdogs remain unchanged. A bounded sender keeps fresh inputs flowing independently of reply latency. Shutdown sends the arm service one termination request and waits for verified cleanup; a failed arm exit or remaining core still blocks service restoration.
+Control acknowledgements have separate transport deadlines: 3 s for stationary/disarmed commands, 1 s for armed base replies, and 750 ms for arm movement/Start replies. Read-only arm status replies use 3 s even during movement; independent heartbeats still enforce the configured motion budget. These reply deadlines do not renew motion authority. Manual wheels stop/disarm after 500 ms without fresh input (navigation retains 150 ms). Arms use a separate authenticated heartbeat channel with a 500 ms input-to-robot authority deadline; the local servo, feedback and SDK watchdogs remain unchanged. A bounded sender keeps fresh inputs flowing independently of reply latency. Shutdown sends the arm service one termination request and waits for verified cleanup; a failed arm exit or remaining core still blocks service restoration.
 
 ## Python adapter responsibilities
 
@@ -80,7 +80,10 @@ on reconnect, so both adapters use the same session-bound budget. Higher values
 tolerate longer delivery gaps and also permit a longer interval before stopping
 after link loss. Arm authority is renewed every 20 ms on a
 separate authenticated `/authority` WebSocket beside `/arms`. Heartbeats continue
-while command acknowledgements are pending. Time in transit consumes the budget;
+while command acknowledgements are pending. Ongoing arm input age and network
+delivery share one budget from capture, including while dragging/resizing the
+window. Repeated heartbeats cannot extend an old input sample. Robot checks
+independently enforce input age plus remaining lease time within that budget;
 delayed or expired packets cannot restart motion. Stop/focus revocation remains
 latched until a new explicit Start. Update both app and adapter: older versions
 cannot silently fall back to the previous heartbeat path.
@@ -90,7 +93,8 @@ The remote budget is separate from the robot-local checks:
 | Check | Limit |
 | --- | --- |
 | Remote arm/wheel authority, from captured input | Configured 100–1,000 ms; default 500 ms |
-| UI capture age before sending movement authority | 100 ms |
+| Focused UI capture age for a new explicit Start | 100 ms |
+| Ongoing arm UI input age + remaining authority time | Same configured remote budget |
 | Robot servo-loop gap | 50 ms |
 | Robot measured-arm feedback age | 100 ms |
 | SDK motor watchdog, fed by the local servo | 150 ms |

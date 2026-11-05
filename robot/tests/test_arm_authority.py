@@ -50,11 +50,45 @@ class AuthorityDeadlineTests(unittest.TestCase):
         self.identifier=str(uuid.uuid4());self.authority.begin(self.message())
         self.assertEqual('stale',self.authority.renew(self.message(authority_id=str(uuid.uuid4()))))
         self.assertEqual('stale',self.authority.renew(self.message(authority_epoch=1)))
-    def test_ui_snapshot_guard_remains_100ms(self):
+    def test_explicit_start_stays_fresh_while_heartbeat_uses_the_shared_budget(self):
         with self.assertRaises(ValueError):self.authority.begin(self.message(age_ms=101))
         self.authority.begin(self.message())
-        self.assertEqual('revoked',self.authority.renew(self.message(age_ms=101)))
+        self.assertEqual('revoked',self.authority.renew(self.message(age_ms=501)))
         self.assertEqual('revoked',self.authority.renew(self.message(can_move=False)))
+    def test_jittered_snapshot_renews_within_capture_bound_and_replay_does_not_extend(self):
+        self.authority.begin(self.message())
+        self.now=100.2
+        deadline=100.5867  # capture 100.0867 + 500 ms; 113.3 ms old at send
+        self.assertEqual('renewed',self.authority.renew(self.message(deadline,age_ms=113.3)))
+        self.now=100.3
+        self.assertEqual('superseded',self.authority.renew(self.message(deadline,age_ms=213.3)))
+        self.assertEqual(deadline,self.authority.lease.deadline)
+        self.now=deadline-.001;self.assertFalse(self.authority.expired(0))
+        self.now=deadline;self.assertTrue(self.authority.expired(0))
+
+    def test_input_age_cannot_be_added_on_top_of_the_remote_budget(self):
+        self.authority.begin(self.message())
+        self.now=100.2
+        self.assertEqual('expired_packet',self.authority.renew(self.message(age_ms=113.3)))
+        self.assertEqual(100.5,self.authority.lease.deadline)
+        with self.assertRaisesRegex(ValueError,'from input capture'):
+            self.authority.begin(self.message(age_ms=50))
+
+    def test_configured_snapshot_budget_and_focus_revocation(self):
+        for budget,age in ((100,80.),(500,113.3),(1000,650.)):
+            with self.subTest(budget=budget):
+                self.now=100.
+                self.authority=RemoteAuthority(lambda:self.now,True,timeout_ms=budget)
+                self.authority.connected=True
+                self.authority.begin(self.message(100.+budget/1000.))
+                self.now+=age/1000.+.01
+                self.assertEqual('renewed',self.authority.renew(
+                    self.message(self.now+(budget-age)/1000.,age_ms=age)))
+                self.assertEqual('revoked',self.authority.renew(
+                    self.message(age_ms=age,can_move=False)))
+                self.assertEqual('revoked',self.authority.renew(
+                    self.message(age_ms=budget+1)))
+
     def test_future_nonfinite_and_missing_channel_are_rejected(self):
         for deadline in (100.501,float('nan'),float('inf'),100.):
             with self.assertRaises(ValueError):self.authority.begin(self.message(deadline))
@@ -175,10 +209,10 @@ class AuthorityWireTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ui_staleness_has_its_own_stop_diagnostic(self):
         self.begin()
-        await self.socket.incoming.put(self.message(1,age_ms=140,can_move=False))
+        await self.socket.incoming.put(self.message(1,age_ms=540,can_move=False))
         await self.until(lambda:bool(self.stops))
         self.assertIn('UI authority snapshot stale',self.stops[0])
-        self.assertIn('100 ms',self.stops[0])
+        self.assertIn('500 ms',self.stops[0])
 
     async def test_remote_expiry_reports_the_500ms_input_deadline(self):
         self.begin();self.now+=.501
@@ -194,10 +228,10 @@ class AuthorityWireTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_planning_revocation_keeps_specific_cause_until_a_new_explicit_start(self):
         self.begin();self.controller.state=replace(self.controller.state,phase='planning')
-        await self.socket.incoming.put(self.message(1,age_ms=140,can_move=False))
+        await self.socket.incoming.put(self.message(1,age_ms=540,can_move=False))
         await self.until(lambda:self.controller.remote_authority.lease is None)
         self.assertFalse(self.stops)
-        self.assertIn('UI authority snapshot stale: 140.0 ms',self.controller.remote_authority.failure_reason())
+        self.assertIn('UI authority snapshot stale: 540.0 ms',self.controller.remote_authority.failure_reason())
         self.controller.remote_authority.revoke('Later channel shutdown')
         self.assertIn('UI authority snapshot stale',self.controller.remote_authority.failure_reason())
         with self.assertRaisesRegex(ValueError,'revoked'):self.controller.remote_authority.begin(self.message(2))

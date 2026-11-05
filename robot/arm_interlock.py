@@ -173,10 +173,10 @@ class Interlock:
         except (OSError,KeyError,ValueError,TypeError):
             return "Positioning health unavailable"
 
-    def operator_hold_error(self,binding):
+    def operator_hold_error(self,binding,phase='held'):
         try:
             state=self.read_snapshot('.operator_hold')
-            if not self.locked or state.get('phase')!='held' or not state.get('enabled'):return 'Operator arm hold is not active'
+            if not self.locked or state.get('phase')!=phase or not state.get('enabled'):return 'Operator arm hold is not active'
             if not 0<=self.clock()-state['seen']<=.100 or not 0<=self.clock()-state['feedback_seen']<=.100:return 'Operator arm hold feedback is stale'
             if state.get('fault') or not 0<=state['error_rad']<=2*3.141592653589793/180:return 'Operator arm hold fault or tracking error'
             if any(state.get(key)!=binding.get(key) for key in ('token','arm_generation','arm_epoch','model_id','pose_digest')):return 'Operator hold binding expired'
@@ -196,6 +196,8 @@ class Interlock:
             age = self.clock() - state["seen"]
             if not 0 <= age < .150:
                 return f"Base status age {age*1000:.1f} ms; required 0 <= age < 150 ms"
+            if any(state.get("lift",{}).get(k) for k in ("moving","settling","token")):
+                return "Center lift is adjusting; finish adjustment first"
             if state["armed"]:
                 return "Base is armed"
             if state["fault"]:

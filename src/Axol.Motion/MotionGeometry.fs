@@ -205,6 +205,28 @@ module MotionGeometry =
         && lo.Y <= table.Left + 0.035
         && lo.Z <= table.Height + 0.035
 
+    let private checkDepth model frames travel =
+        match model.DepthScene with
+        | None -> ()
+        | Some(grid, boxes) ->
+            for box in boxes do
+                let lo, hi =
+                    box.Corners |> List.map (transform (Map.find box.Link frames)) |> extrema
+
+                grid.CheckBox(box.Link, lo, hi, travel)
+
+    /// Expanding each starting box by an upper bound on joint-induced displacement
+    /// covers linear interpolation all the way to the next controller sample.
+    let checkDepthSweep model rows (token: Threading.CancellationToken) =
+        if model.DepthScene.IsSome then
+            for a, b in List.pairwise rows do
+                token.ThrowIfCancellationRequested()
+
+                let travel =
+                    model.SurfaceRadius * (List.map2 (fun x y -> abs (x - y)) a b |> List.sum)
+
+                checkDepth model (MotionModel.frames model a) travel
+
     /// Uses the library's capsule distance kernel on the SDK's imported policy.
     /// Finite measured boundary positions can be inspected without authorizing
     /// them as commands; command limit validation is explicit below.
@@ -236,6 +258,7 @@ module MotionGeometry =
         (limits: SweepLimits option)
         (table: TableBounds option)
         =
+        checkDepth model frames 0.
         checkTipHeight model frames
         collisionAtFrames model frames
         let links = linksFromFrames frames |> List.toArray

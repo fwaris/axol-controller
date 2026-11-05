@@ -355,8 +355,14 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
             visualizationToggle.IsChecked <- Nullable work.ShowVisualization
             rawToggle.IsChecked <- Nullable work.ShowRawActions
             scrubber.Value <- work.PreviewPosition
-            scrubber.IsEnabled <- TaskWorkspace.hasPreview work
-            play.IsEnabled <- TaskWorkspace.hasPreview work && not work.PreviewPlaying
+
+            let animated =
+                match work.Visualization with
+                | VisualizationReady { Depth = Some depth } when depth.PostureOnly -> false
+                | _ -> TaskWorkspace.hasPreview work
+
+            scrubber.IsEnabled <- animated
+            play.IsEnabled <- animated && not work.PreviewPlaying
 
             execute.IsVisible <- not model.Operator.Supported
 
@@ -422,6 +428,34 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
 
                 legend.Text <- "Left · teal   Right · gold   Preview"
             | _ -> legend.Text <- "Robot left · teal / right · gold    Measured · blue"
+
+            match work.Visualization with
+            | VisualizationReady { Depth = Some depth } ->
+                warning.IsVisible <- true
+
+                warning.Text <-
+                    if depth.Review.IsSome then
+                        $"Override review · {depth.Review.Value.Conflicts.Length} intersecting stereo cells in red"
+                    elif depth.PostureOnly then
+                        "Measured at capture · no accepted route"
+                    else
+                        "Table ready route checked against this depth capture"
+
+                legend.Text <-
+                    "Left · teal     Right · gold     Stereo returns · blue (4 cm cells)     Gaps · unknown"
+                    + (if depth.Blocked.IsSome then
+                           "     Red ring · blocked cell"
+                       else
+                           "")
+            | _ -> ()
+
+            match work.Visualization with
+            | VisualizationReady { IllustratedPose = Some pose } ->
+                warning.IsVisible <- true
+
+                warning.Text <-
+                    $"Move blocked · direct motion to {Axol.Motion.DefaultPose.name pose} · illustration only"
+            | _ -> ()
 
             if work.Preview |> Option.exists (fun plan -> plan.TableMode = ModelLed) then
                 warning.Text <- "Model-led task · no independent table collision check"

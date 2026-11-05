@@ -45,7 +45,8 @@ module private ArmWire =
                   "task_begin"
                   "task_return"
                   "task_execute"
-                  "task_operator_pose" ]
+                  "task_operator_pose"
+                  "task_operator_stereo_move" ]
         | _ -> false
 
     // As with the base handshake, validate outside the resumable continuation
@@ -201,9 +202,11 @@ type ArmRuntime() =
                                             CancellationTokenSource.CreateLinkedTokenSource job.Cancellation.Token
 
                                         // Stationary planning/status can be delayed by SDK startup.
-                                        // Movement/Start replies have a bounded allowance tied to the negotiated remote timeout.
+                                        // Status is read-only: a slow reply must not close a healthy independent authority channel.
+                                        // Movement/Start replies retain their negotiated bounded allowance.
                                         let timeout =
                                             match state.Phase, command with
+                                            | _, ArmStatus -> TimeSpan.FromSeconds 3.0
                                             | MovingArms, _
                                             | _, ArmPulse -> job.Remote.AcknowledgementTimeout
                                             | _, command when ArmWire.starts command ->
@@ -353,7 +356,12 @@ type ArmRuntime() =
                                 | Some command -> command
                                 | None when
                                     value.Phase = MovingArms
-                                    && not (ArmAuthority.fresh (Stopwatch.GetTimestamp()) authority)
+                                    && not (
+                                        ArmAuthority.freshForRemoteLink
+                                            job.Remote.RemoteTimeout
+                                            (Stopwatch.GetTimestamp())
+                                            authority
+                                    )
                                     ->
                                     job.Remote.Revoke()
                                     StopArmMovement

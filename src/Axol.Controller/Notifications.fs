@@ -29,7 +29,12 @@ module ControllerNotifications =
           |> Option.map (fun message ->
               match model.Arms with
               | ArmsOffline reason when reason = message -> content "Arm connection lost" message (Some SetupPage)
-              | _ -> content "Action needs attention" message (Some model.Workspace.Page))
+              | _ ->
+                  let item = content "Action needs attention" message (Some model.Workspace.Page)
+
+                  match model.Operator.Stage with
+                  | OperatorProblem reason when reason = message -> { item with PoseControls = true }
+                  | _ -> item)
           model.Runtime.Error
           |> Option.map (fun message -> content "Robot connection" message (Some SetupPage))
           model.Runtime.Robot

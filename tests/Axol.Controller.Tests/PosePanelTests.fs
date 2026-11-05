@@ -8,6 +8,175 @@ open Xunit
 
 module PosePanelTests =
     [<Fact>]
+    let ``An immediate pose stop clears planning without a sampled moving state`` () =
+        let initial = TaskFixtures.ready ReviewInference
+        let arm = initial.Arms.Telemetry.Value
+        let request = Guid.NewGuid()
+        let reason = "Motion paused: Control-loop gap 98.1 ms exceeds 50 ms"
+
+        let pending =
+            { initial with
+                Operator =
+                    { initial.Operator with
+                        Supported = true
+                        Stage = OperatorReady ArmsMode
+                        Request = Some request
+                        Notice = "Planning…" } }
+
+        let wire =
+            System.Text.Json.JsonSerializer.Serialize
+                {| kind = "task_motion_diagnostics"
+                   request_id = request
+                   generation = arm.Generation
+                   reason = reason
+                   diagnostics = [| {| kind = "stop"; reason = reason |} |] |}
+
+        let stopped, effects = TaskState.update (TaskWireReceived wire) pending
+        Assert.Equal(OperatorProblem reason, stopped.Operator.Stage)
+        Assert.Equal(None, stopped.Operator.Request)
+        Assert.Equal(reason, stopped.Operator.Notice)
+        Assert.Equal(Some reason, stopped.Error)
+        Assert.Empty effects
+
+        Assert.Contains(
+            ControllerNotifications.transition (PolicyDataReceived wire) pending stopped,
+            function
+            | ErrorNotification item -> item.Message = reason && item.PoseControls
+            | _ -> false
+        )
+
+        let stale, effects =
+            OperatorControls.update (OperatorMotionStopped(Guid.NewGuid(), arm.Generation, reason)) pending
+
+        Assert.Equal(pending, stale)
+        Assert.Empty effects
+
+        let stale, effects =
+            OperatorControls.update (OperatorMotionStopped(request, Guid.NewGuid(), reason)) pending
+
+        Assert.Equal(pending, stale)
+        Assert.Empty effects
+
+    [<Fact>]
+    let ``column preparation never arms wheels and a finished raise requests exactly one depth inspection`` () =
+        let initial = TaskFixtures.ready ReviewInference
+        let arm = initial.Arms.Telemetry.Value
+
+        let height =
+            { MaximumHoldSeconds = 3.
+              Percent = Some 75.
+              Neutral = false
+              Issue = None
+              Moving = false
+              Commanded = false
+              Token = None
+              IdleEnd = None
+              LastRaise = None
+              LastAttempt = None
+              Frame = 1L }
+
+        let robot =
+            { initial.Runtime.Robot.Value with
+                Lift = Some height }
+
+        let visible =
+            { initial with
+                Runtime =
+                    { initial.Runtime with
+                        Robot = Some robot }
+                Operator =
+                    { initial.Operator with
+                        Supported = true }
+                PosePanel =
+                    { initial.PosePanel with
+                        IsOpen = true
+                        Expanded = Set.singleton "CenterLift" } }
+
+        let start model =
+            OperatorControls.update (RequestOperator AdjustTableHeight) model
+
+        Assert.Empty(start initial |> snd)
+        let parking, effects = start visible
+        let token = parking.Operator.Token.Value
+        Assert.Contains(ParkForOperator token, effects)
+
+        let preparing, eff =
+            OperatorControls.update (OperatorParked(token, Ok robot)) parking
+
+        match Assert.Single eff with
+        | SendTaskCommand(_, "task_operator_prepare", raw) ->
+            use d = System.Text.Json.JsonDocument.Parse raw
+            Assert.Equal("lift", d.RootElement.GetProperty("mode").GetString())
+            Assert.False(d.RootElement.GetProperty("initialize_grippers").GetBoolean())
+        | other -> failwithf "Unexpected %A" other
+
+        let bind =
+            {| token = token
+               arm_generation = arm.Generation
+               arm_epoch = arm.Epoch
+               model_id = arm.ModelId
+               pose_digest = String.replicate 64 "b" |}
+
+        let wire =
+            System.Text.Json.JsonSerializer.Serialize
+                {| stage = "ready"
+                   mode = "lift"
+                   token = token
+                   binding = bind
+                   grippers_initialized = false |}
+
+        let held, eff = OperatorControls.update (OperatorWire wire) preparing
+
+        match Assert.Single eff with
+        | PrepareLiftBase b -> Assert.Equal(token, b.Token)
+        | other -> failwithf "Unexpected wheel authority %A" other
+
+        let board =
+            { robot with
+                Lift =
+                    Some
+                        { height with
+                            LastRaise = Some token
+                            Frame = 2L } }
+
+        let stopped =
+            { held with
+                Runtime = { held.Runtime with Robot = Some board } }
+
+        let refresh model =
+            OperatorControls.synchronize (Work(TaskClock 0L)) model
+
+        let expired =
+            { robot with
+                Lift = Some { height with IdleEnd = Some token }
+                Reason = "Lift input expired; prepare again" }
+
+        let ended, commands =
+            refresh
+                { held with
+                    Runtime =
+                        { held.Runtime with
+                            Robot = Some expired } }
+
+        Assert.Equal(OperatorProblem expired.Reason, ended.Operator.Stage)
+        Assert.Empty commands
+
+        let checking, eff = refresh stopped
+
+        match Assert.Single eff with
+        | SendTaskCommand(_, "task_operator_lift_check", _) -> ()
+        | other -> failwithf "Unexpected %A" other
+
+        Assert.Empty(refresh checking |> snd)
+
+        let _, closed =
+            refresh
+                { held with
+                    PosePanel = { held.PosePanel with IsOpen = false } }
+
+        Assert.Contains(FreezeTaskTransports, closed)
+
+    [<Fact>]
     let ``pose navigation preserves draft and authority and sends no effects`` () =
         let initial = TaskFixtures.ready ReviewInference
 
@@ -33,12 +202,28 @@ module PosePanelTests =
         let advanced = apply (SelectPosePanelTab AdvancedPosesTab) selected
         let setup = apply EditPoseTable advanced
         Assert.Equal(SetupPage, setup.Workspace.Page)
+        Assert.Contains("SetupAdvanced", setup.PosePanel.Expanded)
         let returned = apply ReturnToPosePanel setup
         Assert.True returned.PosePanel.IsOpen
         Assert.Equal(ManualPage, returned.Workspace.Page)
         let closed = apply ClosePosePanel returned
         Assert.False closed.PosePanel.IsOpen
         Assert.Equal(ManualPage, closed.Workspace.Page)
+
+    [<Fact>]
+    let ``invalid measured footprint never sends a save command`` () =
+        let m = TaskFixtures.ready ReviewInference
+
+        let model =
+            { m with
+                Workspace =
+                    { m.Workspace with
+                        TableMode = MeasuredTable }
+                Policy = { m.Policy with TableFootprint = "" } }
+
+        let failed, effects = OperatorControls.update SaveOperatorTable model
+        Assert.Empty effects
+        Assert.Contains("footprint", failed.Operator.Notice)
 
     [<Fact>]
     let ``review locks destination selection and reopening finds the active workflow`` () =
@@ -274,6 +459,110 @@ module PosePanelTests =
               { arms.Telemetry.Value with
                   Fault = Some "Tracking fault" } ] do
             Assert.False(PositioningInput.permitted context panel workspace (ArmsConnected invalid))
+
+    [<Fact>]
+    let ``stereo exception requires the identical visible current held review and is single use`` () =
+        let initial, plan = PreparationFixtures.review ()
+
+        let arm =
+            { initial.Arms.Telemetry.Value with
+                Phase = HoldingArms
+                Plan = None }
+
+        let capture = Guid.NewGuid()
+        let bits = Array.zeroCreate<byte> 8400
+
+        for i in 0..3 do
+            bits[i * 6] <- 1uy
+
+        let grid =
+            Axol.Motion.PoseDepthGrid.Read(
+                capture,
+                System.Text.Json.JsonSerializer.SerializeToElement
+                    {| version = 1
+                       request = capture
+                       occupied = bits |}
+            )
+
+        let review =
+            { PlanId = plan.Id
+              Digest = plan.Digest
+              Capture = capture
+              Generation = arm.Generation
+              Epoch = arm.Epoch
+              Held = true
+              ExpiresAt = Stopwatch.GetTimestamp() + 30L * Stopwatch.Frequency
+              Conflicts = [ grid.ObservedCell 0 ] }
+
+        let withReview value =
+            { TrainingReadyPose.visualization arm.Generation with
+                Depth =
+                    Some
+                        { Grid = grid
+                          Blocked = None
+                          PostureOnly = false
+                          Review = Some value } }
+            |> VisualizationReady
+
+        let model =
+            { initial with
+                Mode = RealRobot
+                Arms = ArmsConnected arm
+                Operator =
+                    { initial.Operator with
+                        Supported = true
+                        DepthSupported = true
+                        StereoReviewSupported = true
+                        Token = Some(Guid.NewGuid()) }
+                PosePanel =
+                    { initial.PosePanel with
+                        IsOpen = true
+                        Selected = Some Axol.Motion.TableReady }
+                Workspace =
+                    { initial.Workspace with
+                        ShowVisualization = true
+                        ShowSimulation = true
+                        Visualization = withReview review } }
+
+        let move id =
+            OperatorControls.update (RequestOperator(MoveReviewedStereo id))
+
+        let pending, effects = move plan.Id model
+
+        match Assert.Single effects with
+        | SendTaskCommand(_, "task_operator_stereo_move", raw) ->
+            use doc = System.Text.Json.JsonDocument.Parse raw
+            Assert.Equal(plan.Id, doc.RootElement.GetProperty("review_id").GetGuid())
+            Assert.Equal(capture, doc.RootElement.GetProperty("capture_id").GetGuid())
+            Assert.Equal(plan.Digest, doc.RootElement.GetProperty("review_digest").GetString())
+        | other -> failwithf "Unexpected effect %A" other
+
+        let rejected id state = move id state |> snd |> Assert.Empty
+        rejected plan.Id pending
+        rejected (Guid.NewGuid()) model
+
+        rejected
+            plan.Id
+            { model with
+                PosePanel = { model.PosePanel with IsOpen = false } }
+
+        rejected
+            plan.Id
+            { model with
+                Workspace =
+                    { model.Workspace with
+                        ShowVisualization = false } }
+
+        for invalid in
+            [ { review with ExpiresAt = 0L }
+              { review with Held = false }
+              { review with Epoch = arm.Epoch + 1L } ] do
+            rejected
+                plan.Id
+                { model with
+                    Workspace =
+                        { model.Workspace with
+                            Visualization = withReview invalid } }
 
     [<Fact>]
     let ``fold preview is explicitly arm preparation and never a base route`` () =

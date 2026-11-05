@@ -12,11 +12,21 @@ async def main(args):
         if path not in ('/arms','/authority'):
             await downstream.close(1008);return
         authority=path=='/authority'
+        status_sequences=set()
         async with connect(f'ws://127.0.0.1:{args.upstream}{path}',max_size=2**20,max_queue=1) as upstream:
             async def delayed(source,target,delay):
                 pending=asyncio.Queue(maxsize=32)
                 async def reader():
-                    async for data in source:await pending.put((asyncio.get_running_loop().time()+delay,data))
+                    async for data in source:
+                        packet_delay=delay
+                        if not authority and args.status_reply_delay is not None:
+                            value=json.loads(data)
+                            sequence=value.get('sequence')
+                            if source is downstream and value.get('kind')=='status':status_sequences.add(sequence)
+                            elif source is upstream and sequence in status_sequences:
+                                status_sequences.discard(sequence)
+                                if value.get('status',{}).get('phase')=='moving':packet_delay=args.status_reply_delay
+                        await pending.put((asyncio.get_running_loop().time()+packet_delay,data))
                 async def writer():
                     while True:
                         deadline,data=await pending.get()
@@ -46,4 +56,5 @@ if __name__=='__main__':
     parser.add_argument('--upstream',type=int,required=True)
     parser.add_argument('--reply-delay',type=float,default=.35)
     parser.add_argument('--authority-delay',type=float,default=.14)
+    parser.add_argument('--status-reply-delay',type=float)
     asyncio.run(main(parser.parse_args()))

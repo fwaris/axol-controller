@@ -86,6 +86,7 @@ module ControllerView =
                             dispatch (RemoteTimeoutChanged value)) ]
           :> IView
           label "Arms and Wheels · 100–1,000 ms · default 500 ms. Saved automatically; applies on reconnect." muted 12.
+          label "Arm input age and network delivery share this budget." muted 12.
           label
               "Higher values tolerate longer delivery gaps and allow a longer interval before stopping on link loss."
               muted

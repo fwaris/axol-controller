@@ -108,6 +108,8 @@ type ArmRemoteAuthority(access: ArmAccess, ?remoteTimeoutMilliseconds: int) =
                 state <- AuthorityOnline(current, input, binding, clocks)
             | _ -> ())
 
+    member _.RemoteTimeout = timeout
+
     member _.AcknowledgementTimeout = RemoteLinkTimeout.acknowledgementTimeout timeout
 
     member _.Failed = failed.Publish
@@ -236,7 +238,7 @@ type ArmRemoteAuthority(access: ArmAccess, ?remoteTimeoutMilliseconds: int) =
                                         | RevokedAuthority(id, epoch) -> id, epoch, false
 
                                     let now = Stopwatch.GetTimestamp()
-                                    let fresh = allowed && ArmAuthority.fresh now input
+                                    let fresh = allowed && ArmAuthority.freshForRemoteLink timeout now input
 
                                     let deadline =
                                         if fresh then

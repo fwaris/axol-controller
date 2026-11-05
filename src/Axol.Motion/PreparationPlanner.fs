@@ -412,9 +412,15 @@ module PreparationPlanner =
                 MotionGeometry.checkFrames model (MotionModel.frames model q) (Some reference) (Some broad) table
                 |> ignore
 
-            if destination.IsSome then
-                MotionGeometry.check model goals.Head (Some reference) (Some(limitsFor goals.Head)) table
-                |> ignore
+            match destination with
+            | Some pose ->
+                try
+                    MotionGeometry.check model goals.Head (Some reference) (Some(limitsFor goals.Head)) table
+                    |> ignore
+                with SurfaceRejected failure ->
+                    invalidOp
+                        $"{DefaultPose.name pose} destination puts {failure.Part} at {failure.Height:F4} m. The global gripper minimum is {failure.Minimum:F4} m everywhere, including beside the table. Review Table settings."
+            | None -> ()
 
             let errors = ResizeArray<string>()
             let mutable fullyChecked = 0
@@ -516,6 +522,7 @@ module PreparationPlanner =
                                             token
                                         |> MotionGeometry.merge candidate.Bounds
 
+                                    MotionGeometry.checkDepthSweep model trajectory.Positions token
                                     SurfaceClearance.checkPath model trajectory.Positions token
 
                                     accepted <-
@@ -558,6 +565,39 @@ module PreparationPlanner =
             try
                 emit "Checking direct preparation routes" 0 goals.Length
                 let! _ = evaluate (tails [ [ start ] ])
+
+                // Give a hand room to pass a local return mid-sweep. Both endpoints
+                // stay exact. The ordinary shortlist, retiming and swept checks apply.
+                if model.DepthScene.IsSome && accepted.IsEmpty && fullyChecked < 8 then
+                    emit "Checking lateral detours around stereo returns" 0 1
+                    let goal = List.exactlyOne goals
+
+                    let detours =
+                        [ for left, right in [ true, false; false, true; true, true ] do
+                              for outward in [ 12.; 24.; 36. ] do
+                                  for back in [ 0.; 10.; 20. ] do
+                                      let intermediate phase =
+                                          let amount = sin (Math.PI * phase)
+
+                                          interpolate start goal phase
+                                          |> List.mapi (fun i q ->
+                                              let moving = if i < 7 then left else right
+                                              let sign = if i < 7 then -1. else 1.
+
+                                              let offset =
+                                                  match i % 7 with
+                                                  | 0 -> back
+                                                  | 1 -> outward
+                                                  | _ -> 0.
+
+                                              if moving then q + sign * amount * radians offset else q)
+
+                                      yield
+                                          [ start; intermediate 0.25; intermediate 0.5; intermediate 0.75; goal ],
+                                          limitsFor goal ]
+
+                    let! _ = evaluate detours
+                    ()
 
                 if accepted.IsEmpty && (raising || destination.IsSome) && fullyChecked < 8 then
                     emit "Calculating measured upward and sideways lifts" 0 18

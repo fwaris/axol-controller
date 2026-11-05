@@ -110,6 +110,7 @@ module PreparationUiTests =
                 render ()
                 reachable "PreviewOperatorPose"
                 reachable "MoveOperatorPose"
+                reachable "EditPoseTable"
                 reachable "BackFromPoses"
                 reachable "FreezeRobot"
 

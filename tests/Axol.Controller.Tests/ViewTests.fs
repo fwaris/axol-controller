@@ -123,6 +123,8 @@ module ViewTests =
                                   Links = List.replicate 33 TaskFixtures.preview.Links.Head
                                   GrippersMeasured = false
                                   SurfaceAudit = None
+                                  IllustratedPose = None
+                                  Depth = None
                                   CorrectedLinks = [] } } }
 
         let render () =
@@ -826,6 +828,10 @@ module ViewTests =
 
             let oldMode = System.Environment.GetEnvironmentVariable "AXOL_MODE"
             let oldEndpoint = System.Environment.GetEnvironmentVariable "AXOL_ENDPOINT"
+            let mutable liftKey = false
+            let logs = Directory.CreateTempSubdirectory("axol-lift-test-")
+            let history = Path.Combine(logs.FullName, "lift-history.jsonl")
+            File.WriteAllText(history, String.replicate 65536 "x")
 
             let window =
                 try
@@ -866,7 +872,9 @@ module ViewTests =
                             ),
                         armWorkspace = workspace,
                         armChat = chat,
-                        driveKeysReleased = (fun () -> true)
+                        driveKeysReleased = (fun () -> true),
+                        simulatedLiftKey = (fun () -> liftKey),
+                        diagnosticDirectory = logs.FullName
                     )
                 finally
                     System.Environment.SetEnvironmentVariable("AXOL_MODE", oldMode)
@@ -900,8 +908,11 @@ module ViewTests =
                         | :? CameraPanel as panel -> panel.RefreshFrames()
                         | _ -> ()
 
-                    Dispatcher.UIThread.RunJobs()
-                    System.Threading.Thread.Sleep 20
+                    // Run a real dispatcher turn so the input and telemetry timers fire.
+                    use slice =
+                        new System.Threading.CancellationTokenSource(System.TimeSpan.FromMilliseconds 20.)
+
+                    Dispatcher.UIThread.MainLoop slice.Token
 
                 let labels =
                     window.GetVisualDescendants()
@@ -934,7 +945,11 @@ module ViewTests =
 
                     if cycle = 1 then
                         window.Activate()
-                        Dispatcher.UIThread.RunJobs()
+
+                        waitFor "Read-only arm connection did not deliver telemetry" (fun () ->
+                            window.ArmSnapshot.Telemetry
+                            |> Option.exists (fun arm -> arm.Phase = ReadOnlyArms))
+
                         (button "Arms").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         waitFor "Arms mode did not prepare current-pose hold" (fun () ->
@@ -952,6 +967,53 @@ module ViewTests =
                         waitFor "Arms mode did not return without reconnecting" (fun () ->
                             window.ArmSnapshot.Telemetry
                             |> Option.exists (fun arm -> arm.Phase = HoldingArms))
+
+                        (button "Set pose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
+
+                        let expander =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? Expander as e when e.Name = "CenterLift" -> Some e
+                                | _ -> None)
+
+                        expander.IsExpanded <- true
+                        Dispatcher.UIThread.RunJobs()
+
+                        waitFor "Lift preparation did not become available" (fun () ->
+                            (button "Park & hold for lift").IsEnabled)
+
+                        (button "Park & hold for lift")
+                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                        waitFor "Column did not accept neutral input" (fun () ->
+                            label "Hold Page Up to raise. Release to stop and check depth.")
+
+                        liftKey <- true
+
+                        waitFor "Held key did not raise simulated column" (fun () ->
+                            label "Raising center column · release Page Up to stop")
+
+                        liftKey <- false
+
+                        waitFor "Released column did not request a fresh inspection" (fun () ->
+                            label "Simulated lift stopped. No physical tabletop depth is available.")
+
+                        waitFor "Lift history did not rotate" (fun () ->
+                            File.Exists(history + ".1") && File.Exists(history))
+
+                        let entry = File.ReadAllLines(history) |> Assert.Single
+                        use receipt = System.Text.Json.JsonDocument.Parse entry
+                        Assert.True(receipt.RootElement.GetProperty("simulation").GetBoolean())
+
+                        Assert.Contains(
+                            "board jog",
+                            receipt.RootElement.GetProperty("summary").GetString()
+                            |> Option.ofObj
+                            |> Option.get
+                        )
+
+                        (button "← Back").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         Assert.DoesNotContain(
                             window.GetVisualDescendants(),
@@ -981,6 +1043,11 @@ module ViewTests =
             finally
                 window.Close()
                 waitFor "Reconnected controller did not close" (fun () -> not window.IsVisible)
+
+                for file in logs.EnumerateFiles() do
+                    file.Delete()
+
+                logs.Delete()
         finally
             if not armsServer.HasExited then
                 armsServer.Kill true
@@ -1028,6 +1095,7 @@ module ViewTests =
               Armed = false
               Enabled = true
               Requested = JellyMotion.zero
+              Lift = None
               Parked = true
               Fault = None
               Simulation = true

@@ -39,6 +39,7 @@ module NavigationTests =
               Armed = false
               Enabled = true
               Requested = JellyMotion.zero
+              Lift = None
               Parked = true
               Fault = None
               Simulation = false

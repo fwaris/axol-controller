@@ -500,6 +500,8 @@ module PreparationState =
                                   Links = value.Links
                                   GrippersMeasured = false
                                   SurfaceAudit = None
+                                  IllustratedPose = None
+                                  Depth = None
                                   CorrectedLinks = [] }
 
                             { model with

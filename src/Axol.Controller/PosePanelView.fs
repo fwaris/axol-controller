@@ -625,12 +625,79 @@ module PosePanelView =
         stack
             [ button "BackFromPoses" "← Back" true (PoseControls ClosePosePanel) dispatch
               text "Set pose" 20.
-              if model.Workspace.TipHeightEnabled then
-                  text
-                      (match PolicyTrial.minimumTipHeight model.Policy with
-                       | Ok height -> $"Gripper surfaces ≥ {height + Axol.Motion.SurfacePolicy.Margin:F3} m"
-                       | Error error -> error)
-                      12.
+              let footprint =
+                  if model.Workspace.TableMode = MeasuredTable then
+                      "Measured footprint required"
+                  else
+                      "Footprint off"
+
+              let heightGuard =
+                  if model.Workspace.TipHeightEnabled then
+                      match PolicyTrial.minimumTipHeight model.Policy with
+                      | Ok height -> $"grippers ≥ {height + Axol.Motion.SurfacePolicy.Margin:F3} m everywhere"
+                      | Error error -> error
+                  else
+                      "global height limit off"
+
+              text (footprint + " · " + heightGuard) 12.
+              button "EditPoseTable" "Table settings" available (PoseControls EditPoseTable) dispatch
+
+              let lift = model.Runtime.Robot |> Option.bind _.Lift
+
+              let pct =
+                  lift
+                  |> Option.bind _.Percent
+                  |> Option.map (fun p -> $"Center lift · {p:F1}%%")
+                  |> Option.defaultValue "Center lift · height unavailable"
+
+              details
+                  "CenterLift"
+                  "Adjust table height"
+                  [ text pct 14.
+                    text "Park clear of the table lip and confirm the column and both arms have room above." 12.
+                    let active =
+                        match model.Operator.Stage with
+                        | OperatorAdjustingHeight _ -> true
+                        | _ -> false
+
+                    match lift with
+                    | Some status ->
+                        text (sprintf "One press · up to %.2f s or 2%% rise" status.MaximumHoldSeconds) 12.
+
+                        match status.Issue with
+                        | Some problem -> text problem 12.
+                        | None -> ()
+
+                        if status.Token.IsSome && active then
+                            let instruction =
+                                if status.Moving then
+                                    "Raising center column · release Page Up to stop"
+                                elif status.Commanded then
+                                    "Raise requested · waiting for measured movement. Release Page Up to stop."
+                                elif status.Neutral then
+                                    "Hold Page Up to raise. Release to stop and check depth."
+                                else
+                                    "Release Page Up before raising."
+
+                            text instruction 14.
+                        else
+                            if active then
+                                text
+                                    (model.Runtime.Robot
+                                     |> Option.map _.Reason
+                                     |> Option.defaultValue "Waiting for lift")
+                                    12.
+
+                            button
+                                "PrepareCenterLift"
+                                "Park & hold for lift"
+                                (OperatorControls.liftControlsAvailable model)
+                                (Operator(RequestOperator AdjustTableHeight))
+                                dispatch
+                    | None -> text "Connect a matching base adapter for lift feedback." 12. ]
+                  model
+                  dispatch
+
               for pose, description in
                   [ Axol.Motion.VrReady, "Slightly bent elbows"
                     Axol.Motion.TableReady, "Recorded operating pose" ] do
@@ -643,6 +710,7 @@ module PosePanelView =
                       available
                       (PoseControls(SelectDefaultPose pose))
                       dispatch
+
               row
                   [ button
                         "PreviewOperatorPose"
@@ -656,7 +724,45 @@ module PosePanelView =
                         canAct
                         (Operator(RequestOperator(MoveOperatorPose target)))
                         dispatch ]
+
+              match OperatorControls.stereoDepth model with
+              | Some { Review = Some review } ->
+                  if not review.Held then
+                      button
+                          "HoldForStereoReview"
+                          "Enable arm hold & refresh review"
+                          canAct
+                          (Operator(RequestOperator HoldForStereoReview))
+                          dispatch
+                  elif System.Diagnostics.Stopwatch.GetTimestamp() >= review.ExpiresAt then
+                      button
+                          "RefreshStereoReview"
+                          "Refresh expired stereo review"
+                          canAct
+                          (Operator(RequestOperator ReviewStereoRoute))
+                          dispatch
+                  else
+                      text $"Override applies only to the {review.Conflicts.Length} marked cells on this route." 12.
+
+                      button
+                          "MoveReviewedStereo"
+                          "Override marked cells & move once"
+                          (canAct
+                           && model.Workspace.ShowVisualization
+                           && (not model.Workspace.Compact || model.Workspace.ShowSimulation))
+                          (Operator(RequestOperator(MoveReviewedStereo review.PlanId)))
+                          dispatch
+              | Some depth when depth.Blocked.IsSome ->
+                  button
+                      "ReviewStereoRoute"
+                      "Review stereo override route"
+                      canAct
+                      (Operator(RequestOperator ReviewStereoRoute))
+                      dispatch
+              | _ -> ()
+
               text model.Operator.Notice 13.
+
               match model.Operator.Stage with
               | OperatorProblem _ -> button "PoseFailureDetails" "Details" true (Operator OpenOperatorDetails) dispatch
               | _ -> () ]

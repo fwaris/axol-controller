@@ -196,6 +196,12 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         validate_measurement_span(model,envelope,span,limits,minimum,table,minimum_grippers=bottoms)
         sdk_validate(solver,span)
         bounds=validate(model,envelope,path,limits,minimum,table,minimum_grippers=bottoms)
+        if 'pose_depth_grid' in action:
+            from pose_obstacles import check_path as check_depth_path
+            if kind != 'preparation_default_table' or plan.get('depth_request') != action.get('request_id'):
+                raise ValueError('Matching depth-aware Table ready planner required')
+            check_depth_path(model,envelope,span,action['pose_depth_grid'],action['request_id'])
+            check_depth_path(model,envelope,path,action['pose_depth_grid'],action['request_id'])
         preview=plan.get('preparation_preview',{})
         stages=preview.get('stages')
         if not isinstance(stages,list) or not 1<=len(stages)<=512 or any(type(x) not in (int,float) or not math.isfinite(x) for x in stages):

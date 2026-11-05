@@ -5,6 +5,7 @@ import argparse
 from remote_link import DEFAULT_TIMEOUT_MS, validate_timeout_ms, configured_timeout_ms, outstanding_capacity
 import asyncio
 from dataclasses import dataclass, replace
+from center_lift import CenterLift
 import json
 import logging
 import math
@@ -21,6 +22,22 @@ class Motion:
     forward: float = 0.0
     left: float = 0.0
     counterclockwise: float = 0.0
+
+
+@dataclass(frozen=True)
+class LiftStop:
+    binding: dict
+    epoch: int
+    reason: str
+    completed: bool
+    start_percent: float | None
+    jog_seen: bool
+    summary: str
+
+    def matches_sample(self, message):
+        return (message.get('kind') == 'lift_sample'
+                and type(message.get('epoch')) is int and message['epoch'] == self.epoch
+                and all(message.get(k) == v for k, v in self.binding.items()))
 
 
 class Simulator:
@@ -122,6 +139,18 @@ class Controller:
         self.operator_hold = None
         self.used_proposals = set()
         self.motion = Motion()
+        self.column = CenterLift(driver.simulation)
+        self.lift_binding = None
+        self.lift_stop = None
+        self.lift_neutral = False
+        self.lift_jog_seen = self.lift_motion_seen = False
+        self.lift_peak_velocity = 0
+        self.lift_started = None
+        self.lift_height = None
+        self.lift_deadline = 0.
+        self.lift_stopped_at = None
+        self.last_percent = None
+        self.lift_settling = False
         self.reason = "Waiting for a controller"
         self.fault = None
 
@@ -140,6 +169,7 @@ class Controller:
         self.stop("New connection; explicit arming required")
         self.generation = str(uuid.uuid4())
         self.sequence = 0
+        self.lift_stop = None
         self.used_proposals.clear()
         return self.generation
 
@@ -148,7 +178,24 @@ class Controller:
             self.stop("Controller disconnected")
             self.generation = None
 
-    def stop(self, reason):
+    def stop(self, reason, *, lift_completed=False):
+        if self.lift_binding is not None:
+            sample = self.column.reading()
+            elapsed = 0. if self.lift_started is None else self.clock() - self.lift_started
+            start = f"{self.lift_height:.1f}%" if self.lift_height is not None else "unknown"
+            end = f"{sample.height_percent:.1f}%" if sample and sample.height_percent is not None else "unknown"
+            summary = (f"{reason} | commanded {elapsed:.2f} s at {self.column.jog_speed} counts/s"
+                       f" | measured start {start}, at stop {end} | board jog {self.lift_jog_seen},"
+                       f" moving {self.lift_motion_seen}, peak absolute velocity {self.lift_peak_velocity} counts/s"
+                       f" | base epoch {self.epoch}")
+            self.lift_stop = LiftStop(self.lift_binding, self.epoch, reason, self.lift_started is not None
+                                      and lift_completed, self.lift_height, self.lift_jog_seen, summary)
+        if self.lift_started is not None:
+            self.column.stop()
+            self.lift_stopped_at = self.clock()
+            self.lift_settling = True
+        self.lift_binding = self.lift_started = self.lift_height = None
+        self.lift_neutral = False
         self.navigation = None
         self.positioning = None
         self.positioning_prepared = None
@@ -165,7 +212,46 @@ class Controller:
             except Exception as error:
                 self.fault = f"Zero command failed: {error}"
 
+    def lift_issue(self):
+        if self.armed or self.motion != Motion() or not self.driver.enabled or not self.driver.parked:
+            return "Lift requires acknowledged parked wheels"
+        if self.fault or self.driver.fault:
+            return "Base fault during lift"
+        return (self.interlock.operator_hold_error(self.lift_binding, 'lift')
+                or self.column.issue(self.column.reading()))
+
     def tick(self):
+        sample = self.column.reading()
+        if sample and sample.height_percent is not None:
+            if self.last_percent is not None and sample.height_percent != self.last_percent:
+                self.frame_epoch += 1
+            self.last_percent = sample.height_percent
+            if self.lift_settling and not sample.moving and self.clock()-self.lift_stopped_at>=.5:
+                self.lift_settling = False
+        if self.lift_binding is not None:
+            now = self.clock()
+            issue = self.lift_issue()
+            if now >= self.lift_deadline and not issue:
+                issue = 'Lift input expired; prepare again'
+            if self.lift_started is not None and sample is not None:
+                self.lift_jog_seen |= bool(sample.jog)
+                self.lift_motion_seen |= bool(sample.moving)
+                self.lift_peak_velocity = max(self.lift_peak_velocity, abs(getattr(sample, 'velocity', 0)))
+            if self.lift_started is not None and not issue:
+                status = sample
+                if status is None:
+                    issue = "Lift feedback stale"
+                elif now - self.lift_last_tick > .050:
+                    issue = "Lift control loop delayed"
+                elif status.height_percent < self.lift_height - .2:
+                    issue = "Unexpected downward lift movement"
+                elif now - self.lift_started >= self.column.maximum_hold_seconds or status.height_percent >= self.lift_height + 2.:
+                    self.stop("Bounded raise complete", lift_completed=True)
+                elif self.column.fake:
+                    self.column.fake.height_percent += max(0., now-self.lift_last_tick) * .008 * self.column.jog_speed
+            self.lift_last_tick = now
+            if issue:
+                self.stop(issue)
         if self.navigation is not None and self.armed:
             issue = self.interlock.navigation_error(self.navigation)
             if issue:
@@ -195,7 +281,18 @@ class Controller:
         self.interlock.publish_base(self.status())
 
     def status(self):
-        return {"generation": self.generation, "epoch": self.epoch, "armed": self.armed,
+        sample = self.column.reading()
+        ended = self.lift_stop
+        settled = (ended is not None and ended.completed and not self.lift_settling and
+                   self.lift_binding is None and sample is not None and not sample.moving)
+        return {"lift": {"version":1, "hold_seconds":self.column.maximum_hold_seconds, "percent": sample.height_percent if sample else None,
+                         "issue": self.column.issue(sample), "moving": bool(sample and sample.moving),
+                         "token": self.lift_binding['token'] if self.lift_binding else None, "settling":self.lift_settling, "neutral": self.lift_neutral, "idle_end": ended.binding['token'] if ended and not ended.completed else None,
+                         "last_raise": ended.binding['token'] if settled else None,
+                         "last_attempt": {"token": ended.binding["token"], "summary": ended.summary} if ended else None,
+                         "start_percent": ended.start_percent if settled else None, "jog_seen": bool(settled and ended.jog_seen),
+                         "commanded": self.lift_started is not None, "frame":self.frame_epoch},
+                "generation": self.generation, "epoch": self.epoch, "armed": self.armed,
                 "enabled": self.driver.enabled, "requested": self.motion.__dict__,
                 "parked": self.driver.parked, "fault": self.fault or self.driver.fault,
                 "simulation": self.driver.simulation, "reason": self.reason, "operator_modes_version": 1, "positioning_version": 1, "carry_policy": "forward_fold_v1", "frame_epoch": self.frame_epoch}
@@ -223,12 +320,70 @@ class Controller:
             self.sequence = sequence
             self.tick()  # Expire authority before processing a delayed renewal.
             kind = message.get("kind")
+            # A jog may finish between sending a sample and receiving it. Return the
+            # terminal receipt without renewing input, changing epochs or touching hardware.
+            if self.lift_stop is not None and self.lift_stop.matches_sample(message):
+                ended = self.lift_stop
+                return self.reply("ack", sequence, None if ended.completed else ended.reason)
             if kind == "stop":
                 self.stop("Stopped by operator")
             elif kind == "status":
                 pass  # Status queries never renew a movement lease.
             elif type(message.get("epoch")) is not int or message.get("epoch") != self.epoch:
                 raise ValueError("Expired arm epoch; explicitly rearm")
+            elif self.lift_settling:
+                raise ValueError('Waiting for measured lift stop')
+            elif self.lift_binding is not None and kind != 'lift_sample':
+                raise ValueError("Stop the lift session before another base command")
+            elif kind == 'lift_prepare':
+                if self.armed or self.motion != Motion() or self.fault or self.driver.fault:
+                    raise ValueError("Stop wheels before preparing the lift")
+                binding = {k:message[k] for k in ('token','arm_generation','arm_epoch','model_id','pose_digest')}
+                if self.lift_stop is not None and self.lift_stop.binding['token'] == binding['token']:
+                    raise ValueError("Prepare a new lift hold")
+                issue = self.interlock.operator_hold_error(binding,'lift') or self.column.issue(self.column.reading())
+                if issue: raise ValueError(issue)
+                if not self.driver.enabled: await self.driver.enable()
+                self.driver.command(Motion())
+                parking_limit=asyncio.get_running_loop().time()+2.
+                while not self.driver.parked:
+                    issue=self.interlock.operator_hold_error(binding,'lift') or self.driver.fault
+                    if issue or asyncio.get_running_loop().time()>=parking_limit:
+                        raise ValueError(issue or "Wheel parking was not acknowledged")
+                    if self.generation!=message['generation'] or self.epoch!=message['epoch']:
+                        raise ValueError("Lift parking superseded")
+                    await asyncio.sleep(.02)
+                if self.generation != message['generation'] or self.epoch != message['epoch']:
+                    raise ValueError('Lift preparation superseded while parking')
+                self.lift_binding = binding
+                self.lift_jog_seen = self.lift_motion_seen = False
+                self.lift_peak_velocity = 0
+                issue = self.lift_issue()
+                if issue: raise ValueError(issue)
+                self.lift_neutral = False
+                self.lift_deadline = self.clock() + 8.
+                self.reason = "Parked for column adjustment"
+            elif kind == 'lift_sample':
+                if not self.lift_binding or any(message.get(k)!=v for k,v in self.lift_binding.items()):
+                    raise ValueError("Lift hold binding changed")
+                now = self.clock()
+                held, deadline = message.get('held'), message.get('input_deadline')
+                if type(held) is not bool or type(deadline) not in (int,float) or not now < deadline <= now+self.manual_input_timeout:
+                    raise ValueError("Lift input stale or invalid")
+                if not held:
+                    self.lift_deadline = deadline
+                    self.lift_neutral = True
+                    if self.lift_started is not None: self.stop("Lift released; check fresh depth", lift_completed=True)
+                elif self.lift_neutral:
+                    if self.lift_started is None:
+                        sample = self.column.reading()
+                        if sample is None or sample.moving: raise ValueError("Lift must start stationary")
+                        self.lift_started = self.lift_last_tick = now
+                        self.lift_height = sample.height_percent
+                        self.frame_epoch += 1
+                        self.column.raise_held()
+                        self.reason = "Raising center column"
+                    self.lift_deadline = deadline
             elif kind in ('operator_prepare','operator_arm'):
                 if self.armed or self.fault or self.driver.fault:raise ValueError('Stop fault-free wheels before mode preparation')
                 binding={key:message.get(key) for key in ('token','arm_generation','arm_epoch','model_id','pose_digest')}
@@ -505,10 +660,14 @@ async def main_async(args):
             if args.simulation_reply_spike_every and sequence % args.simulation_reply_spike_every == 0:
                 return args.simulation_reply_spike_delay
             return args.simulation_reply_delay
+        await controller.column.open()
         await serve_controller(controller, stopped, args.port, reply_delay)
     finally:
         controller.stop("Adapter shutdown")
-        await driver.disable()
+        try:
+            await controller.column.close()
+        finally:
+            await driver.disable()
 
 
 if __name__ == "__main__":

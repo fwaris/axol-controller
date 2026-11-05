@@ -52,7 +52,7 @@ class WheelBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('deadline',reply['error'].lower())
 
 class ArmBudgetTests(unittest.TestCase):
-    def test_all_budgets_expire_without_resurrection_and_keep_the_100ms_ui_guard(self):
+    def test_all_budgets_expire_without_resurrection_and_keep_a_fresh_explicit_start(self):
         for timeout in (250,500,1000):
             with self.subTest(timeout=timeout):
                 now=[100.]
@@ -66,7 +66,11 @@ class ArmBudgetTests(unittest.TestCase):
                 message.update(authority_id=str(uuid.uuid4()),authority_deadline=now[0]+timeout/1000.)
                 with self.assertRaises(ValueError):authority.begin(dict(message,age_ms=101))
                 authority.begin(message)
-                self.assertEqual('revoked',authority.renew(dict(message,age_ms=101)))
+                now[0]+=.15
+                captured_deadline=now[0]+(timeout-101)/1000.-.005
+                self.assertEqual('renewed',authority.renew(dict(message,age_ms=101,authority_deadline=captured_deadline)))
+                self.assertEqual(captured_deadline,authority.lease.deadline)
+                self.assertEqual('revoked',authority.renew(dict(message,age_ms=timeout+1)))
 
     def test_advertised_budget_cannot_be_exceeded(self):
         authority=RemoteAuthority(lambda:100.,True,timeout_ms=250);authority.connected=True

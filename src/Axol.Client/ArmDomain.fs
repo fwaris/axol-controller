@@ -203,6 +203,9 @@ module ArmAuthority =
 
     let fresh now value = value.CanMove && age now value <= 100.0
 
+    let freshForRemoteLink timeout now value =
+        value.CanMove && age now value <= float (RemoteLinkTimeout.milliseconds timeout)
+
 type FsIKChecks =
     | RequiredChecks
     | FullChecks

@@ -160,8 +160,9 @@ The full envelope can extend beyond the endpoint; confirm that envelope before S
 Dragging/resizing Axol on Windows refreshes arm-authority captures from the native
 UI message loop. This does not grant background authority or increase freshness
 limits. Wheel input is cleared on entry; Escape/Space still stop. A blocked UI
-still expires its 100 ms snapshot, and the independent remote deadline remains
-500 ms. Stop diagnostics distinguish UI staleness, explicit revocation and actual
+expires its input snapshot within the configured remote budget (500 ms by
+default). Input age and delivery share that interval from capture, so retransmission
+cannot extend it. New Start still requires a focused snapshot within 100 ms. Stop diagnostics distinguish UI staleness, explicit revocation and actual
 remote input expiry.
 
 ## Forward-fold validation notes

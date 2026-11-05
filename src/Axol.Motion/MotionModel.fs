@@ -46,6 +46,7 @@ type MotionModel =
       Right: Chain
       Envelope: LinkEnvelope list
       Surfaces: GripperSurface list
+      DepthScene: (PoseDepthGrid * LinkEnvelope list) option
       SurfaceRadius: float
       FingerTips: FingerTipReference list
       MinimumTipHeight: float option
@@ -330,6 +331,7 @@ module MotionModel =
                     invalidArg "model" "Invalid fingertip reference geometry"
 
                 tips
+          DepthScene = None
           MinimumTipHeight = None
           TrainingReady = arms (training.GetProperty "native_state")
           TrainingBaseline = arms (training.GetProperty "baseline_state")

@@ -25,6 +25,43 @@ class DefaultPoseTests(unittest.TestCase):
     def test_missing_policy_or_unconfirmed_location_has_no_fallback(self):
         for binding in ({'location':'away_from_table'}, {'default_pose_policy':DEFAULT_POSE_POLICY,'location':'unknown'}):
             with self.assertRaises(ValueError):plan(dict(start=[0.]*14,action=dict(kind='preparation_default_vr',model_id=self.model.id,default_pose_policy=DEFAULT_POSE_POLICY,preparation_binding=binding)),True)
+    def test_table_depth_is_checked_by_both_planners(self):
+        import base64, uuid
+        from pose_obstacles import grid, check_path, ORIGIN, CELL, SHAPE
+        start,profile,_=self.results[1]
+        req=str(uuid.uuid4())
+        cells=np.zeros(SHAPE,dtype=bool)
+        cells[:4,0,0]=True
+        def scene():
+            return dict(version=1,request=req,occupied=base64.b64encode(np.packbits(cells,bitorder='little')).decode())
+        def request():
+            return dict(start=start.tolist(),action=dict(kind=profile,request_id=req,model_id=self.model.id,
+                default_pose_policy=DEFAULT_POSE_POLICY,preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY,
+                location='away_from_table'),pose_depth_grid=scene()))
+        accepted=plan(request(),True)
+        self.assertEqual(req,accepted['depth_request'])
+        np.testing.assert_allclose(accepted['target'],default_pose_target(profile),atol=1e-12,rtol=0)
+        # A mid-sweep obstruction can be avoided without changing either endpoint.
+        cells[11,28,15]=True
+        goal=default_pose_target(profile)
+        with self.assertRaisesRegex(ValueError,'Depth return within clearance'):
+            check_path(self.model,Envelope(self.model),np.linspace(start,goal,12001),scene(),req)
+        detour=plan(request(),True)
+        self.assertGreater(len(detour['preparation_preview']['stages']),1)
+        np.testing.assert_allclose(detour['path'][-1],goal,rtol=0,atol=1e-12)
+        check_path(self.model,Envelope(self.model),detour['path'],scene(),req)
+        from pose_obstacles import review_cells
+        marked=review_cells(self.model,start,np.linspace(start,goal,12001),scene(),req)
+        self.assertEqual([np.ravel_multi_index((11,28,15),SHAPE)],marked)
+        cells[11,28,15]=False
+        cell=tuple(np.floor((self.model.tips(start)[0]-ORIGIN)/CELL).astype(int))
+        cells[cell]=True
+        self.assertTrue(grid(scene(),req)[cell])
+        with self.assertRaisesRegex(ValueError,'Depth return within clearance'):
+            check_path(self.model,Envelope(self.model),[start],scene(),req)
+        with self.assertRaisesRegex(ValueError,'Depth return within clearance'):
+            plan(request(),True)
+
     def test_table_context_is_checked_over_complete_path(self):
         request=dict(start=[0.]*14,action=dict(kind='preparation_default_table',model_id=self.model.id,default_pose_policy=DEFAULT_POSE_POLICY,preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY,location='at_table'),workspace=dict(height=.7,near=.25,far=.6,left=.8,right=-.8)))
         with self.assertRaises(ValueError):plan(request,True)

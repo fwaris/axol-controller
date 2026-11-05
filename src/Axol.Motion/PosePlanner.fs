@@ -29,6 +29,7 @@ module PosePlanner =
 
                 let goal = SurfaceRecovery.targetFor TableRetraction model start token
                 let prefix = BasicPlanner.tableReadyTiming model [ start; goal ] 10. token
+                MotionGeometry.checkDepthSweep model prefix.Positions token
                 SurfaceRecovery.checkPathFor TableRetraction model prefix.Positions token
 
                 let table =

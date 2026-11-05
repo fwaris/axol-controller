@@ -214,7 +214,7 @@ module WorkspaceView =
                                 && work.Status = WorkspaceIdle
                                 && item.Evidence <> ""
                             then
-                                label item.Evidence 12. true
+                                label ("Last task attempt · " + item.Evidence) 12. true
                             row
                                 [ action
                                       ("VisualizeTask-" + string item.Id)
@@ -289,9 +289,9 @@ module WorkspaceView =
                                   dispatch ]
                         label
                             (if work.TableMode = ModelLed then
-                                 "Table collisions are not independently checked."
+                                 "Table footprint off. The separate gripper height limit applies only when enabled."
                              else
-                                 "Save measurements for the current parked frame; driving invalidates them.")
+                                 "Checks the measured table rectangle. Save its height and edges again after moving or reconnecting.")
                             12.
                             true
                         label "Gripper surface clearance" 16. false
@@ -311,7 +311,7 @@ module WorkspaceView =
                                   (Work(TipHeightEnabledChanged true))
                                   dispatch ]
                         label
-                            "Checks both gripper bodies and all four fingers across every jaw opening. Works with Table model Off."
+                            "Sets a minimum height everywhere, even beside the table. VR ready hangs the hands low beside the body."
                             12.
                             true
                         field
@@ -322,10 +322,11 @@ module WorkspaceView =
                             PolicyTableHeightChanged
                             dispatch
                         label
-                            (match PolicyTrial.minimumTipHeight model.Policy with
-                             | Ok height ->
-                                 $"Tabletop {height:F3} m + 10 mm clearance = minimum surface {height + Axol.Motion.SurfacePolicy.Margin:F3} m. Estimate uses the current robot lift frame."
-                             | Error error -> error)
+                            (match work.TipHeightEnabled, PolicyTrial.minimumTipHeight model.Policy with
+                             | false, _ -> "Global gripper height limit off."
+                             | true, Ok height ->
+                                 $"Tabletop {height:F3} m + 10 mm = {height + Axol.Motion.SurfacePolicy.Margin:F3} m minimum everywhere in the current lift frame."
+                             | true, Error error -> error)
                             12.
                             true
                         field
@@ -335,10 +336,18 @@ module WorkspaceView =
                             editable
                             PolicyTableFootprintChanged
                             dispatch
+                        if work.TableMode = MeasuredTable then
+                            match PolicyTrial.workspace model.Policy with
+                            | Error reason -> label reason 12. true
+                            | Ok _ -> ()
+
                         button
                             "SaveOperatorTable"
                             "Save table measurements"
-                            (editable && work.TableMode = MeasuredTable)
+                            (editable
+                             && model.Session.Stage = Ready
+                             && work.TableMode = MeasuredTable
+                             && Result.isOk (PolicyTrial.workspace model.Policy))
                             "#24364D"
                             (Operator SaveOperatorTable)
                             dispatch

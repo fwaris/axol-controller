@@ -259,12 +259,17 @@ module VideoTests =
                 video.Start access
                 let deadline = DateTime.UtcNow.AddSeconds 10.
 
-                while (video.PeekFrames() |> Map.forall (fun _ frame -> frame.Sequence < 10L))
-                      && DateTime.UtcNow < deadline do
-                    do! Task.Delay 20
+                let recovered frames =
+                    Map.count frames = 3
+                    && Map.forall (fun _ (frame: CameraFrame) -> frame.Sequence >= 10L) frames
 
-                let frames = video.PeekFrames()
-                Assert.True(frames.Count = 3, sprintf "%A" video.Snapshot)
+                let mutable frames = video.PeekFrames()
+
+                while not (recovered frames) && DateTime.UtcNow < deadline do
+                    do! Task.Delay 20
+                    frames <- video.PeekFrames()
+
+                Assert.True(recovered frames, sprintf "%A" video.Snapshot)
                 Assert.All(frames.Values, fun frame -> Assert.True(frame.Sequence >= 10L))
             finally
                 video.StopAsync().GetAwaiter().GetResult()

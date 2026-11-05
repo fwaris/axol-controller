@@ -57,6 +57,17 @@ module Protocol =
             writer.WriteNumber("counterclockwise", scale * motion.Counterclockwise)
 
         match command with
+        | ControlCommand.LiftPrepare binding ->
+            writer.WriteString("kind", "lift_prepare")
+            held binding
+        | ControlCommand.LiftSample(binding, input) ->
+            writer.WriteString("kind", "lift_sample")
+            held binding
+
+            deadline
+            |> Option.iter (fun (d: float) -> writer.WriteNumber("input_deadline", d))
+
+            writer.WriteBoolean("held", input.CanDrive && input.Keys.Contains DriveKey.Deadman)
         | ControlCommand.OperatorPrepare binding ->
             writer.WriteString("kind", "operator_prepare")
             held binding
@@ -155,6 +166,9 @@ module Protocol =
         : byte array =
         encodeWithDeadline (Some deadline) status sequence (ControlCommand.Sample input)
 
+    let encodeTimedLiftSample deadline status sequence binding input =
+        encodeWithDeadline (Some deadline) status sequence (ControlCommand.LiftSample(binding, input))
+
     let encodeTimedOperatorSample deadline status sequence binding input =
         encodeWithDeadline (Some deadline) status sequence (ControlCommand.OperatorSample(binding, input))
 
@@ -233,6 +247,49 @@ module Protocol =
                         { Forward = number "forward"
                           Left = number "left"
                           Counterclockwise = number "counterclockwise" }
+                      Lift =
+                        match status.TryGetProperty "lift" with
+                        | true, lift when lift.GetProperty("version").GetInt32() = 1 ->
+                            let guid name =
+                                optionalText lift name |> Option.map Guid.Parse
+
+                            let p = lift.GetProperty("percent")
+
+                            Some
+                                { MaximumHoldSeconds =
+                                    match lift.TryGetProperty "hold_seconds" with
+                                    | true, value when value.ValueKind = JsonValueKind.Number ->
+                                        let seconds = value.GetDouble()
+
+                                        if not (Double.IsFinite seconds) || seconds <= 0. || seconds > 3. then
+                                            raise (FormatException "Invalid lift hold limit")
+
+                                        seconds
+                                    | _ -> 3.
+                                  Percent =
+                                    if p.ValueKind = JsonValueKind.Number then
+                                        Some(p.GetDouble())
+                                    else
+                                        None
+                                  Issue = optionalText lift "issue"
+                                  Moving = lift.GetProperty("moving").GetBoolean()
+                                  Commanded =
+                                    match lift.TryGetProperty "commanded" with
+                                    | true, value -> value.GetBoolean()
+                                    | _ -> false
+                                  Neutral = lift.GetProperty("neutral").GetBoolean()
+                                  Token = guid "token"
+                                  IdleEnd = guid "idle_end"
+                                  LastRaise = guid "last_raise"
+                                  LastAttempt =
+                                    match lift.TryGetProperty "last_attempt" with
+                                    | true, record when record.ValueKind = JsonValueKind.Object ->
+                                        Some
+                                            { Token = record.GetProperty("token").GetGuid()
+                                              Summary = text record "summary" }
+                                    | _ -> None
+                                  Frame = lift.GetProperty("frame").GetInt64() }
+                        | _ -> None
                       Parked = status.GetProperty("parked").GetBoolean()
                       Fault = optionalText status "fault"
                       Simulation = status.GetProperty("simulation").GetBoolean()

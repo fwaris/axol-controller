@@ -21,10 +21,24 @@ calibration can open the jaws. Switching modes or setting a pose never initializ
 grippers. Initialized SDK resources remain available across mode switches.
 
 **Set pose** offers VR ready and Table ready, with **Preview** and **Move**.
-Selection alone commands nothing. Both destinations and minimum-forward-clearance
+Selection alone commands nothing. Before starting a returned pose plan, the adapter waits up to 100 ms for a sensor packet captured after planning and rechecks the session, authority, posture and environment. The execution watchdog starts when movement is committed. An immediate stop clears Planning and displays its reason even when the UI never sampled a Moving state. Local feedback must still be no older than 100 ms. When a pose fails, Copy diagnostics includes the feedback ages around a refresh attempt and the exact age at rejection. Both destinations and minimum-forward-clearance
 planning are unchanged. Advanced saved/joint/hand plans use the same selected
 environment model and a separate explicit Move action. **Fold arms** remains an
 optional advanced operation; it is not a prerequisite for driving.
+
+**Set pose → Adjust table height** shows Jelly's measured percentage of calibrated column travel. Park away from the table edge with an unobstructed vertical sweep. **Park & hold for lift** holds the present arm and gripper posture and parks the wheels. Release Page Up before the first raise, then hold it to raise at the robot's configured lift speed. Releasing it stops the column. Each press ends after at most three seconds or a reported rise of two percentage points, subject to feedback and stopping distance. This allows the vendor's two-second startup window. The panel shows the current bound. After the bounded stop the desktop reports the starting and stopped heights. If no rise registers, it also reports whether the board acknowledged jogging. A new raise needs a new preparation. Focus loss, Freeze, expired input, stale feedback or a fault revoke lift control. Driving, arm routes and tasks cannot use lift authority.
+
+Copy diagnostics includes the last lift attempt. The desktop also keeps a rotating `%LOCALAPPDATA%\Axol.Controller\lift-history.jsonl` with the stop reason, requested duration, measured heights, jog and movement flags, and peak board velocity. After measured standstill the app requests fresh stereo depth. It reports the lowest finger height on each side in the robot frame and checks observed cells over the first 100 mm of straight forward approach with a 50 mm vertical allowance. Returns can include the robot. Gaps and occluded surfaces remain unknown. The result is an inspection aid and never arms the wheels. New lift heights invalidate earlier measured footprints and pose reviews. Measure the table again in the new lift frame before using a measured footprint or gripper height setting.
+
+**Set pose → Table settings** opens the two independent checks. **Measured** uses the
+table height and four edges saved in the current parked robot frame. After moving
+the base or reconnecting, verify and save the table in the new frame. The
+separate **Gripper surface clearance** setting applies the height plus 10 mm
+everywhere, including beside the table. On this model the exact VR ready pose
+puts the lowest finger at 0.0031 m in robot coordinates. A global minimum of
+0.461 m excludes that destination. For a table beside the hands, the footprint
+models where the obstacle actually is. With both settings Off, Preview still
+checks robot geometry but cannot establish clearance to the table.
 
 ## Wheels
 
@@ -281,9 +295,11 @@ The UI reads the latest immutable arm-status snapshot without waiting for the
 arm command mailbox. Fresh UI input goes directly to the independent authority
 channel; only motion commands and connection lifecycle transitions use the
 mailbox. Delayed status processing cannot age an otherwise fresh input sample.
-Stop, focus loss and disconnect revoke the live feed immediately. The 100 ms UI
-freshness check, configured remote timeout and explicit reactivation after expiry
-remain unchanged. Planning errors retain the original authority-loss cause and
+Stop, focus loss and disconnect revoke the live feed immediately. During arm
+movement, UI input age and delivery share the configured remote budget (500 ms
+by default), counted from the original capture. Repeated heartbeats cannot extend
+stale input. New Start still needs a focused input capture within 100 ms, and
+expiry still requires explicit reactivation. Planning errors retain the original authority-loss cause and
 bounded timing records instead of collapsing every failure into a network timeout.
 
 Table ready uses half the ordinary planning pace: at most 0.05 rad/s
@@ -393,6 +409,20 @@ successfully from fresh live measurements. The panel shows the 0.461 m surface
 minimum and "Preview ready". No Move, task Start or gripper initialization was
 invoked during this rollout check.
 
+
+### Set pose depth observations
+
+With matching app and adapter builds, **Set pose → Preview** records a read-only calibration observation for either preset on a real robot. The video process uses the already-open ZED X Mini's rectified left and right images. It computes metric stereo depth once with OpenCV, checks disparity in both directions, and marks textureless or occluded regions as unknown. Regular tasks and wheel driving send no depth requests. The depth image stays on the robot.
+
+Each observation uses the installed Jelly model's fixed `head_camera_left_optical` frame. In the arm planner's root frame its nominal centre is (0.104017, 0.025010, 0.938461) m and the camera looks 60° down. Camera and robot feedback must share the same monotonic clock. Arm samples must bracket the head exposure within 100 ms. The private cache at `/var/lib/axol-controller/pose-depth` retains the last 12 completed archives, including source and session identity, model ID, base frame epoch, measured joints, the depth map in metres, and its two source images. Unknown depth is zero. [Almond Jelly model](https://github.com/almond-bot/axol/blob/8b241006e44c3c42cee987493cb402ff9f639943/almond_axol/kinematics/urdf/axol_jelly.urdf#L1213-L1222)
+
+Use `scripts/Audit-HeadCameraPose.py --capture <archive.npz> --jelly-urdf <installed-jelly.urdf> --profile <motion-profile.json>` to compare observed depth with the rigid gripper bodies at exposure time. The depth residual includes occlusions, background and differences between visible hardware and collision hulls. Establish correspondence on independently observed poses before using a residual to bound registration error.
+
+**Table ready** on real hardware takes a new stereo exposure for each Preview and each Move. The adapter projects valid returns into 40 mm cubes in the arm model’s root frame. In Actions, blue dots mark occupied cell centres and the arm animation uses the same coordinate frame. When a requested VR ready or Table ready preview is rejected by geometry checks, the app illustrates a direct transition from the measured starting joints to the selected pose. The four-second animation is for inspection. Use the scrubber or Play / replay to examine it; there is no executable route or approved duration. The depth map stays visible and a red ring identifies the planner’s reported blocking cell when available. A failed Move does not start an illustration. Gaps have unknown depth.
+
+When the direct sweep is obstructed, the app also tries sideways shoulder detours for either or both arms, returning to the exact recorded destination. It searches pose routes with the observed cells as obstacles. Both the planner and the robot check the swept arm and open-gripper envelopes with an additional 10 mm margin. The observation is bound to this request, stationary base frame and measured arm posture. Move takes its own exposure. The archived image pair is diagnostic only and cannot be replayed to authorize movement. A missing or expired capture blocks Table ready. The map supplements the selected table footprint and gripper height settings.
+
+**Review stereo override route** appears after a stereo conflict on Table ready. It shows the actual candidate route and marks all intersecting occupied cells in red. The route must independently pass the other motion checks, including the selected table and gripper-surface settings. Inspect the camera views and scrub the four-second review. From read-only mode, **Enable arm hold & refresh review** binds a new review to the held posture. **Override marked cells & move once** starts that exact route. The review is single-use and the capture must still be within its 30-second lifetime. A change of arm session, posture, parked base frame or table settings requires another review. Ordinary Move continues to check stereo. A return overlapping the starting posture blocks the route before any detour can begin. Returns can include Axol itself. The nominal camera mount has not been verified to 10 mm at this location, so this map cannot certify tabletop clearance. VR ready Preview remains diagnostic and ordinary tasks do not request depth.
 
 ### Table ready: one lift-first move
 

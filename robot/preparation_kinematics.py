@@ -32,6 +32,23 @@ def transforms(model,rows):
 def tips(frames):
     return np.stack([frames[side+"_gripper"][:,:3,3]-.145*frames[side+"_gripper"][:,:3,2] for side in ("left","right")],axis=1)
 
+def direct_pose_illustration(model, start, destination):
+    """Display-space link points only. Never returns joint targets or an executable plan."""
+    from native_actions import LINKS
+    from preparation_geometry import default_pose_target
+    profile = {"table_ready":"preparation_default_table", "vr_ready":"preparation_default_vr"}[destination]
+    goal = default_pose_target(profile)
+    q = np.asarray(start, dtype=float)
+    model.validate_vector(q)
+    t = np.linspace(0., 1., 33)[:,None]
+    phase = t**3 * (10. + t*(-15. + 6.*t))
+    frames = transforms(model, q + phase*(goal-q))
+    hand = tips(frames)
+    points = ([frames[n][:,:3,3] for n in LINKS[:8]] + [hand[:,0]] +
+              [frames[n][:,:3,3] for n in LINKS[8:]] + [hand[:,1]])
+    return np.stack(points, axis=1).round(6).tolist()
+
+
 def all_tips(model,path):
     return np.concatenate([tips(transforms(model,path[i:i+512])) for i in range(0,len(path),512)])
 

@@ -89,12 +89,30 @@ type SurfaceAudit =
       Minimum: float
       Status: string }
 
+type StereoRouteReview =
+    { PlanId: Guid
+      Digest: string
+      Capture: Guid
+      Generation: Guid
+      Epoch: int64
+      Held: bool
+      ExpiresAt: int64
+      Conflicts: float list list }
+
+type PoseDepthOverlay =
+    { Grid: Axol.Motion.PoseDepthGrid
+      Blocked: float list option
+      PostureOnly: bool
+      Review: StereoRouteReview option }
+
 type VisualizationPreview =
     { Generation: Guid
       ModelId: string
       Duration: float
       Links: float list list list
       GrippersMeasured: bool
+      IllustratedPose: Axol.Motion.DefaultPose option
+      Depth: PoseDepthOverlay option
       SurfaceAudit: SurfaceAudit option
       CorrectedLinks: float list list list }
 
@@ -297,6 +315,7 @@ type WorkspaceMessage =
 
 type WorkspaceEffect =
     | ParkForOperator of Guid
+    | PrepareLiftBase of HeldPoseBinding
     | PrepareOperatorBase of HeldPoseBinding
     | DispatchWorkspace of WorkspaceMessage
     | PreparePositioningBase of PositioningBinding
@@ -412,6 +431,8 @@ module TaskWorkspace =
                         |> Option.ofObj
                         |> Option.defaultValue "" }
             | _ -> None
+          IllustratedPose = None
+          Depth = None
           CorrectedLinks =
             match value.TryGetProperty "corrected_links" with
             | true, corrected ->

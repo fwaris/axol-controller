@@ -19,6 +19,9 @@ type private MotionScene =
 type MotionCanvas() as this =
     inherit Control(MinHeight = 180.)
     let mutable preview: MotionScene option = None
+    let mutable depth: PoseDepthOverlay option = None
+    let mutable depthPoints: float list list = []
+    let mutable depthBounds: float list list = []
     let mutable position = 0.
     let mutable yaw = 0.8
     let mutable measured: float list list = []
@@ -116,6 +119,31 @@ type MotionCanvas() as this =
     member _.Update(value: MotionPreview option, progress, actual) =
         update (value |> Option.map ValidatedScene) progress actual
 
+    member _.SetDepth(value: PoseDepthOverlay option) =
+        if not (obj.ReferenceEquals(depth, value)) then
+            depth <- value
+
+            depthPoints <-
+                value
+                |> Option.map (fun overlay -> overlay.Grid.Points)
+                |> Option.defaultValue []
+
+            depthBounds <-
+                if depthPoints.IsEmpty then
+                    []
+                else
+                    let axis i =
+                        let values = depthPoints |> List.map (List.item i) in [ List.min values; List.max values ]
+
+                    let xs, ys, zs = axis 0, axis 1, axis 2
+
+                    [ for x in xs do
+                          for y in ys do
+                              for z in zs do
+                                  yield [ x; y; z ] ]
+
+            this.InvalidateVisual()
+
     member _.UpdateVisualization(value: VisualizationPreview, progress, actual) =
         update (Some(VisualizationScene value)) progress actual
 
@@ -182,7 +210,11 @@ type MotionCanvas() as this =
                 | _ -> []
 
             let points =
-                [ center; front; torso ] @ corners @ List.concat links @ List.concat corrected
+                [ center; front; torso ]
+                @ depthBounds
+                @ corners
+                @ List.concat links
+                @ List.concat corrected
 
             let projected = points |> List.map raw
             let xs, ys = projected |> List.unzip
@@ -220,6 +252,20 @@ type MotionCanvas() as this =
 
                 context.DrawText(text, origin)
 
+            let dot = brush "#8367A8EA"
+            let radius = max 1. (0.012 * scale)
+
+            for point in depthPoints do
+                context.DrawEllipse(dot, null, project point, radius, radius)
+
+            match depth |> Option.bind _.Review with
+            | Some review ->
+                let conflict = brush "#FF655B"
+
+                for point in review.Conflicts do
+                    context.DrawEllipse(conflict, null, project point, radius * 1.5, radius * 1.5)
+            | None -> ()
+
             line "#42556B" 1.5 corners
             line "#4B627C" 3. [ torso; center ]
             line "#9BB8CB" 2. [ center; front ]
@@ -230,6 +276,17 @@ type MotionCanvas() as this =
             context.DrawLine(arrow, tip, Point(tip.X - 7. * dx + 3. * dy, tip.Y - 7. * dy - 3. * dx))
             context.DrawLine(arrow, tip, Point(tip.X - 7. * dx - 3. * dy, tip.Y - 7. * dy + 3. * dx))
             caption "Front (+X)" "#9BB8CB" (Point(tip.X + 5., tip.Y + 4.))
+
+            match depth |> Option.bind _.Blocked with
+            | Some point ->
+                context.DrawEllipse(
+                    null,
+                    Pen(brush "#FF655B", 3.),
+                    project point,
+                    max 6. (scale * 0.028),
+                    max 6. (scale * 0.028)
+                )
+            | None -> ()
 
             let cursor = Math.Clamp(position, 0., 1.) * float (links.Length - 1)
             let index = min (links.Length - 1) (int cursor)
@@ -251,7 +308,8 @@ type MotionCanvas() as this =
                 context.DrawLine(pen, tip, Point(tip.X - 8. * dx - 4. * dy, tip.Y - 8. * dy + 4. * dx))
 
             match scene with
-            | PreparationScene _ ->
+            | PreparationScene _
+            | VisualizationScene { IllustratedPose = Some _ } ->
                 let target = List.last links
                 line "#286057" 2. (List.take 9 target)
                 line "#66563D" 2. (List.skip 9 target)

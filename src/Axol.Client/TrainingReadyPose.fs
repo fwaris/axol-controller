@@ -98,4 +98,6 @@ module TrainingReadyPose =
           Links = List.replicate 33 reference.Links
           GrippersMeasured = false
           SurfaceAudit = None
+          IllustratedPose = None
+          Depth = None
           CorrectedLinks = [] }

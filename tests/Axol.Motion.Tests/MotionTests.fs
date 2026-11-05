@@ -724,6 +724,58 @@ type ForwardCarryTests() =
 
 type DefaultPoseTests() =
     [<Fact>]
+    member _.``VR ready beside a measured table and below a global floor are distinct cases``() =
+        let model = Fixture.model
+
+        let request nearEdge (minimum: float option) =
+            Fixture.json
+                {| start = model.TrainingReady
+                   action =
+                    {| kind = DefaultPose.profile VrReady
+                       model_id = model.Id
+                       request_id = "vr-table-clearance"
+                       carry_policy = "forward_fold_v1"
+                       default_pose_policy = DefaultPose.policy
+                       workspace =
+                        {| height = 0.451
+                           near = nearEdge
+                           far = 1.2
+                           right = -0.5
+                           left = 0.5 |}
+                       minimum_tip_height = minimum
+                       tip_height_version = SurfacePolicy.Version
+                       gripper_surface_margin = SurfacePolicy.Margin
+                       gripper_surface_geometry = SurfacePolicy.GeometryId
+                       preparation_binding =
+                        {| carry_policy = "forward_fold_v1"
+                           default_pose_policy = DefaultPose.policy
+                           location = "at_table" |} |} |}
+
+        let plan nearEdge minimum =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                (request nearEdge minimum)
+                (Fixture.element {| default_contact_threshold = 6. |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        let beside = plan 0.55 None
+        Assert.Equal<float list>(DefaultPose.target model VrReady, MotionJson.numbers 14 (beside.GetProperty "target"))
+
+        let floor =
+            Assert.Throws<InvalidOperationException>(fun () -> plan 0.55 (Some 0.451) |> ignore)
+
+        Assert.Contains("VR ready destination", floor.Message)
+        Assert.Contains("0.4610 m", floor.Message)
+
+        let obstacle =
+            Assert.Throws<MotionGeometryRejected>(fun () -> plan 0.0 None |> ignore)
+
+        Assert.Contains("tabletop", MotionGeometry.errorText obstacle)
+
+    [<Fact>]
     member _.``Both fixed defaults validate and routes minimize forward corridor``() =
         let model = Fixture.model
         let vr = DefaultPose.target model VrReady
@@ -2130,3 +2182,33 @@ module PoseRetractionTests =
         Assert.Contains("right gripper 0.4437 m", error.Message)
         Assert.Contains("starting limit 0.4460 m", error.Message)
         Assert.Contains("supervised recovery required", error.Message)
+
+module PoseDepthTests =
+    [<Fact>]
+    let ``Stereo volumes preserve missing depth and pad swept links`` () =
+        let id = Guid.NewGuid()
+        let bytes = Array.zeroCreate<byte> 8400
+
+        for x in 0..3 do
+            bytes[6 * (x * 40 + 20) + 2] <- 16uy
+
+        let wire =
+            Fixture.element
+                {| version = 1
+                   request = id
+                   occupied = Convert.ToBase64String bytes |}
+
+        let grid = PoseDepthGrid.Read(id, wire)
+        Assert.Equal(4, grid.Points.Length)
+        let occupied = FsIK.Geometry.v (-0.18) 0.02 0.42
+        let below = FsIK.Geometry.v (-0.18) 0.02 0.35
+        grid.CheckBox("finger", below, below, 0.)
+
+        let reject p travel =
+            Assert.Throws<InvalidOperationException>(fun () -> grid.CheckBox("finger", p, p, travel))
+
+        Assert.Contains("voxel (0, 20, 20)", (reject occupied 0.).Message)
+        Assert.Contains("finger", (reject below 0.05).Message)
+
+        Assert.Throws<ArgumentException>(fun () -> PoseDepthGrid.Read(Guid.NewGuid(), wire) |> ignore)
+        |> ignore

@@ -60,6 +60,7 @@ module TaskFixtures =
                               Armed = false
                               Enabled = true
                               Requested = JellyMotion.zero
+                              Lift = None
                               Parked = true
                               Fault = None
                               Simulation = true
@@ -452,7 +453,7 @@ module TaskTests =
         Assert.Equal("0.762", rejected.Policy.TableHeight)
         Assert.Contains("Table height is set (0.762 m)", rejected.Workspace.Notice)
         Assert.Contains("table footprint", rejected.Workspace.Notice)
-        Assert.Contains("Setup → Workspace and preparation", rejected.Workspace.Notice)
+        Assert.Contains("Setup → Advanced → Table model", rejected.Workspace.Notice)
         Assert.DoesNotContain("Enter tabletop height", rejected.Workspace.Notice)
         Assert.True rejected.Workspace.Run.IsNone
         Assert.Equal(model.Workspace.Preparation, rejected.Workspace.Preparation)
@@ -482,7 +483,7 @@ module TaskTests =
         match PolicyTrial.workspace policy with
         | Error message ->
             Assert.Contains(expected, message)
-            Assert.Contains("Setup → Workspace and preparation", message)
+            Assert.Contains("Setup → Advanced → Table model", message)
         | Ok _ -> failwith "Invalid table geometry must stay blocked"
 
     [<Fact>]
@@ -758,6 +759,8 @@ module TaskUiTests =
                   Links = plan.Links
                   GrippersMeasured = false
                   SurfaceAudit = None
+                  IllustratedPose = None
+                  Depth = None
                   CorrectedLinks = [] }
 
             let visualizationModel =
@@ -958,6 +961,8 @@ module TaskUiTests =
                                     Links = List.replicate 33 TaskFixtures.preview.Links.Head
                                     GrippersMeasured = false
                                     SurfaceAudit = None
+                                    IllustratedPose = None
+                                    Depth = None
                                     CorrectedLinks = [] }
                           Notice = TaskWorkspace.visualizationWarning } }
               "running", running
@@ -2981,3 +2986,131 @@ module PoseRetractionUiTests =
 
         Assert.Empty effects
         Assert.Contains("matching adapter", blocked.Error.Value)
+
+module SetPoseDepthUiTests =
+    [<Fact>]
+    let ``Table ready renders matched conflict on captured posture without producing commands`` () =
+        let m = TaskFixtures.ready ReviewInference
+
+        let real =
+            { m with
+                Mode = RealRobot
+                Operator =
+                    { m.Operator with
+                        DepthSupported = true
+                        RetractionSupported = true } }
+
+        let requested, effects =
+            OperatorControls.update (RequestOperator(PreviewOperatorPose Axol.Motion.TableReady)) real
+
+        let id = requested.Operator.Request.Value
+        Assert.Single effects |> ignore
+        let bytes = Array.zeroCreate<byte> 8400
+
+        for i in 0..3 do
+            bytes[i * 6] <- 1uy
+
+        let wire (request: Guid) =
+            JsonSerializer.Serialize
+                {| stage = "failed"
+                   token = ""
+                   request_id = request
+                   reason = "Depth return within clearance of left_gripper"
+                   depth_grid =
+                    {| version = 1
+                       request = request
+                       occupied = Convert.ToBase64String bytes |}
+                   depth_blocked = [ -0.18; -0.78; -0.38 ]
+                   depth_pose = List.replicate 18 [ 0.; 0.; 0.4 ] |}
+
+        let stale, effects =
+            OperatorControls.update (OperatorWire(wire (Guid.NewGuid()))) requested
+
+        Assert.Equal(requested, stale)
+        Assert.Empty effects
+        let failed, effects = OperatorControls.update (OperatorWire(wire id)) requested
+        Assert.Empty effects
+        Assert.True(failed.Workspace.Preparation.Plan.IsNone)
+
+        match failed.Workspace.Visualization with
+        | VisualizationReady view ->
+            let depth = view.Depth.Value
+            Assert.True(depth.PostureOnly)
+            Assert.Equal(id, depth.Grid.Request)
+            Assert.Equal(4, depth.Grid.Points.Length)
+            Assert.True(depth.Blocked.IsSome)
+            Assert.Single view.Links |> ignore
+        | other -> failwithf "Expected captured posture, saw %A" other
+
+    [<Fact>]
+    let ``Blocked illustration plays locally and keeps the plan and review receipt empty`` () =
+        let m = TaskFixtures.ready ReviewInference
+
+        let request, _ =
+            OperatorControls.update (RequestOperator(PreviewOperatorPose Axol.Motion.VrReady)) m
+
+        let arm = request.Arms.Telemetry.Value
+
+        let wire (epoch: int64) =
+            JsonSerializer.Serialize
+                {| stage = "failed"
+                   token = ""
+                   request_id = request.Operator.Request.Value
+                   reason = "Route rejected by collision check"
+                   illustration =
+                    {| model_id = arm.ModelId
+                       generation = arm.Generation
+                       destination = "vr_ready"
+                       epoch = epoch
+                       links = [ for i in 0..32 -> List.replicate 18 [ float i / 100.; 0.; 0.4 ] ] |} |}
+
+        let apply state epoch =
+            OperatorControls.update (OperatorWire(wire epoch)) state
+
+        let stale, effects = apply request (arm.Epoch + 1L)
+        Assert.Empty effects
+        Assert.Equal(NoVisualization, stale.Workspace.Visualization)
+
+        let move, effects =
+            apply
+                { request with
+                    Operator =
+                        { request.Operator with
+                            PreviewDestination = None } }
+                arm.Epoch
+
+        Assert.Empty effects
+        Assert.Equal(NoVisualization, move.Workspace.Visualization)
+        let result, effects = apply request arm.Epoch
+        Assert.Empty effects
+        Assert.True(result.Workspace.PreviewPlaying)
+        Assert.False(result.Workspace.PreviewCompleted)
+        Assert.True(result.Workspace.Preparation.Plan.IsNone && result.Workspace.Preview.IsNone)
+
+        let scrubbed, effects = TaskState.update (ScrubTaskPreview 0.5) result
+        Assert.Empty effects
+        Assert.False(scrubbed.Workspace.PreviewPlaying)
+        Assert.Equal(0.5, scrubbed.Workspace.PreviewPosition)
+        let replay, effects = TaskState.update PlayTaskPreview scrubbed
+        Assert.Empty effects
+        Assert.True(replay.Workspace.PreviewPlaying)
+        Assert.False(replay.Workspace.PreviewCompleted)
+
+        match result.Workspace.Visualization with
+        | VisualizationReady preview ->
+            Assert.Equal(Some Axol.Motion.VrReady, preview.IllustratedPose)
+            Assert.Equal(33, preview.Links.Length)
+            Assert.True(preview.Duration > 0.)
+        | other -> failwithf "Expected a playable illustration, got %A" other
+
+    [<Fact>]
+    let ``Real Table ready rejects incompatible adapter before it can prepare arms`` () =
+        let m = TaskFixtures.ready ReviewInference
+
+        let blocked, effects =
+            OperatorControls.update
+                (RequestOperator(MoveOperatorPose Axol.Motion.TableReady))
+                { m with Mode = RealRobot }
+
+        Assert.Empty effects
+        Assert.Contains("depth-aware Table ready", blocked.Error.Value)

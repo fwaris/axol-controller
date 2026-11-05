@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <Compile Include="PoseDepthGrid.fs" />
     <Compile Include="MotionModel.fs" />
     <Compile Include="SurfaceClearance.fs" />
     <Compile Include="MotionGeometry.fs" />

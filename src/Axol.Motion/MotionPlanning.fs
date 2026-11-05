@@ -53,9 +53,44 @@ module MotionPlanning =
                         "A finite tabletop estimate between -1 and 2 m and matching gripper surface support are required."
             | None -> ()
 
+            let depth =
+                MotionJson.optional "pose_depth_grid" action
+                |> Option.map (fun data ->
+                    if kind <> "preparation_default_table" then
+                        invalidArg "depth" "Depth scene is only supported for Table ready"
+
+                    let grid = PoseDepthGrid.Read(action.GetProperty("request_id").GetGuid(), data)
+
+                    let boxes =
+                        model.Envelope
+                        |> List.filter (fun b -> b.Link.StartsWith("left_") || b.Link.StartsWith("right_"))
+                        |> List.map (fun b ->
+                            let hulls =
+                                model.Surfaces
+                                |> List.filter (fun s -> s.Link = b.Link)
+                                |> List.collect _.Vertices
+
+                            if hulls.IsEmpty then
+                                b
+                            else
+                                let points = hulls @ b.Corners
+
+                                let ends axis =
+                                    [ List.map axis points |> List.min; List.map axis points |> List.max ]
+
+                                { b with
+                                    Corners =
+                                        [ for x in ends _.X do
+                                              for y in ends _.Y do
+                                                  for z in ends _.Z do
+                                                      yield FsIK.Geometry.v x y z ] })
+
+                    grid, boxes)
+
             let model =
                 { model with
-                    MinimumTipHeight = minimum }
+                    MinimumTipHeight = minimum
+                    DepthScene = depth }
 
             report
                 { RequestId = kind

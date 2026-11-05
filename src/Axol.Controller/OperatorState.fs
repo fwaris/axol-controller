@@ -39,6 +39,107 @@ module OperatorControls =
                     Notice = reason } },
         []
 
+    let private point (value: JsonElement) =
+        let xyz = value.EnumerateArray() |> Seq.map _.GetDouble() |> Seq.toList
+
+        if xyz.Length <> 3 || not (List.forall Double.IsFinite xyz) then
+            invalidOp "Invalid depth preview coordinates"
+
+        xyz
+
+    let private depthOverlay request postureOnly (root: JsonElement) =
+        match root.TryGetProperty "depth_grid" with
+        | true, value ->
+            let grid = Axol.Motion.PoseDepthGrid.Read(request, value)
+
+            let review =
+                match root.TryGetProperty "stereo_review" with
+                | true, data ->
+                    let plan = root.GetProperty "preview"
+                    let cells = data.GetProperty "cells"
+                    let remaining = data.GetProperty("remaining_ms").GetInt32()
+
+                    if
+                        cells.GetArrayLength() < 1
+                        || cells.GetArrayLength() > 2048
+                        || remaining < 0
+                        || remaining > 30000
+                    then
+                        invalidOp "Invalid stereo review"
+
+                    Some
+                        { PlanId = plan.GetProperty("id").GetGuid()
+                          Digest = plan.GetProperty("digest").GetString() |> Option.ofObj |> Option.defaultValue ""
+                          Capture = request
+                          Generation = data.GetProperty("generation").GetGuid()
+                          Epoch = data.GetProperty("epoch").GetInt64()
+                          Held = data.GetProperty("held").GetBoolean()
+                          ExpiresAt = Stopwatch.GetTimestamp() + int64 remaining * Stopwatch.Frequency / 1000L
+                          Conflicts =
+                            cells.EnumerateArray()
+                            |> Seq.map (fun cell -> grid.ObservedCell(cell.GetInt32()))
+                            |> Seq.toList }
+                | _ -> None
+
+            Some
+                { Grid = grid
+                  PostureOnly = postureOnly
+                  Review = review
+                  Blocked =
+                    match root.TryGetProperty "depth_blocked" with
+                    | true, cell when cell.ValueKind = JsonValueKind.Array -> Some(point cell)
+                    | _ -> None }
+        | _ -> None
+
+    let private linkFrame (value: JsonElement) =
+        if value.GetArrayLength() <> 18 then
+            invalidOp "Invalid pose preview link count"
+
+        value.EnumerateArray() |> Seq.map point |> Seq.toList
+
+    let private rejectedVisualization request (root: JsonElement) (model: Model) =
+        match model.Arms.Telemetry with
+        | None -> NoVisualization
+        | Some arm ->
+            let create pose duration links depth =
+                VisualizationReady
+                    { Generation = arm.Generation
+                      ModelId = arm.ModelId
+                      Duration = duration
+                      Links = links
+                      GrippersMeasured = true
+                      SurfaceAudit = None
+                      IllustratedPose = pose
+                      Depth = depth
+                      CorrectedLinks = [] }
+
+            match model.Operator.PreviewDestination, root.TryGetProperty "illustration" with
+            | Some destination, (true, illustration) when
+                illustration.GetProperty("generation").GetGuid() = arm.Generation
+                && illustration.GetProperty("epoch").GetInt64() = arm.Epoch
+                && illustration.GetProperty("model_id").GetString() = arm.ModelId
+                && illustration.GetProperty("destination").GetString() = (if destination = Axol.Motion.TableReady then
+                                                                              "table_ready"
+                                                                          else
+                                                                              "vr_ready")
+                && (model.Operator.DepthRequest <> Some request
+                    || (root.TryGetProperty "depth_grid" |> fst))
+                ->
+                let frames = illustration.GetProperty "links"
+
+                if frames.GetArrayLength() <> 33 then
+                    invalidOp "Invalid direct pose illustration length"
+
+                create
+                    (Some destination)
+                    4.
+                    (frames.EnumerateArray() |> Seq.map linkFrame |> Seq.toList)
+                    (depthOverlay request false root)
+            | _ ->
+                match depthOverlay request true root with
+                | Some depth -> create None 0. [ linkFrame (root.GetProperty "depth_pose") ] (Some depth)
+                | None -> NoVisualization
+
     let private lostArmConnection reason (model: Model) =
         { model with
             Error = Some reason
@@ -77,6 +178,14 @@ module OperatorControls =
                    right = table.Right
                    left = table.Left |}
         | _ -> JsonSerializer.SerializeToElement(null: obj | null)
+
+    let liftControlsAvailable (model: Model) =
+        model.PosePanel.IsOpen
+        && model.PosePanel.Expanded.Contains "CenterLift"
+        && poseActionsAvailable model
+        && (model.Runtime.Robot
+            |> Option.bind _.Lift
+            |> Option.exists (fun l -> l.Issue.IsNone && not l.Moving && l.Token.IsNone))
 
     let private park intent (model: Model) =
         let token = Guid.NewGuid()
@@ -124,10 +233,32 @@ module OperatorControls =
             Error = None },
         [ CancelTaskRequests; ParkForOperator token ]
 
-    let private pose execute destination (model: Model) =
+    let stereoDepth (model: Model) =
+        match model.Workspace.Visualization with
+        | VisualizationReady preview when
+            model.Operator.StereoReviewSupported
+            && model.PosePanel.IsOpen
+            && model.PosePanel.Selected = Some Axol.Motion.TableReady
+            ->
+            preview.Depth
+        | _ -> None
+
+    let private sendPose kind (review: StereoRouteReview option) execute destination (model: Model) =
         let request = Guid.NewGuid()
+        let needsDepth = destination = "table_ready" && not model.Simulation
 
         { model with
+            Workspace =
+                if needsDepth then
+                    { model.Workspace with
+                        Preparation =
+                            { model.Workspace.Preparation with
+                                Plan = None }
+                        Preview = None
+                        Visualization = NoVisualization
+                        PreviewPlaying = false }
+                else
+                    model.Workspace
             Error = None
             Operator =
                 { model.Operator with
@@ -136,12 +267,24 @@ module OperatorControls =
                          | OperatorProblem _ -> OperatorInactive
                          | stage -> stage)
                     Request = Some request
+                    PreviewDestination =
+                        match execute, destination with
+                        | false, "table_ready" -> Some Axol.Motion.TableReady
+                        | false, "vr_ready" -> Some Axol.Motion.VrReady
+                        | _ -> None
+                    DepthRequest = if needsDepth then Some request else None
                     Notice = if execute then "Planning…" else "Preparing preview…" } },
         [ command
-              (if execute then "pose" else "preview")
+              kind
               {| operator_token = model.Operator.Token |> Option.map string |> Option.defaultValue ""
                  request_id = string request
                  destination = destination
+                 stereo_review_version = 1
+                 review_id = review |> Option.map _.PlanId
+                 review_digest = review |> Option.map _.Digest
+                 capture_id = review |> Option.map _.Capture
+                 pose_depth_version = if needsDepth then 1 else 0
+                 pose_depth_observation = not execute && (destination = "table_ready" || destination = "vr_ready")
                  pose_retraction_policy =
                   if destination = "table_ready" && model.Operator.RetractionSupported then
                       Some Axol.Motion.SurfaceRecovery.retractionPolicy
@@ -161,8 +304,15 @@ module OperatorControls =
                  table_mode = TaskTableMode.wire model.Workspace.TableMode
                  workspace = environment model |} ]
 
+    let private pose execute destination model =
+        sendPose (if execute then "pose" else "preview") None execute destination model
+
+    let private reviewStereo model =
+        sendPose "stereo_review" None false "table_ready" model
+
     let private performIntent (model: Model) =
         match model.Operator.Intent with
+        | Some HoldForStereoReview -> reviewStereo model
         | Some(MoveOperatorPose target) ->
             pose
                 true
@@ -215,6 +365,14 @@ module OperatorControls =
             || model.Operator.Token = Some id
             ->
             fail reason model
+        | OperatorMotionStopped(request, generation, reason) ->
+            if
+                model.Operator.Request = Some request
+                && (model.Arms.Telemetry |> Option.exists (fun arm -> arm.Generation = generation))
+            then
+                fail reason model
+            else
+                model, []
         | OpenOperatorDetails ->
             { model with
                 Workspace =
@@ -248,6 +406,10 @@ module OperatorControls =
 
             lostArmConnection reason model
         | RequestOperator(MoveOperatorPose Axol.Motion.TableReady | PreviewOperatorPose Axol.Motion.TableReady) when
+            not model.Simulation && not model.Operator.DepthSupported
+            ->
+            fail "Reconnect the matching adapter for depth-aware Table ready." model
+        | RequestOperator(MoveOperatorPose Axol.Motion.TableReady | PreviewOperatorPose Axol.Motion.TableReady) when
             model.Workspace.TipHeightEnabled && not model.Operator.RetractionSupported
             ->
             fail "Reconnect the matching adapter for lift-first Table ready movement." model
@@ -270,6 +432,34 @@ module OperatorControls =
                   else
                       "table_ready"))
                 model
+        | RequestOperator AdjustTableHeight when not (liftControlsAvailable model) ->
+            fail "Fresh homed lift feedback and stationary arms are required." model
+        | RequestOperator(ReviewStereoRoute | HoldForStereoReview | MoveReviewedStereo _) when
+            not (poseActionsAvailable model)
+            || model.Simulation
+            || (stereoDepth model
+                |> Option.forall (fun d -> d.Blocked.IsNone && d.Review.IsNone))
+            ->
+            fail "Preview the stereo conflict on Table ready first." model
+        | RequestOperator ReviewStereoRoute -> reviewStereo model
+        | RequestOperator HoldForStereoReview -> park HoldForStereoReview model
+        | RequestOperator(MoveReviewedStereo id) ->
+            match stereoDepth model |> Option.bind _.Review, model.Arms.Telemetry, model.Workspace.Preparation.Plan with
+            | Some review, Some arm, Some plan when
+                review.Held
+                && review.PlanId = id
+                && plan.Id = id
+                && review.Digest = plan.Digest
+                && arm.Generation = review.Generation
+                && arm.Epoch = review.Epoch
+                && arm.Phase = HoldingArms
+                && model.Operator.Token.IsSome
+                && model.Workspace.ShowVisualization
+                && (not model.Workspace.Compact || model.Workspace.ShowSimulation)
+                && Stopwatch.GetTimestamp() < review.ExpiresAt
+                ->
+                sendPose "stereo_move" (Some review) true "table_ready" model
+            | _ -> fail "Stereo review expired or the robot state changed. Review the route again." model
         | RequestOperator(FoldOperatorArms false) -> pose false "fold" model
         | RequestOperator(SelectOperatorMode mode) when model.Session.Stage <> Ready ->
             { model with
@@ -308,7 +498,10 @@ module OperatorControls =
                 [ command
                       "prepare"
                       {| token = string token
-                         mode = (if mode = ArmsMode then "arms" else "wheels")
+                         mode =
+                          (if intent = AdjustTableHeight then "lift"
+                           elif mode = ArmsMode then "arms"
+                           else "wheels")
                          minimum_tip_height =
                           TaskWorkspace.minimumTipHeight model.Workspace model.Policy
                           |> Result.defaultWith invalidOp
@@ -321,7 +514,13 @@ module OperatorControls =
                            | _ -> false) |} ]
             | _ -> model, []
         | OperatorBasePrepared(token, Error reason) when model.Operator.Token = Some token -> fail reason model
-        | SaveOperatorTable -> model, [ command "table" {| workspace = environment model |} ]
+        | SaveOperatorTable when model.Session.Stage <> Ready -> fail "Connect before saving the measured table." model
+        | SaveOperatorTable when model.Workspace.TableMode <> MeasuredTable ->
+            fail "Select Measured to save a table footprint." model
+        | SaveOperatorTable ->
+            match PolicyTrial.workspace model.Policy with
+            | Error reason -> fail reason model
+            | Ok _ -> model, [ command "table" {| workspace = environment model |} ]
         | OperatorWire raw ->
             try
                 use document = JsonDocument.Parse raw
@@ -345,11 +544,41 @@ module OperatorControls =
 
                 let stage = text "stage"
 
-                if stage = "pose_preview" then
+                if
+                    stage = "lift_checked"
+                    && token.IsSome
+                    && token = model.Operator.Token
+                    && model.Operator.Request = Some(root.GetProperty("request_id").GetGuid())
+                then
+                    { model with
+                        Operator =
+                            { model.Operator with
+                                Request = None
+                                Intent = None
+                                Stage = OperatorInactive
+                                Notice =
+                                    if
+                                        (model.Runtime.Robot
+                                         |> Option.bind _.Lift
+                                         |> Option.exists (fun l ->
+                                             l.Frame = root.GetProperty("frame").GetInt64()
+                                             && l.LastRaise = token
+                                             && not l.Moving))
+                                    then
+                                        text "message"
+                                    else
+                                        "Depth result expired because the robot frame changed." } },
+                    []
+                elif stage = "pose_preview" then
                     let request = Guid.Parse(text "request_id")
 
                     if model.Operator.Request <> Some request then
                         model, []
+                    elif
+                        model.Operator.DepthRequest = Some request
+                        && not (root.TryGetProperty "depth_grid" |> fst)
+                    then
+                        fail "The adapter returned a Table ready preview without its depth capture." model
                     else
                         let wire =
                             JsonSerializer.Serialize
@@ -369,6 +598,8 @@ module OperatorControls =
                             | None -> fail "No pose preview returned." model
                             | Some plan ->
                                 let moving = root.GetProperty("execute").GetBoolean()
+                                let depth = depthOverlay request false root
+                                let review = depth |> Option.bind _.Review
 
                                 let adjustment =
                                     match root.GetProperty("preview").TryGetProperty "surface_adjustment" with
@@ -389,7 +620,9 @@ module OperatorControls =
                                             Request = None
                                             Intent = None
                                             Notice =
-                                                if
+                                                if review.IsSome then
+                                                    $"Review the marked cells · planned move {plan.Duration:F0} s · preview 4 s"
+                                                elif
                                                     moving
                                                     && (root.GetProperty("preview").TryGetProperty "pose_retraction"
                                                         |> fst)
@@ -410,13 +643,32 @@ module OperatorControls =
                                                         |> Option.map _.Generation
                                                         |> Option.defaultValue Guid.Empty
                                                       ModelId = plan.ModelId
-                                                      Duration = plan.Duration
+                                                      Duration = if review.IsSome then 4. else plan.Duration
                                                       Links = plan.Links
                                                       GrippersMeasured = true
                                                       SurfaceAudit = None
+                                                      IllustratedPose = None
+                                                      Depth = depth
                                                       CorrectedLinks = [] }
+                                            PreviewPosition = 0.
+                                            PreviewPlaying = review.IsSome
+                                            PreviewStarted = Stopwatch.GetTimestamp()
+                                            PreviewCompleted = false
+                                            ShowVisualization = review.IsSome || model.Workspace.ShowVisualization
                                             ShowSimulation = true } },
                                 []
+                elif
+                    stage = "stereo_started"
+                    && token = model.Operator.Token
+                    && model.Operator.Request = Some(root.GetProperty("request_id").GetGuid())
+                then
+                    { model with
+                        Operator =
+                            { model.Operator with
+                                Request = None
+                                Intent = None
+                                Notice = "Moving to Table ready · one-time stereo override" } },
+                    []
                 elif stage = "pose_complete" && token = model.Operator.Token then
                     { model with
                         Operator =
@@ -433,6 +685,12 @@ module OperatorControls =
                     []
                 elif token <> model.Operator.Token then
                     model, []
+                elif
+                    stage = "failed"
+                    && (root.TryGetProperty "request_id" |> fst)
+                    && model.Operator.Request <> Some(root.GetProperty("request_id").GetGuid())
+                then
+                    model, []
                 elif stage = "failed" then
                     let model =
                         match root.TryGetProperty "diagnostics" with
@@ -442,6 +700,32 @@ module OperatorControls =
                                     { model.Workspace with
                                         TaskDiagnostics =
                                             entries.EnumerateArray() |> Seq.map _.GetRawText() |> Seq.toList } }
+                        | _ -> model
+
+                    let model =
+                        match root.TryGetProperty "request_id" with
+                        | true, id ->
+                            let visualization = rejectedVisualization (id.GetGuid()) root model
+
+                            let illustrate =
+                                match visualization with
+                                | VisualizationReady view -> view.IllustratedPose.IsSome
+                                | _ -> false
+
+                            { model with
+                                Workspace =
+                                    { model.Workspace with
+                                        Visualization = visualization
+                                        Preparation =
+                                            { model.Workspace.Preparation with
+                                                Plan = None }
+                                        Preview = None
+                                        PreviewPosition = 0.
+                                        PreviewPlaying = illustrate
+                                        PreviewCompleted = false
+                                        PreviewStarted = Stopwatch.GetTimestamp()
+                                        ShowVisualization = illustrate || model.Workspace.ShowVisualization
+                                        ShowSimulation = true } }
                         | _ -> model
 
                     fail (text "reason") model
@@ -457,7 +741,11 @@ module OperatorControls =
                     let mode = if text "mode" = "wheels" then WheelsMode else ArmsMode
                     let initialized = root.GetProperty("grippers_initialized").GetBoolean()
 
-                    if mode = WheelsMode then
+                    if
+                        mode = WheelsMode
+                        || (text "mode" = "lift" && model.Operator.Intent = Some AdjustTableHeight)
+                    then
+                        let lift = text "mode" = "lift"
                         let b = root.GetProperty "binding"
 
                         let str name =
@@ -475,11 +763,22 @@ module OperatorControls =
                         { model with
                             Operator =
                                 { model.Operator with
-                                    Stage = OperatorWaitingNeutral binding
+                                    Stage =
+                                        (if lift then
+                                             OperatorAdjustingHeight binding
+                                         else
+                                             OperatorWaitingNeutral binding)
                                     Intent = None
                                     GrippersInitialized = initialized
-                                    Notice = "Release keys to enable driving." } },
-                        [ PrepareOperatorBase binding ]
+                                    Notice =
+                                        (if lift then
+                                             "Parking for height adjustment…"
+                                         else
+                                             "Release keys to enable driving.") } },
+                        [ (if lift then
+                               PrepareLiftBase binding
+                           else
+                               PrepareOperatorBase binding) ]
                     else
                         performIntent
                             { model with
@@ -566,7 +865,7 @@ module OperatorControls =
                         Notice = "Holding · select a mode to reactivate" } },
             []
         | ControlStopObserved(WindowDeactivated | TextEntryFocused),
-          (OperatorReady WheelsMode | OperatorWaitingNeutral _) ->
+          (OperatorReady WheelsMode | OperatorWaitingNeutral _ | OperatorAdjustingHeight _) ->
             { model with
                 Operator =
                     { model.Operator with
@@ -581,6 +880,52 @@ module OperatorControls =
             | _ -> model, []
         | _, OperatorAwaitSupport _ when model.Workspace.RobotReady ->
             fail "Reconnect the updated app and adapter for Arms / Wheels support." model
+        | _, OperatorAdjustingHeight _ when
+            not model.PosePanel.IsOpen
+            || not (model.PosePanel.Expanded.Contains "CenterLift")
+            ->
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorInactive
+                        Token = None
+                        Request = None
+                        Notice = "Height adjustment stopped." } },
+            [ FreezeTaskTransports ]
+        | _, OperatorAdjustingHeight binding when model.Operator.Request.IsNone ->
+            match model.Runtime.Robot |> Option.bind _.Lift with
+            | Some lift when
+                lift.LastRaise = Some binding.Token
+                && lift.Token.IsNone
+                && not lift.Moving
+                && lift.Percent.IsSome
+                ->
+                let id = Guid.NewGuid()
+
+                { model with
+                    Operator =
+                        { model.Operator with
+                            Request = Some id
+                            Notice = "Lift stopped · checking fresh depth…" }
+                    Workspace =
+                        { model.Workspace with
+                            Visualization = NoVisualization
+                            Preparation = Preparation.empty
+                            Preview = None
+                            PreviewPlaying = false } },
+                [ command
+                      "lift_check"
+                      {| operator_token = binding.Token
+                         request_id = id
+                         frame = lift.Frame |} ]
+            | Some lift when lift.IdleEnd = Some binding.Token ->
+                fail
+                    (model.Runtime.Robot
+                     |> Option.map _.Reason
+                     |> Option.defaultValue "Lift hold ended. Prepare again.")
+                    model
+            | _ when model.Runtime.Error.IsSome -> fail model.Runtime.Error.Value model
+            | _ -> model, []
         | _, OperatorWaitingNeutral binding ->
             match model.Runtime.Robot, model.Arms.Telemetry with
             | Some robot, Some arm when robot.Armed && arm.Phase = OperatorWheelHold && binding.ArmEpoch = arm.Epoch ->

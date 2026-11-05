@@ -445,8 +445,22 @@ async def serve(args):
         for capture in captures:
             if capture.snapshot()[0]["status"] in ("opening", "fault"):
                 capture.stop()
+        depth_server = None
+        prefix = os.environ.get("AXOL_CONTROLLER_INTERLOCK")
+        if native_captures and prefix:
+            from pose_depth import start_camera_service, socket_path
+            try:
+                depth_server = await start_camera_service(prefix, native_captures)
+            except OSError as error:
+                print("Set pose depth unavailable: " + str(error), file=sys.stderr)
         print(f"VIDEO_READY port={args.port}", flush=True)
-        await stop.wait()
+        try:
+            await stop.wait()
+        finally:
+            if depth_server is not None:
+                depth_server.close()
+                await depth_server.wait_closed()
+                Path(socket_path(prefix)).unlink(missing_ok=True)
         for capture in captures + native_captures:
             capture.stop()
 

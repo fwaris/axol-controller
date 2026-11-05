@@ -423,7 +423,8 @@ class ArmController:
             # Preserve the triggering targets before Stop replaces them with hold.
             # A diagnostic receipt grants no authority and survives operator-token revocation.
             self.policy_delivery = dict(kind="task_motion_diagnostics",generation=state.generation,
-                epoch=self.state.epoch,plan_id=pose_plan["id"],diagnostics=list(self.tasks.trace)[-24:])
+                epoch=self.state.epoch,plan_id=pose_plan["id"],request_id=pose_plan.get('operator_request_id'),
+                reason=reason,diagnostics=list(self.tasks.trace)[-24:])
 
     async def enable(self, policy=False, notify=True):
         try:

@@ -82,6 +82,29 @@ type private WheelStopRequest =
     | ExplicitWheelStop
     | DrivingInputSuspended
 
+module internal LiftDiagnostics =
+    let private fileGate = obj ()
+
+    let append wheelLog (robot: RobotStatus) (attempt: LiftAttempt) =
+        lock fileGate (fun () ->
+            let directory = FileInfo(wheelLog).DirectoryName |> Option.ofObj |> Option.get
+            Directory.CreateDirectory directory |> ignore
+            let file = Path.Combine(directory, "lift-history.jsonl")
+            let info = FileInfo file
+
+            if info.Exists && info.Length >= 65536L then
+                File.Move(file, file + ".1", true)
+
+            let line =
+                System.Text.Json.JsonSerializer.Serialize
+                    {| at = DateTimeOffset.UtcNow
+                       simulation = robot.Simulation
+                       session = robot.Generation
+                       token = attempt.Token
+                       summary = attempt.Summary |}
+
+            File.AppendAllText(file, line + Environment.NewLine))
+
 /// Owns a bounded input sender and one correlated acknowledgement reader.
 type ControllerRuntime(?diagnosticPath: string) =
     let gate = obj ()
@@ -135,6 +158,10 @@ type ControllerRuntime(?diagnosticPath: string) =
     let mutable navigation = NoNavigation
     let mutable operatorSupported = false
     let mutable operatorHold: HeldPoseBinding option = None
+    let mutable liftMode: HeldPoseBinding option = None
+    let mutable pendingLift = false
+    let mutable liftInput: (Guid * InputSnapshot) option = None
+    let mutable liftKeySent = false
     let mutable pendingOperator: HeldPoseBinding option = None
     let mutable operatorNeutral = false
     let mutable positioning: PositioningBinding option = None
@@ -160,6 +187,7 @@ type ControllerRuntime(?diagnosticPath: string) =
                 let revoke =
                     request = ExplicitWheelStop
                     || pendingArm
+                    || liftMode.IsSome
                     || not locallyStopped
                     || navigation <> NoNavigation
                     || positioning.IsSome
@@ -172,6 +200,10 @@ type ControllerRuntime(?diagnosticPath: string) =
                 pendingOperator <- None
                 operatorNeutral <- false
                 pendingPositioning <- None
+                liftMode <- None
+                liftInput <- None
+                liftKeySent <- false
+                pendingLift <- false
                 pendingStop <- pendingStop || revoke
                 pendingArm <- false
                 locallyStopped <- true
@@ -316,6 +348,7 @@ type ControllerRuntime(?diagnosticPath: string) =
                 let receiveReplies =
                     task {
                         let mutable currentRequest = None
+                        let mutable loggedLift: Guid option = None
 
                         try
                             while not receiveCancellation.IsCancellationRequested do
@@ -350,6 +383,18 @@ type ControllerRuntime(?diagnosticPath: string) =
 
                                 let observedAt = Stopwatch.GetTimestamp()
                                 recordTiming (ReceivedReply(observedAt, reply))
+
+                                match diagnosticPath, reply.Status.Lift |> Option.bind _.LastAttempt with
+                                | Some path, Some attempt when loggedLift <> Some attempt.Token ->
+                                    loggedLift <- Some attempt.Token
+
+                                    Task.Run(fun () ->
+                                        try
+                                            LiftDiagnostics.append path reply.Status attempt
+                                        with _ ->
+                                            ())
+                                    |> ignore
+                                | _ -> ()
 
                                 let observedTime =
                                     reply.ServerTime
@@ -443,6 +488,31 @@ type ControllerRuntime(?diagnosticPath: string) =
                                     pendingPositioning <- None
                                     locallyStopped <- true
                                     ControlCommand.Stop
+                                elif pendingLift && liftMode.IsSome then
+                                    pendingLift <- false
+                                    ControlCommand.LiftPrepare liftMode.Value
+                                elif liftMode.IsSome then
+                                    let binding = liftMode.Value
+
+                                    match server.Lift with
+                                    | Some lift when lift.Token = Some binding.Token ->
+                                        match liftInput with
+                                        | Some(token, sample) when
+                                            token = binding.Token
+                                            && sample.CanDrive
+                                            && InputSnapshot.isFresh (Stopwatch.GetTimestamp()) sample
+                                            ->
+                                            liftKeySent <- sample.Keys.Contains DriveKey.Deadman
+                                            ControlCommand.LiftSample(binding, sample)
+                                        | _ when liftKeySent || lift.Moving ->
+                                            liftMode <- None
+                                            ControlCommand.Stop
+                                        | _ ->
+                                            // A parked, idle column can wait. Status cannot renew its remote deadline.
+                                            ControlCommand.Status
+                                    | _ ->
+                                        liftMode <- None
+                                        ControlCommand.Status
                                 elif pendingOperator.IsSome then
                                     let binding = pendingOperator.Value
                                     pendingOperator <- None
@@ -527,6 +597,15 @@ type ControllerRuntime(?diagnosticPath: string) =
                                     observations
 
                             Protocol.encodeTimedSample deadline status sequence value
+                        | ControlCommand.LiftSample(binding, value) ->
+                            let deadline =
+                                WheelInputClock.deadline
+                                    remoteTimeout
+                                    (Stopwatch.GetTimestamp())
+                                    value.CapturedAt
+                                    observations
+
+                            Protocol.encodeTimedLiftSample deadline status sequence binding value
                         | ControlCommand.OperatorSample(binding, value) ->
                             let deadline =
                                 WheelInputClock.deadline
@@ -550,6 +629,7 @@ type ControllerRuntime(?diagnosticPath: string) =
                     let timeout =
                         match command with
                         | ControlCommand.Arm
+                        | ControlCommand.LiftPrepare _
                         | ControlCommand.OperatorPrepare _
                         | ControlCommand.OperatorArm _
                         | ControlCommand.NavigationPrepare _
@@ -621,6 +701,10 @@ type ControllerRuntime(?diagnosticPath: string) =
                         positioning <- None
                         operatorHold <- None
                         pendingOperator <- None
+                        liftMode <- None
+                        liftInput <- None
+                        liftKeySent <- false
+                        pendingLift <- false
                         operatorNeutral <- false
                         pendingPositioning <- None
 
@@ -676,6 +760,31 @@ type ControllerRuntime(?diagnosticPath: string) =
                 else
                     Error "Release all keys and focus the controller before arming."
             | _ -> Error "Connect to a fault-free, disarmed robot first.")
+
+    member _.SubmitLiftInput(value: (Guid * InputSnapshot) option) =
+        let lostContext =
+            lock gate (fun () ->
+                let previous = liftInput
+                liftInput <- value
+
+                match liftMode, previous, value with
+                | Some binding, Some(token, _), None -> token = binding.Token
+                | _ -> false)
+
+        if lostContext then
+            stopWith DrivingInputSuspended
+
+    member _.PrepareLift(binding: HeldPoseBinding) =
+        lock gate (fun () ->
+            match snapshot.Connection, snapshot.Robot with
+            | ConnectionState.Connected, Some robot when
+                not pendingStop && not robot.Armed && robot.Fault.IsNone && robot.Lift.IsSome
+                ->
+                liftMode <- Some binding
+                liftKeySent <- false
+                pendingLift <- true
+                Ok()
+            | _ -> Error "Connect the matching lift adapter and park first.")
 
     member _.PrepareOperator(binding: HeldPoseBinding) =
         lock gate (fun () ->
