@@ -149,12 +149,13 @@ module TaskState =
           Latency = []
           Returning = returning
           ReturnName = name
-          Accepted = false }
+          Accepted = false
+          PlanningRejections = 0 }
 
     let private beginTask previewFirst ids (model: Model) =
         match ids, model.Arms.Telemetry, TaskTableMode.workspace model.Workspace.TableMode model.Policy with
         | _ :: _, _, _ when model.Workspace.TipHeightEnabled && not model.Workspace.TipHeightSupported ->
-            fail "Reconnect the matching adapter for gripper surface clearance support." model
+            fail "Reconnect the matching adapter for scene height clearance support." model
         | _ :: _, _, _ when TaskWorkspace.minimumTipHeight model.Workspace model.Policy |> Result.isError ->
             fail "Enter a valid tabletop estimate in Setup." model
         | _ :: _, _, _ when model.Workspace.TableMode = ModelLed && not model.Workspace.ModelLedSupported ->
@@ -227,7 +228,7 @@ module TaskState =
                      task = card.Instruction
                      max_seconds = card.LimitSeconds
                      minimum_tip_height = run.MinimumTipHeight
-                     tip_height_version = 2
+                     tip_height_version = Axol.Motion.SurfacePolicy.Version
                      gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
                      gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId
                      table_mode = TaskTableMode.wire run.TableMode
@@ -240,6 +241,7 @@ module TaskState =
                        else
                            "")
                      continuity_version = (if run.Stitching then Some 1 else None)
+                     desktop_plan_version = (if OperatorPolicy.armsReady model then Some 1 else None)
                      task_execution_policy = "bounded_prefix_v1"
                      joint_target_policy = TaskWorkspace.JointTargetPolicy
                      operator_token = model.Operator.Token |> Option.map string |> Option.defaultValue ""
@@ -268,10 +270,13 @@ module TaskState =
 
     let private observe (run: TaskRun) (model: Model) =
         let model =
-            { model with
-                Workspace =
-                    { model.Workspace with
-                        Notice = "Capturing fresh views for the next inference." } }
+            match run.Pipeline with
+            | RetryPredictionAt _ -> model
+            | _ ->
+                { model with
+                    Workspace =
+                        { model.Workspace with
+                            Notice = "Capturing fresh views for the next inference." } }
 
         let id = Guid.NewGuid()
         updateRun { run with Pipeline = CapturingTask id } model, [ CaptureTaskObservation(run.Id, id) ]
@@ -353,7 +358,7 @@ module TaskState =
                      max_seconds = 120
                      mode = "continuous"
                      minimum_tip_height = run.MinimumTipHeight
-                     tip_height_version = 2
+                     tip_height_version = Axol.Motion.SurfacePolicy.Version
                      gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
                      gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId
                      target = ArmPose.values pose.Pose
@@ -539,6 +544,16 @@ module TaskState =
                                     && (match value.TryGetProperty "pose_retraction_version" with
                                         | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
                                         | _ -> false)
+                                SplayedTableReadySupported =
+                                    supported
+                                    && (match value.TryGetProperty "splayed_table_ready_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
+                                ElbowSplaySupported =
+                                    supported
+                                    && (match value.TryGetProperty "elbow_splay_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
                                 RecoverySupported =
                                     supported
                                     && (match value.TryGetProperty "surface_recovery_version" with
@@ -566,7 +581,9 @@ module TaskState =
                                 TipHeightSupported =
                                     supported
                                     && (match value.TryGetProperty "tip_height_version" with
-                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 2
+                                        | true, v ->
+                                            v.ValueKind = JsonValueKind.Number
+                                            && v.GetInt32() = Axol.Motion.SurfacePolicy.Version
                                         | _ -> false)
                                     && (match
                                             value.TryGetProperty "gripper_surface_margin",
@@ -593,7 +610,13 @@ module TaskState =
                 | SupportUnchecked, Some arm when Stopwatch.GetElapsedTime(arm.CapturedAt).TotalMilliseconds < 500. ->
                     PreparationState.update CheckPreparationSupport next
                 | _ -> next, []
-            | Some run when text "run_id" value = string run.Id ->
+            | Some current when text "run_id" value = string current.Id ->
+                let run =
+                    if text "kind" value = "task_planned" then
+                        { current with PlanningRejections = 0 }
+                    else
+                        current
+
                 match text "kind" value with
                 | "task_begun" when run.Returning -> updateRun { run with Accepted = true } model, []
                 | "task_begun" -> observe { run with Accepted = true } model
@@ -691,7 +714,10 @@ module TaskState =
                     then
                         fail "Continuous trajectory environment or model changed." model
                     else
-                        let pending = fst (raw.TryGetProperty "start_at")
+                        let pending =
+                            match raw.TryGetProperty "start_at" with
+                            | true, value -> value.ValueKind = JsonValueKind.Number
+                            | _ -> false
 
                         let next =
                             if pending then
@@ -1080,7 +1106,7 @@ module TaskState =
         | StartTaskFlow when not (active model) ->
             beginTask false (work.Cards |> List.filter (fun c -> c.Status = PendingTask) |> List.map _.Id) model
         | VisualizeTask _ when work.TipHeightEnabled && not work.TipHeightSupported ->
-            visualizationFailure "Reconnect the matching adapter for gripper surface clearance support." model
+            visualizationFailure "Reconnect the matching adapter for scene height clearance support." model
         | VisualizeTask _ when (TaskWorkspace.minimumTipHeight work model.Policy |> Result.isError) ->
             visualizationFailure "Enter a valid tabletop estimate in Setup before Preview." model
         | VisualizeTask id when not (active model) && work.Run.IsNone ->
@@ -1199,6 +1225,12 @@ module TaskState =
                 model
         | TaskCompletionModeChanged mode when work.Run.IsNone -> save { work with CompletionMode = mode } model
         | TaskCompletionModeChanged _ -> model, []
+        | DiagnosticVerbosityChanged level when level <> work.DiagnosticVerbosity ->
+            save
+                { work with
+                    DiagnosticVerbosity = level }
+                model
+        | DiagnosticVerbosityChanged _ -> model, []
         | VerifierUrlChanged value when not (active model) ->
             save
                 { work with
@@ -1265,7 +1297,41 @@ module TaskState =
                 (result
                  |> Result.map (fun cameras -> cameras, PolicyClient.cameraMetadata cameras))
                 model
-        | TaskInferenceReady(runId, observationId, seconds, result) ->
+        | DesktopTaskSubmissionFinished(runId, observationId, Error error) ->
+            match work.Run with
+            | Some run when active model && run.Id = runId ->
+                match run.Pipeline with
+                | SubmittingPrediction id when id = observationId ->
+                    let count =
+                        if
+                            run.Motion = NoTaskMotion
+                            && error.StartsWith("Desktop task planning failed.", StringComparison.Ordinal)
+                        then
+                            run.PlanningRejections + 1
+                        else
+                            0
+
+                    if count >= 3 then
+                        fail ("No movement route accepted after three planning attempts. " + error) model
+                    else
+                        let next =
+                            updateRun
+                                { run with
+                                    PlanningRejections = count
+                                    Pipeline = RetryPredictionAt(later 1.) }
+                                model
+
+                        { next with
+                            Workspace =
+                                { next.Workspace with
+                                    Notice = "Waiting for a valid continuation: " + error } },
+                        []
+                | ValidatingTask id when id = observationId -> fail error model
+                | _ -> model, []
+            | _ -> model, []
+        | DesktopTaskSubmissionFinished(_, _, Ok()) -> model, []
+        | TaskInferenceReady(runId, observationId, seconds, result)
+        | DesktopTaskInferenceReady(runId, observationId, seconds, result) ->
             match work.Run with
             | Some run when active model && run.Id = runId ->
                 match run.Pipeline with
@@ -1314,14 +1380,18 @@ module TaskState =
                                          ValidatingTask id)
                                 Latency = samples }
                             model,
-                        [ command
-                              run.Id
-                              "task_predict"
-                              {| run_id = string run.Id
-                                 observation_id = string id
-                                 actions = actions
-                                 latency_budget = budget
-                                 inference_seconds = seconds |} ]
+                        [ match message with
+                          | DesktopTaskInferenceReady _ ->
+                              SubmitDesktopTask(run.Id, id, run.Generation, actions, budget, seconds)
+                          | _ ->
+                              command
+                                  run.Id
+                                  "task_predict"
+                                  {| run_id = string run.Id
+                                     observation_id = string id
+                                     actions = actions
+                                     latency_budget = budget
+                                     inference_seconds = seconds |} ]
                 | _ -> model, []
             | _ -> model, []
         | TaskVerificationReady(runId, request, stationary, seconds, result) ->
@@ -1570,7 +1640,7 @@ module TaskState =
                         | RetryPredictionAt at -> timestamp >= at
                         | _ -> false)
                 then
-                    let changed, effects = observe { run with Pipeline = PipelineIdle } model
+                    let changed, effects = observe run model
                     changed, previewEffects @ pulses @ effects
                 elif
                     not run.Returning
@@ -1949,10 +2019,36 @@ module TaskEffects =
                     ()
                     (fun (_, result) -> Work(VisualizationPredicted(id, result)))
             | InferTask(run, observation, endpoint, instruction, state, cameras) ->
+                use observed = JsonDocument.Parse state
+
+                let desktop =
+                    match observed.RootElement.TryGetProperty "desktop_plan_version" with
+                    | true, value -> value.GetInt32() = 1
+                    | _ -> false
+
                 Cmd.OfTask.perform
                     (fun () -> services.Predict(run, endpoint, instruction, state, cameras))
                     ()
-                    (fun (seconds, result) -> Work(TaskInferenceReady(run, observation, seconds, result)))
+                    (fun (seconds, result) ->
+                        if desktop then
+                            Work(DesktopTaskInferenceReady(run, observation, seconds, result))
+                        else
+                            Work(TaskInferenceReady(run, observation, seconds, result)))
+            | SubmitDesktopTask(run, observation, generation, actions, latency, inferenceSeconds) ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        services.PlanTask(
+                            run,
+                            observation,
+                            generation,
+                            next.Simulation,
+                            arms.TaskAccessAsync,
+                            actions,
+                            latency,
+                            inferenceSeconds
+                        ))
+                    ()
+                    (fun result -> Work(DesktopTaskSubmissionFinished(run, observation, result)))
             | VerifyTask(run, request, stationary, endpoint, name, condition) ->
                 Cmd.OfTask.perform
                     (fun () -> services.Verify(run, video.PolicyAccess, next.Simulation, endpoint, name, condition))

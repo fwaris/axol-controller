@@ -113,10 +113,10 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
             self.interlock.publish_snapshot(".camera-"+slot,dict(live=True,seen=self.now,source_id=slot,
                 history=[dict(sequence=1,seen=self.now)],policy_history=[dict(sequence=1,seen=self.now,published=self.now)]))
             self.cameras.append(dict(slot=slot,source_id=slot,sequence=1))
-    async def send(self,kind,**extra):
+    async def send(self,kind,*,can_move=True,age_ms=0,**extra):
         self.sequence+=1
         return await self.controller.handle(dict(version=1,generation=self.controller.state.generation,
-            epoch=self.controller.state.epoch,sequence=self.sequence,kind=kind,can_move=True,age_ms=0,**extra))
+            epoch=self.controller.state.epoch,sequence=self.sequence,kind=kind,can_move=can_move,age_ms=age_ms,**extra))
     async def begin(self,mode="reviewed",preview_first=False):
         reply=await self.send("task_begin",run_id=self.run,source_epoch=self.controller.state.epoch,
             workspace=TABLE,mode=mode,preview_first=preview_first,max_seconds=120,task="Move left hand")
@@ -233,6 +233,35 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.controller.tasks.run)
         self.assertEqual("task_failed",reply["policy"]["kind"])
         self.assertEqual(self.run,reply["policy"]["run_id"])
+
+    async def test_task_pulse_uses_the_independent_lease_without_renewing_it(self):
+        remote = self.controller.remote_authority
+        remote.required = True
+        remote.connected = True
+        deadline = self.now + .5
+        reply = await self.send(
+            "task_begin", run_id=self.run, source_epoch=self.controller.state.epoch,
+            workspace=TABLE, mode="reviewed", authority_id=str(uuid.uuid4()),
+            authority_epoch=self.controller.state.epoch, authority_deadline=deadline)
+        self.assertTrue(reply["ok"], reply["error"])
+        last_authority = self.controller.state.last_authority
+        self.now += .15
+        self.refresh()
+        await self.controller.read_state()
+        # The legacy control socket stamps snapshots older than 100 ms as false.
+        reply = await self.send("task_pulse", run_id=self.run, age_ms=150., can_move=False)
+        self.assertTrue(reply["ok"], reply["error"])
+        self.assertEqual(deadline, remote.lease.deadline)
+        self.assertEqual(last_authority, self.controller.state.last_authority)
+
+        self.now = deadline
+        self.refresh()
+        await self.controller.read_state()
+        reply = await self.send("task_pulse", run_id=self.run)
+        self.assertFalse(reply["ok"])
+        self.assertIn("500 ms", reply["error"])
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertEqual("holding", self.controller.state.phase)
 
     async def test_model_led_begin_without_measurements_never_skips_review(self):
         reply=await self.send('task_begin',run_id=self.run,source_epoch=self.controller.state.epoch,
@@ -531,10 +560,19 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.send("task_return",run_id=self.run,source_epoch=self.controller.state.epoch,workspace=TABLE,
             target=target.tolist(),simulation=True,model_id=self.backend.model.id)
         await self.controller.operation
+        plan_id=self.controller.state.plan['id']
         self.backend.q[1]+=.1
         await self.controller.read_state();await self.controller.tick()
         self.assertIsNone(self.controller.tasks.run)
         self.assertEqual("holding",self.controller.state.phase)
+        name=self.backend.model.names[1]
+        self.assertIn(name,self.controller.state.reason)
+        trace=self.controller.tasks.trace[-2]
+        self.assertEqual('joint_tracking_failure',trace['kind'])
+        self.assertEqual(plan_id,trace['plan_id'])
+        self.assertEqual(name,trace['joint'])
+        self.assertAlmostEqual(math.degrees(.1),trace['error_deg'])
+        self.assertGreaterEqual(trace['feedback_age_ms'],0.)
 
 
     async def test_continuous_first_preview_does_not_move_until_exact_execute(self):

@@ -8,8 +8,10 @@ open System.Threading
 /// Metadata may only be used for the exact Table ready destination.
 module PoseRetraction =
     let checkPath (model: MotionModel) (action: JsonElement) (metadata: JsonElement) (path: float list list) token =
+        let destination = MotionJson.text (action.GetProperty "kind") |> DefaultPose.parse
+
         if
-            MotionJson.text (action.GetProperty "kind") <> "preparation_default_table"
+            not (destination |> Option.exists DefaultPose.isTable)
             || MotionJson.text (action.GetProperty "pose_retraction_policy")
                <> SurfaceRecovery.retractionPolicy
             || MotionJson.text (metadata.GetProperty "policy")
@@ -32,7 +34,10 @@ module PoseRetraction =
         SurfaceClearance.checkPath model (List.skip (count - 1) path) token
 
         if
-            List.map2 (fun a b -> abs (a - b)) (List.last path) model.TrainingReady
+            List.map2
+                (fun a b -> abs (a - b))
+                (List.last path)
+                (DefaultPose.targetForAction model action destination.Value)
             |> List.exists (fun d -> d > 1e-10)
         then
-            invalidOp "Lift-first retraction must finish at the exact recorded Table ready pose"
+            invalidOp "Lift-first retraction must finish at the calibrated Table ready pose"

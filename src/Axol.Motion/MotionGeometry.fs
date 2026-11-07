@@ -227,29 +227,14 @@ module MotionGeometry =
 
                 checkDepth model (MotionModel.frames model a) travel
 
-    /// Uses the library's capsule distance kernel on the SDK's imported policy.
-    /// Finite measured boundary positions can be inspected without authorizing
-    /// them as commands; command limit validation is explicit below.
+    /// Applies every enabled pair in the imported SDK collision policy.
     let collisionAtFrames (model: MotionModel) (frames: Map<string, Pose>) =
-        let shapes =
-            model.Shapes
-            |> List.map (fun shape -> Model.transformShape frames[shape.Link] shape.Shape)
-            |> List.toArray
-
-        let labels = model.ShapeNames |> List.toArray
-
-        for rule in model.PairRules do
-            let separation = Collision.distance shapes[rule.First] shapes[rule.Second]
-
+        for struct (first, second, separation, minimum) in MotionModel.collisionCandidates model frames do
             if not (Double.IsFinite separation) then
                 invalidOp "Non-finite collision distance"
 
-            if separation < rule.MinimumDistance then
-                raise (
-                    MotionGeometryRejected(
-                        SdkClearance(labels[rule.First], labels[rule.Second], separation, rule.MinimumDistance)
-                    )
-                )
+            if separation < minimum then
+                raise (MotionGeometryRejected(SdkClearance(first, second, separation, minimum)))
 
     let checkFrames
         (model: MotionModel)
@@ -275,13 +260,28 @@ module MotionGeometry =
                   B = links[index + 10]
                   Radius = 0. })
 
+        let minimumCrossArm = 0.1
+
+        let segmentBounds (segments: Capsule array) =
+            if CollisionBounds.enabled then
+                segments
+                |> Array.map (fun segment -> CollisionBounds.segment segment.A segment.B)
+            else
+                [||]
+
+        let leftBounds = segmentBounds leftSegments
+        let rightBounds = segmentBounds rightSegments
         let mutable cross = Double.PositiveInfinity
 
         for left in 0..7 do
             for right in 0..7 do
-                cross <- min cross (Collision.distance leftSegments[left] rightSegments[right])
+                if
+                    not CollisionBounds.enabled
+                    || not (CollisionBounds.separated leftBounds[left] rightBounds[right] minimumCrossArm)
+                then
+                    cross <- min cross (Collision.distance leftSegments[left] rightSegments[right])
 
-        if cross < 0.1 then
+        if cross < minimumCrossArm then
             raise (MotionGeometryRejected(CrossArmClearance cross))
 
         let boxes =

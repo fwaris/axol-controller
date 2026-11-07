@@ -1,5 +1,5 @@
 """Deterministic transport/executor tests; no physical motor drivers."""
-import asyncio,copy,sys,unittest,uuid
+import asyncio,copy,gzip,json,sys,unittest,uuid
 from dataclasses import replace
 from pathlib import Path
 import numpy as np
@@ -14,10 +14,13 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
     prepare=fixtures.OperatorTests.prepare
     refresh_task_cameras=fixtures.OperatorTests.refresh_task_cameras
 
-    async def begin(self):
+    async def begin(self, *, desktop=False, continuous=True):
         token=await self.prepare('arms',True);self.refresh_task_cameras();run=str(uuid.uuid4())
-        reply=await self.send('task_begin',run_id=run,source_epoch=self.c.state.epoch,mode='continuous',
-            execution_intent='continuous',continuity_version=1,task_execution_policy='bounded_prefix_v1',
+        reply=await self.send('task_begin',run_id=run,source_epoch=self.c.state.epoch,
+            mode='continuous' if continuous else 'reviewed',
+            execution_intent='continuous' if continuous else 'one_chunk',
+            continuity_version=1 if continuous else None, desktop_plan_version=1 if desktop else None,
+            task_execution_policy='bounded_prefix_v1',
             joint_target_policy='range_margin_10pct_v1',operator_token=token,table_mode='model_led',workspace=None,
             max_seconds=120,task='Move left hand')
         self.assertTrue(reply['ok'],reply['error']);return run
@@ -38,6 +41,86 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.now+=1/120;self.base.tick();await self.c.read_state();self.refresh_task_cameras()
             self.c.state=replace(self.c.state,last_authority=self.now);await self.c.tick()
             await asyncio.sleep(0)
+
+    async def submit_desktop(self, run, obs, change=None, before_upload=None):
+        from app_planner_fixture import numerical_plan
+
+        await self.c.planner_warmup
+        self.assertEqual(1, obs.get("desktop_plan_version"))
+        self.assertIsNotNone(self.c.desktop_profile)
+        rows = []
+        for i in range(1, 33):
+            q = obs["state"].copy()
+            q[6] += .0005 * i
+            rows.append(q)
+        hello = dict(version=1, token="simulation", generation=self.c.state.generation,
+                     run_id=run, observation_id=obs["id"], actions=rows, latency_budget=2.)
+        sent = []
+
+        class Socket:
+            async def send(self, value):
+                sent.append(json.loads(value))
+
+            async def recv(self):
+                if not sent:
+                    return json.dumps(hello)
+                context = sent[0]
+                assert context["ok"], context
+                plan = await asyncio.to_thread(numerical_plan, json.loads(context["request"]))
+                if change is not None:
+                    change(plan)
+                if before_upload is not None:
+                    await before_upload()
+                return gzip.compress(json.dumps(plan, allow_nan=False).encode())
+
+        await self.c.tasks.serve_desktop(Socket(), "simulation", lambda: True)
+        self.assertGreaterEqual(len(sent), 1)
+        return sent[-1]
+
+    async def test_desktop_submission_validates_and_hands_off_without_planning_callback(self):
+        run = await self.begin(desktop=True)
+        first = await self.capture(run)
+        self.assertTrue((await self.submit_desktop(run, first))["ok"])
+        await self.c.operation
+        self.assertEqual("moving", self.c.state.phase, list(self.c.tasks.trace))
+        parent = self.c.state.plan
+        await self.ticks(60)
+        observed = await self.capture(run)
+        self.assertTrue((await self.submit_desktop(run, observed))["ok"])
+        await self.c.operation
+        successor = self.c.tasks.pending
+        self.assertIsNotNone(successor, list(self.c.tasks.trace))
+        self.assertEqual(parent["id"], successor["task_trajectory"]["parent_plan_id"])
+        for entry in [x for x in self.c.tasks.trace if x["kind"] == "validated"]:
+            self.assertTrue(entry["stages"]["desktop_submission"])
+            self.assertEqual(0., entry["stages"]["app_roundtrip_seconds"])
+        await self.ticks(int((successor["start_at"] - self.now) * 120) + 2)
+        self.assertEqual(successor["id"], self.c.state.plan["id"])
+
+    async def test_desktop_one_chunk_uses_existing_validator_and_holds(self):
+        run = await self.begin(desktop=True, continuous=False)
+        observed = await self.capture(run)
+        self.assertTrue((await self.submit_desktop(run, observed))["ok"])
+        await self.c.operation
+        self.assertEqual("moving", self.c.state.phase, self.c.state.reason)
+        self.assertTrue(self.c.state.plan["fresh_after_hold"])
+        await self.ticks(int(self.c.state.plan["duration"] * 120) + 3)
+        self.assertEqual("holding", self.c.state.phase)
+
+    async def test_desktop_upload_rejects_tampered_samples_and_a_stopped_run(self):
+        run = await self.begin(desktop=True)
+        observed = await self.capture(run)
+        def tamper(plan):
+            plan["path"][1][0] += .25
+        self.assertTrue((await self.submit_desktop(run, observed, change=tamper))["ok"])
+        await self.c.operation
+        self.assertEqual("holding", self.c.state.phase)
+        self.assertTrue(any("integrity mismatch" in e.get("reason", "") for e in self.c.tasks.trace))
+        next_observation = await self.capture(run)
+        response = await self.submit_desktop(run, next_observation, before_upload=lambda: self.send("stop"))
+        self.assertFalse(response["ok"])
+        self.assertEqual("holding", self.c.state.phase)
+        self.assertIsNone(self.c.state.plan)
 
     async def test_latest_slot_replaces_unplanned_predictions_without_cancelling_validation(self):
         run=await self.begin();original=self.c.planning_session.request

@@ -1,7 +1,7 @@
 import asyncio
 from dataclasses import replace
 from pathlib import Path
-import sys,tempfile,unittest,uuid
+import sys,tempfile,unittest,uuid,json
 from unittest.mock import AsyncMock,patch
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -214,16 +214,16 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_height_floor_rejects_gripper_initialization_before_enabling(self):
         before=self.backend.q.copy();jaws=self.backend.grippers.copy()
         result=await self.send('task_operator_prepare',mode='arms',token=str(uuid.uuid4()),initialize_grippers=True,
-            minimum_tip_height=.9,tip_height_version=2,gripper_surface_margin=.010,gripper_surface_geometry=__import__("tip_height").GEOMETRY_ID)
-        self.assertFalse(result['ok']);self.assertIn('Gripper surface clearance',result['error'])
+            minimum_tip_height=.9,tip_height_version=__import__("tip_height").VERSION,gripper_surface_margin=.010,gripper_surface_geometry=__import__("tip_height").GEOMETRY_ID)
+        self.assertFalse(result['ok']);self.assertIn('Scene height clearance',result['error'])
         self.assertFalse(self.backend.enabled);self.assertFalse(self.c.policy_initialized)
         np.testing.assert_array_equal(before,self.backend.q);np.testing.assert_array_equal(jaws,self.backend.grippers)
 
     async def test_live_height_floor_violation_stops_without_sending_new_motion(self):
-        plan=await self.tracking_fixture();plan.update(minimum_tip_height=.9,tip_height_version=2,gripper_surface_margin=.010,gripper_surface_geometry=__import__("tip_height").GEOMETRY_ID)
+        plan=await self.tracking_fixture();plan.update(minimum_tip_height=.9,tip_height_version=__import__("tip_height").VERSION,gripper_surface_margin=.010,gripper_surface_geometry=__import__("tip_height").GEOMETRY_ID)
         self.backend.command=AsyncMock();before=self.backend.q.copy()
         await self.tick()
-        self.assertEqual('holding',self.c.state.phase);self.assertIn('Gripper surface clearance',self.c.state.reason)
+        self.assertEqual('holding',self.c.state.phase);self.assertIn('Scene height clearance',self.c.state.reason)
         self.assertIsNone(self.c.state.plan)
         np.testing.assert_array_equal(before,self.c.target)
         for call in self.backend.command.call_args_list:np.testing.assert_array_equal(before,call.args[0])
@@ -498,6 +498,12 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         self.backend.simulation=True
 
     async def test_one_use_review_moves_only_the_inspected_table_ready_trajectory(self):
+        await self.check_one_use_table_ready_review('table_ready', 'preparation_default_table')
+
+    async def test_one_use_review_moves_only_the_inspected_splayed_table_ready_trajectory(self):
+        await self.check_one_use_table_ready_review('table_ready_splayed', 'preparation_default_table_splayed')
+
+    async def check_one_use_table_ready_review(self, destination, profile):
         import base64
         from pose_obstacles import CELL, ORIGIN, SHAPE
         from preparation_geometry import default_pose_target
@@ -505,31 +511,52 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         await self.c.read_state()
         token=await self.prepare('arms')
         self.backend.simulation=False
+        from pose_depth import PoseExposureUnavailable
+        capture_attempt = 0
+
         async def capture(c,req,current,*,obstacles):
+            nonlocal capture_attempt
+            capture_attempt += 1
+            if capture_attempt == 2:
+                raise PoseExposureUnavailable('Arm feedback gap at head exposure')
             scene,seen,frame,joints=await self.depth_fixture(c,req,current,obstacles=obstacles)
             bits=np.zeros(SHAPE,dtype=bool);bits[:4,0,0]=True
             cell=tuple(np.floor((self.backend.model.tips(joints)[0]-ORIGIN)/CELL).astype(int))
             bits[cell]=True
             scene['occupied']=base64.b64encode(np.packbits(bits,bitorder='little')).decode()
             return scene,seen,frame,joints
-        request=dict(request_id=str(uuid.uuid4()),operator_token=token,destination='table_ready',
+        request=dict(request_id=str(uuid.uuid4()),operator_token=token,destination=destination,
                      table_mode='model_led',pose_depth_version=1,stereo_review_version=1)
-        with patch('pose_depth.record_pose',side_effect=capture):
+        request_plan = self.c.planning_session.request
+
+        async def slow_checked_route(message):
+            result = await request_plan(message)
+            if 'pose_depth_grid' not in message['action']:
+                self.now += 31.
+                self.base.tick()
+                await self.c.read_state()
+            return result
+
+        with patch('pose_depth.record_pose', side_effect=capture) as captures, \
+                patch.object(self.c.planning_session, 'request', side_effect=slow_checked_route):
             reply=await self.send('task_operator_stereo_review',**request)
             self.assertTrue(reply['ok'],reply['error'])
             await self.c.operation
+        self.assertEqual(3, captures.await_count)
         event=self.c.policy_delivery
         self.assertEqual('pose_preview',event['stage'],event.get('reason'))
         self.assertTrue(event['stereo_review']['held'])
         self.assertTrue(event['stereo_review']['cells'])
         self.assertIsNone(self.c.state.plan)
         review=self.c.operator.stereo_review
+        self.assertEqual(self.now, review['seen'])
         reviewed=review['plan']
         move=dict(request,kind='task_operator_stereo_move',request_id=str(uuid.uuid4()),
                   capture_id=request['request_id'],review_id=reviewed['id'],review_digest=reviewed['digest'],
                   age_ms=0,can_move=True)
         from test_tip_height import binding
-        for changed in [dict(destination='vr_ready'),dict(review_id=str(uuid.uuid4())),dict(review_digest='other'),
+        other_table = 'table_ready_splayed' if destination == 'table_ready' else 'table_ready'
+        for changed in [dict(destination=other_table),dict(destination='vr_ready'),dict(review_id=str(uuid.uuid4())),dict(review_digest='other'),
                         dict(capture_id=str(uuid.uuid4())),dict(operator_token='other'),dict(can_move=False),binding(.451)]:
             with self.subTest(changed=changed):
                 self.c.operator.stereo_review=review
@@ -543,14 +570,250 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):await self.c.operator.handle(move)
             self.assertIsNone(self.c.state.plan)
         self.c.operator.stereo_review=review
+        self.c.remote_authority.required=True
+        self.c.remote_authority.connected=True
+        move.update(epoch=self.c.state.epoch,authority_id=str(uuid.uuid4()),
+                    authority_epoch=self.c.state.epoch,authority_deadline=self.now+.5)
         await self.c.operator.handle(move)
         self.assertEqual('moving',self.c.state.phase)
         self.assertIs(self.c.state.plan,reviewed)
-        np.testing.assert_allclose(reviewed['path'][-1],default_pose_target('preparation_default_table'))
+        np.testing.assert_allclose(reviewed['path'][-1],default_pose_target(profile))
         with self.assertRaises(ValueError):await self.c.operator.handle(move)
-        self.c.stop('End simulated review test')
+
+        # Expire the remote lease with fresh local feedback and an on-time servo tick.
+        self.now+=.501
+        self.c.last_tick=self.now-.01
+        self.base.tick()
+        await self.c.read_state()
+        await self.c.tick()
+        self.assertEqual('holding',self.c.state.phase)
+        self.assertIsNone(self.c.state.plan)
+        first_receipt=self.c.policy_delivery
+        reply=await self.send('stop')
+        receipt=reply['policy']
+        self.assertIs(first_receipt,receipt)
+        self.assertEqual('task_motion_diagnostics',receipt['kind'])
+        self.assertEqual(move['request_id'],receipt['request_id'])
+        self.assertIn('Remote movement authority expired; 500 ms budget',receipt['reason'])
+        self.assertEqual('authority_deadline_missed',receipt['diagnostics'][-2]['kind'])
         self.backend.simulation=True
 
+    async def test_captured_low_elbows_require_review_raise_and_then_allow_a_guarded_task(self):
+        from test_raised_ready import sdk_fixture, plan_sdk, START
+        from test_tip_height import binding
+        from tip_height import check_path, height_floor
+
+        with tempfile.TemporaryDirectory() as folder:
+            model, bundle = sdk_fixture(folder)
+            self.backend.model = model
+            self.backend.q = START.copy()
+            await self.c.read_state()
+            token = await self.prepare('arms')
+            self.backend.simulation = False
+            request = dict(operator_token=token, destination='table_ready_splayed', table_mode='model_led',
+                           pose_depth_version=1, stereo_review_version=1, **binding(.570))
+            async def checked(message):
+                try:
+                    result = await asyncio.to_thread(plan_sdk, model, bundle, json.loads(json.dumps(message)))
+                    return dict(ok=True, plan=result)
+                except ValueError as error:
+                    return dict(ok=False, error=str(error))
+            with patch('pose_depth.record_pose', side_effect=self.depth_fixture), \
+                 patch.object(self.c.planning_session, 'request', side_effect=checked):
+                reply = await self.send('task_operator_preview', request_id=str(uuid.uuid4()), **request)
+                self.assertTrue(reply['ok'],reply['error'])
+                await self.c.operation
+                self.assertTrue(self.c.policy_delivery['height_override_available'])
+                self.assertIsNone(self.c.state.plan)
+                np.testing.assert_array_equal(self.backend.q,START)
+
+                # A task cannot initialize jaws or move from the low posture.
+                reply = await self.send('task_operator_prepare', mode='arms', token=str(uuid.uuid4()),
+                                        initialize_grippers=True, **binding(.570))
+                self.assertFalse(reply['ok'])
+                self.assertFalse(self.c.policy_initialized)
+                self.assertIsNone(self.c.operator.token)
+                token = await self.prepare('arms')
+                request['operator_token'] = token
+
+                capture = str(uuid.uuid4())
+                await self.send('task_operator_stereo_review', request_id=capture, reduced_margin=True, **request)
+                await self.c.operation
+                event = self.c.policy_delivery
+                self.assertEqual('pose_preview',event['stage'],event.get('reason'))
+                self.assertTrue(event['stereo_review']['raised_ready'])
+                review = self.c.operator.stereo_review
+                route = review['plan']
+                self.assertAlmostEqual(.570,height_floor(route))
+                self.assertIsNone(self.c.state.plan)
+                np.testing.assert_array_equal(self.backend.q,START)
+
+                move = dict(request, request_id=str(uuid.uuid4()), capture_id=capture,
+                            review_id=route['id'], review_digest=route['digest'], reduced_margin=True)
+                for changed in (binding(.569),dict(review_digest='other'),dict(operator_token='other')):
+                    self.c.operator.stereo_review = review
+                    with self.assertRaises(ValueError):
+                        await self.c.operator.handle(dict(move,kind='task_operator_stereo_move',**changed))
+                    self.assertIsNone(self.c.state.plan)
+                self.c.operator.stereo_review = review
+                jaws = self.backend.grippers.copy()
+                reply = await self.send('task_operator_stereo_move',**move)
+                self.assertTrue(reply['ok'],reply['error'])
+                self.assertEqual('moving',self.c.state.phase)
+                self.assertTrue(reply['policy']['raised_ready'])
+                self.assertIsNone(self.c.operator.stereo_review)
+                with self.assertRaises(ValueError):
+                    await self.c.operator.handle(dict(move,kind='task_operator_stereo_move'))
+
+                self.backend.simulation = True
+                for _ in range(int((route['duration']+.1)*100)):
+                    self.c.state = replace(self.c.state,last_authority=self.now+.01)
+                    await self.tick(.01)
+                self.assertEqual('holding',self.c.state.phase,self.c.state.reason)
+                self.assertIsNone(self.c.state.plan)
+                check_path(model,[self.c.state.measured],.570)
+                np.testing.assert_array_equal(self.backend.grippers,jaws)
+
+                # A fresh, explicitly requested task can move from measured clearance.
+                await self.begin_task_cycle()
+                self.assertEqual('moving',self.c.state.phase,self.c.state.reason)
+                self.c.stop('Fixture complete')
+
+    async def test_table_ready_margin_override_is_reviewed_once_above_the_tabletop(self):
+        from preparation_geometry import default_pose_target
+        from test_tip_height import binding
+        from tip_height import check_path, height_floor
+
+        goal = default_pose_target('preparation_default_table_splayed')
+        start = goal.copy()
+        start[0] -= .01
+        self.backend.q = start.copy()
+        await self.c.read_state()
+        token = await self.prepare('arms')
+        self.backend.simulation = False
+        request = dict(operator_token=token, destination='table_ready_splayed', table_mode='model_led',
+                       pose_depth_version=1, stereo_review_version=1, **binding(.524))
+
+        with patch('pose_depth.record_pose', side_effect=self.depth_fixture):
+            reply = await self.send('task_operator_preview', request_id=str(uuid.uuid4()), **request)
+            self.assertTrue(reply['ok'], reply['error'])
+            await self.c.operation
+            self.assertTrue(self.c.policy_delivery['height_override_available'])
+            self.assertIsNone(self.c.state.plan)
+
+            with self.assertRaisesRegex(ValueError, 'explicit Set pose review'):
+                await self.c.operator.handle(dict(request, kind='task_operator_pose',
+                                                  request_id=str(uuid.uuid4()), reduced_margin=True))
+            self.assertIsNone(self.c.state.plan)
+
+            unsafe = dict(request, **binding(.529))
+            reply = await self.send('task_operator_stereo_review', request_id=str(uuid.uuid4()), reduced_margin=True, **unsafe)
+            self.assertTrue(reply['ok'], reply['error'])
+            await self.c.operation
+            self.assertIn('both grippers at least 2 mm', self.c.policy_delivery['reason'])
+            self.assertIsNone(self.c.operator.stereo_review)
+
+            capture = str(uuid.uuid4())
+            reply = await self.send('task_operator_stereo_review', request_id=capture, reduced_margin=True, **request)
+            self.assertTrue(reply['ok'], reply['error'])
+            await self.c.operation
+        event = self.c.policy_delivery
+        self.assertEqual('pose_preview', event['stage'], event.get('reason'))
+        self.assertTrue(event['stereo_review']['reduced_margin'])
+        self.assertEqual([], event['stereo_review']['cells'])
+        self.assertIsNone(self.c.state.plan)
+        review = self.c.operator.stereo_review
+        plan = review['plan']
+        self.assertAlmostEqual(.516, height_floor(plan))
+        check_path(self.backend.model, plan['path'], .516)
+        from preparation_geometry import scene_default_pose_target
+        expected = scene_default_pose_target('preparation_default_table_splayed', self.backend.model,
+            dict(binding(.516), table_ready_goal_height=.524, operator_direct=True))
+        np.testing.assert_allclose(plan['path'][-1], expected)
+        check_path(self.backend.model, [expected], .524)
+
+        move = dict(request, request_id=str(uuid.uuid4()), capture_id=capture,
+                    review_id=plan['id'], review_digest=plan['digest'], reduced_margin=True)
+        for changed in (dict(reduced_margin=False), binding(.525)):
+            self.c.operator.stereo_review = review
+            with self.assertRaisesRegex(ValueError, 'Scene height or margin changed'):
+                await self.c.operator.handle(dict(move, kind='task_operator_stereo_move', **changed))
+            self.assertIsNone(self.c.state.plan)
+            self.assertIsNone(self.c.operator.stereo_review)
+
+        self.c.operator.stereo_review = review
+        result = await self.send('task_operator_stereo_move', **move)
+        self.assertTrue(result['ok'], result['error'])
+        self.assertIs(self.c.state.plan, plan)
+        self.assertIsNone(self.c.operator.stereo_review)
+        self.backend.simulation = True
+
+    async def test_depth_block_cannot_hide_existing_height_override_for_captured_table_ready(self):
+        import base64
+        from pose_obstacles import CELL, ORIGIN, SHAPE
+        from test_raised_ready import sdk_fixture, plan_sdk
+        from test_tip_height import binding
+        from tip_height import check_path, check_rows, height_floor
+        from pose_retraction import POLICY
+        fixture=Path(__file__).resolve().parents[2]/'tests/Axol.Motion.Tests/table-override-request.json'
+        start=np.asarray(json.loads(fixture.read_bytes())['start'])
+        with tempfile.TemporaryDirectory() as folder:
+            model,bundle=sdk_fixture(folder)
+            self.backend.model=model;self.backend.q=start.copy()
+            await self.c.read_state()
+            token=await self.prepare('arms')
+            self.backend.simulation=False
+            async def capture(c,req,current,*,obstacles):
+                scene,seen,frame,joints=await self.depth_fixture(c,req,current,obstacles=obstacles)
+                bits=np.zeros(SHAPE,dtype=bool);bits[:4,0,0]=True
+                cell=tuple(np.floor((model.tips(joints)[0]-ORIGIN)/CELL).astype(int))
+                bits[cell]=True
+                scene['occupied']=base64.b64encode(np.packbits(bits,bitorder='little')).decode()
+                return scene,seen,frame,joints
+            async def checked(request):
+                try:return dict(ok=True,plan=await asyncio.to_thread(plan_sdk,model,bundle,json.loads(json.dumps(request))))
+                except ValueError as error:return dict(ok=False,error=str(error))
+            request=dict(operator_token=token,destination='table_ready_splayed',table_mode='model_led',
+                         pose_depth_version=1,stereo_review_version=1,pose_retraction_policy=POLICY,**binding(.570))
+            with patch('pose_depth.record_pose',side_effect=capture), \
+                    patch.object(self.c.planning_session,'request',side_effect=checked):
+                await self.send('task_operator_preview',request_id=str(uuid.uuid4()),**request)
+                await self.c.operation
+                event=self.c.policy_delivery
+                self.assertIn('Depth return',event['reason'])
+                self.assertTrue(event['height_override_available'])
+                self.assertIsNone(self.c.state.plan)
+                np.testing.assert_array_equal(self.backend.q,start)
+                capture_id=str(uuid.uuid4())
+                await self.send('task_operator_stereo_review',request_id=capture_id,reduced_margin=True,**request)
+                await self.c.operation
+            event=self.c.policy_delivery
+            self.assertEqual('pose_preview',event['stage'],event.get('reason'))
+            self.assertTrue(event['stereo_review']['reduced_margin'])
+            self.assertTrue(event['stereo_review']['cells'])
+            review=self.c.operator.stereo_review;plan=review['plan']
+            self.assertNotIn('pose_retraction',plan)
+            self.assertNotIn('raised_ready_policy',plan)
+            self.assertAlmostEqual(.562,height_floor(plan))
+            check_path(model,plan['path'],.562)
+            check_rows(model,[plan['target']],.570)
+            # Reviewing or navigating grants no movement. The exact combined
+            # exception still requires its own explicit operator Start.
+            self.assertIsNone(self.c.state.plan)
+            jaws=self.backend.grippers.copy()
+            move=dict(request,request_id=str(uuid.uuid4()),capture_id=capture_id,
+                      review_id=plan['id'],review_digest=plan['digest'],reduced_margin=True)
+            await self.send('task_operator_stereo_move',**move)
+            self.assertIs(self.c.state.plan,plan)
+            self.assertIsNone(self.c.operator.stereo_review)
+            self.backend.simulation=True
+            for _ in range(int((plan['duration']+.2)*100)):
+                self.c.state=replace(self.c.state,last_authority=self.now+.01)
+                await self.tick(.01)
+            self.assertEqual('holding',self.c.state.phase,self.c.state.reason)
+            self.assertEqual('pose_complete',self.c.policy_delivery['stage'])
+            np.testing.assert_allclose(self.c.state.measured,plan['target'],atol=1e-5)
+            np.testing.assert_array_equal(jaws,self.backend.grippers)
     async def test_override_review_does_not_fall_back_on_non_stereo_rejection(self):
         self.backend.simulation=False
         self.c.planning_session.request=AsyncMock(return_value=dict(ok=False,error='SDK self collision'))
@@ -798,6 +1061,75 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('SDK collision fixture',self.c.state.reason)
         self.assertEqual('task_failed',self.c.policy_delivery['kind'])
 
+
+    async def splay_preview(self):
+        from surface_recovery import SPLAY
+        from test_tip_height import binding
+        start = [-.4270493073, -.4909611344, .2782053947, 2.361604929, .3251547813, -.2455993891, -.4882179499,
+                 .7473500371, .2446951866, .0630064011, -2.600191593, -.0057594776, -.0584365129, .1128460169]
+        self.backend.q = np.array(start)
+        await self.c.read_state()
+        token = await self.prepare('arms')
+        message = dict(operator_token=token, request_id=str(uuid.uuid4()), destination='splay',
+                       table_mode='model_led', workspace=None, surface_recovery_policy=SPLAY, **binding(.50))
+        reply = await self.send('task_operator_preview', **message)
+        self.assertTrue(reply['ok'], reply['error'])
+        await self.c.operation
+        preview = self.c.policy_delivery
+        self.assertEqual('pose_preview', preview['stage'], preview)
+        self.assertEqual('holding', self.c.state.phase)
+        self.assertFalse(preview['execute'])
+        self.assertIsNone(self.c.state.plan)
+        self.assertFalse(self.c.policy_initialized)
+        return dict(message, request_id=str(uuid.uuid4()), review_id=preview['preview']['id'],
+                    review_digest=preview['preview']['digest']), start
+
+    async def test_splay_requires_confirmed_exact_fresh_preview_and_rejects_unreviewed_move(self):
+        message, _ = await self.splay_preview()
+        rejected = await self.send('task_operator_pose', **message)
+        self.assertFalse(rejected['ok'])
+        self.assertEqual('holding', self.c.state.phase)
+        message, _ = await self.splay_preview()
+        rejected = await self.send('task_operator_splay_move', **message)
+        self.assertFalse(rejected['ok'])
+        self.assertIn('confirm', rejected['error'])
+        self.assertEqual('holding', self.c.state.phase)
+        message, _ = await self.splay_preview()
+        self.now += 45.01
+        self.base.tick()
+        await self.c.read_state()
+        rejected = await self.send('task_operator_splay_move', **message, sweep_clear=True)
+        self.assertFalse(rejected['ok'])
+        self.assertIn('expired', rejected['error'])
+        self.assertEqual('holding', self.c.state.phase)
+
+    async def test_splay_executes_reviewed_route_and_preserves_grippers(self):
+        from surface_recovery import complete, validate_path
+        jaws = self.backend.grippers.copy()
+        message, start = await self.splay_preview()
+        reply = await self.send('task_operator_splay_move', **message, sweep_clear=True)
+        self.assertTrue(reply['ok'], reply['error'])
+        self.assertEqual('splay_started', reply['policy']['stage'])
+        self.assertIsNone(self.c.operator.splay_review)
+        plan = self.c.state.plan
+        self.assertEqual(message['review_id'], plan['id'])
+        invalid = np.array(plan['path'])
+        invalid[len(invalid)//2, 8] += .001
+        with self.assertRaises(ValueError):
+            validate_path(self.backend.model, invalid, plan)
+        for _ in range(1500):
+            self.now += 1/120
+            self.base.tick()
+            await self.c.read_state()
+            self.c.state = replace(self.c.state, last_authority=self.now)
+            await self.c.tick()
+            if self.c.state.phase != 'moving':
+                break
+        self.assertEqual('holding', self.c.state.phase, self.c.state.reason)
+        self.assertEqual('pose_complete', self.c.policy_delivery['stage'])
+        self.assertTrue(complete(self.backend.model, self.backend.q, plan))
+        np.testing.assert_allclose(start[7:], self.backend.q[7:], atol=1e-12)
+        np.testing.assert_array_equal(jaws, self.backend.grippers)
 
     async def recovery_fixture(self,execute):
         from test_surface_recovery import START

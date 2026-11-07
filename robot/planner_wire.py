@@ -10,9 +10,15 @@ MAX_HEADER = 512 * 1024
 MAX_BINARY = MAX_ROWS * sum(width for _, width in DATASETS) * 8
 
 
+def uses_sample_arrays(response):
+    plan = response.get("plan", {})
+    return plan.get("continuity_version") == 1 or (
+        plan.get("task") is True and response.get("timings", {}).get("desktop_submission") is True)
+
+
 def encode_response(response):
     plan = response.get("plan", {})
-    if plan.get("continuity_version") != 1:
+    if not uses_sample_arrays(response):
         return json.dumps(response, allow_nan=False).encode() + b"\n", ()
     arrays, fields = [], []
     for name, width in DATASETS:
@@ -50,8 +56,8 @@ async def read_response(reader, maximum):
         sizes.append(rows * width * 8)
     if len({item["rows"] for item in descriptors}) != 1 or sum(sizes) > MAX_BINARY:
         raise ValueError("Inconsistent task sample lengths")
-    if response.get('plan', {}).get('continuity_version') != 1:
-        raise ValueError("Task sample arrays require a continuous trajectory")
+    if not uses_sample_arrays(response):
+        raise ValueError("Task sample arrays require a continuous or desktop-submitted trajectory")
     payload = await asyncio.wait_for(reader.readexactly(sum(sizes)), 3)
     began = time.perf_counter()
     offset = 0

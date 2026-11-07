@@ -96,6 +96,84 @@ module Fixture =
             return result.RootElement.Clone()
         }
 
+module CollisionBroadPhaseTests =
+    [<Fact>]
+    let ``SIMD body clearance preserves scalar decisions and first failing pair`` () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        let boxModel = MotionModel.load Fixture.cache profile.RootElement
+        let random = Random 801
+
+        for model in [ Fixture.model; boxModel ] do
+            let poses =
+                [ yield Fixture.start
+                  yield model.TrainingReady
+                  yield DefaultPose.target model VrReady
+                  yield DefaultPose.target model TableReady
+
+                  for _ in 1..128 do
+                      yield
+                          model.Limits
+                          |> List.map (fun limit -> limit.Lower + random.NextDouble() * (limit.Upper - limit.Lower)) ]
+
+            for q in poses do
+                let frames = MotionModel.frames model q
+
+                let expected =
+                    MotionModel.collisionMeasurements model frames
+                    |> List.tryPick (fun struct (first, second, separation, minimum) ->
+                        if separation < minimum then
+                            Some(SdkClearance(first, second, separation, minimum))
+                        else
+                            None)
+
+                let actual =
+                    try
+                        MotionGeometry.collisionAtFrames model frames
+                        None
+                    with MotionGeometryRejected error ->
+                        Some error
+
+                Assert.Equal<GeometryFailure option>(expected, actual)
+
+    [<Fact>]
+    let ``SIMD cross arm clearance preserves the exact boundary`` () =
+        let model =
+            { Fixture.model with
+                PairRules = []
+                BoxRules = []
+                Envelope = Fixture.model.Envelope |> List.filter (fun item -> item.Link = "base") }
+
+        let held = MotionModel.frames model Fixture.start
+
+        for separation in [ 0.1 - 1e-10; 0.1; 0.1 + 1e-10; 0.3 ] do
+            let frames =
+                held
+                |> Map.map (fun name pose ->
+                    if name.StartsWith("left_", StringComparison.Ordinal) then
+                        { FsIK.Geometry.identity with
+                            Position = FsIK.Geometry.v 0. 0. 1. }
+                    elif name.StartsWith("right_", StringComparison.Ordinal) then
+                        { FsIK.Geometry.identity with
+                            Position = FsIK.Geometry.v 0. separation 1. }
+                    else
+                        pose)
+
+            let actual =
+                try
+                    MotionGeometry.checkFrames model frames None None None |> ignore
+                    None
+                with MotionGeometryRejected error ->
+                    Some error
+
+            if separation < 0.1 then
+                match actual with
+                | Some(CrossArmClearance distance) -> Assert.Equal(separation, distance, 14)
+                | _ -> failwithf "Expected the cross-arm rejection, got %A" actual
+            else
+                Assert.Equal<GeometryFailure option>(None, actual)
+
 type MotionTests() =
     [<Fact>]
     member _.``Hardware profile binds the complete calibrated collision model``() =
@@ -724,6 +802,204 @@ type ForwardCarryTests() =
 
 type DefaultPoseTests() =
     [<Fact>]
+    member _.``SDK 0.2.37 box profile validates the raised Table ready route``() =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        let model = MotionModel.load Fixture.cache profile.RootElement
+        Assert.Equal(22, model.Shapes.Length)
+        Assert.Equal(7, model.BoxShapes.Length)
+        Assert.Equal(126, model.BoxRules.Length)
+
+        let previous = DefaultPose.target Fixture.model TableReady
+
+        let error =
+            Assert.Throws<MotionGeometryRejected>(fun () ->
+                MotionGeometry.collisionAtFrames model (MotionModel.frames model previous))
+
+        Assert.Contains("right_e1", MotionGeometry.errorText error)
+        Assert.Contains("s1", MotionGeometry.errorText error)
+
+        let target = DefaultPose.target model TableReady
+        let start = DefaultPose.target model VrReady
+        let recorded = MotionModel.frames model model.TrainingReady
+        let raised = MotionModel.frames model target
+        let rise = FsIK.Geometry.v 0. 0. 0.1016
+
+        for name in [ "left_gripper"; "right_gripper" ] do
+            let expected = FsIK.Geometry.add recorded[name].Position rise
+            Assert.InRange(FsIK.Geometry.norm (FsIK.Geometry.subtract raised[name].Position expected), 0., 0.000001)
+
+            for axis in [ FsIK.Geometry.v 1. 0. 0.; FsIK.Geometry.v 0. 1. 0.; FsIK.Geometry.v 0. 0. 1. ] do
+                let a = FsIK.Geometry.rotate recorded[name].Orientation axis
+                let b = FsIK.Geometry.rotate raised[name].Orientation axis
+                Assert.InRange(FsIK.Geometry.norm (FsIK.Geometry.subtract a b), 0., 0.00001)
+
+        let report =
+            model.Collision.Configuration(MotionModel.configuration model target)
+            |> function
+                | Ok value -> value
+                | Error reason -> failwith reason
+
+        Assert.True(report.MinimumClearance >= 0.008)
+
+        let request =
+            Fixture.json
+                {| start = start
+                   action =
+                    {| kind = DefaultPose.profile TableReady
+                       model_id = model.Id
+                       request_id = "sdk-0237-table-ready"
+                       carry_policy = "forward_fold_v1"
+                       default_pose_policy = DefaultPose.policy
+                       preparation_binding =
+                        {| carry_policy = "forward_fold_v1"
+                           default_pose_policy = DefaultPose.policy
+                           location = "away_from_table" |} |} |}
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                request
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        Assert.Equal<float list>(target, MotionJson.numbers 14 (result.GetProperty "target"))
+        Assert.Equal(model.ProfileId, MotionJson.text (result.GetProperty "collision_profile"))
+
+    [<Fact>]
+    member _.``SDK splayed Table ready can be planned from VR ready at the original motion limits``() =
+        let read name =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, name)))
+
+        use profile = read "sdk-0237-motion-profile.json"
+        use calibration = read "training-ready-pose.json"
+        let sdk = MotionModel.load Fixture.cache profile.RootElement
+
+        let target =
+            calibration.RootElement.GetProperty("table_ready_splayed_by_model").GetProperty(sdk.Id)
+            |> MotionJson.numbers 14
+
+        let model =
+            { sdk with
+                TableReadySplayed = Some target }
+
+        let start = DefaultPose.target model VrReady
+
+        let request =
+            Fixture.json
+                {| start = start
+                   action =
+                    {| kind = DefaultPose.profile TableReadySplayed
+                       model_id = model.Id
+                       request_id = "sdk-splayed-from-vr"
+                       carry_policy = "forward_fold_v1"
+                       default_pose_policy = DefaultPose.policy
+                       preparation_binding =
+                        {| carry_policy = "forward_fold_v1"
+                           default_pose_policy = DefaultPose.policy
+                           location = "away_from_table" |} |} |}
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                request
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        Assert.Equal<float list>(target, MotionJson.numbers 14 (result.GetProperty "target"))
+
+        let stages =
+            result.GetProperty("preparation_preview").GetProperty("stages").EnumerateArray()
+
+        let durations = 0. :: (stages |> Seq.map MotionJson.number |> Seq.toList)
+        Assert.InRange(List.last durations, 0., 600.)
+
+        for previous, current in List.pairwise durations do
+            Assert.InRange(current - previous, 0., 150. + 1e-9)
+
+    [<Fact>]
+    member _.``High tabletop splayed preset clears the normal floor after the reviewed entry``() =
+        let read name =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, name)))
+
+        use profile = read "sdk-0237-motion-profile.json"
+        use calibration = read "training-ready-pose.json"
+        let sdk = MotionModel.load Fixture.cache profile.RootElement
+
+        let wide =
+            calibration.RootElement.GetProperty("table_ready_splayed_by_model").GetProperty(sdk.Id)
+            |> MotionJson.numbers 14
+
+        let levels =
+            calibration.RootElement
+                .GetProperty("table_ready_splayed_levels_by_model")
+                .GetProperty(sdk.Id)
+                .EnumerateArray()
+            |> Seq.map (MotionJson.numbers 14)
+            |> Seq.toList
+
+        let model =
+            { sdk with
+                TableReadySplayed = Some wide
+                TableReadySplayedLevels = levels }
+
+        let request =
+            Fixture.json
+                {| start = wide
+                   action =
+                    {| kind = DefaultPose.profile TableReadySplayed
+                       model_id = model.Id
+                       request_id = "sdk-higher-table-splayed"
+                       carry_policy = "forward_fold_v1"
+                       default_pose_policy = DefaultPose.policy
+                       operator_direct = true
+                       table_ready_goal_height = 0.55
+                       minimum_tip_height = 0.542
+                       tip_height_version = SurfacePolicy.Version
+                       gripper_surface_margin = SurfacePolicy.Margin
+                       gripper_surface_geometry = SurfacePolicy.GeometryId
+                       preparation_binding =
+                        {| carry_policy = "forward_fold_v1"
+                           default_pose_policy = DefaultPose.policy
+                           location = "unmodeled_scene" |} |} |}
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                request
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        let path = Fixture.rows "path" result
+        Assert.Equal<float list>(wide, path.Head)
+        let target = List.last path
+        Assert.Contains(target, levels)
+        let frames = MotionModel.frames model target
+        let first = MotionModel.frames model wide
+        let _, minimum = SurfaceClearance.lowest model frames
+        Assert.InRange(minimum, 0.568, 0.585)
+
+        for side in [ "left_gripper"; "right_gripper" ] do
+            let delta = FsIK.Geometry.subtract frames[side].Position first[side].Position
+            Assert.InRange(FsIK.Geometry.norm delta, 0., 0.011)
+
+        SurfaceClearance.checkPath
+            { model with
+                MinimumTipHeight = Some 0.542 }
+            path
+            CancellationToken.None
+
+    [<Fact>]
     member _.``VR ready beside a measured table and below a global floor are distinct cases``() =
         let model = Fixture.model
 
@@ -781,7 +1057,25 @@ type DefaultPoseTests() =
         let vr = DefaultPose.target model VrReady
         Assert.Equal(18., vr[3] * 180. / Math.PI, 8)
         Assert.Equal(-5., vr[1] * 180. / Math.PI, 8)
-        Assert.Equal<float list>(model.TrainingReady, DefaultPose.target model TableReady)
+        let table = DefaultPose.target model TableReady
+        let recordedFrames = MotionModel.frames model model.TrainingReady
+        let raisedFrames = MotionModel.frames model table
+        let rise = FsIK.Geometry.v 0. 0. 0.0254
+
+        for name in [ "left_gripper"; "right_gripper" ] do
+            let original = recordedFrames[name]
+            let raised = raisedFrames[name]
+            let expected = FsIK.Geometry.add original.Position rise
+            Assert.InRange(FsIK.Geometry.norm (FsIK.Geometry.subtract raised.Position expected), 0., 0.000001)
+
+            for axis in [ FsIK.Geometry.v 1. 0. 0.; FsIK.Geometry.v 0. 1. 0.; FsIK.Geometry.v 0. 0. 1. ] do
+                let a = FsIK.Geometry.rotate original.Orientation axis
+                let b = FsIK.Geometry.rotate raised.Orientation axis
+                Assert.InRange(FsIK.Geometry.norm (FsIK.Geometry.subtract a b), 0., 0.00001)
+
+        let originalHeights = SurfaceRecovery.heights model model.TrainingReady
+        let raisedHeights = SurfaceRecovery.heights model table
+        List.iter2 (fun a b -> Assert.Equal(0.0254, b - a, 6)) originalHeights raisedHeights
 
         let interrupted =
             [ -1.022214293
@@ -802,7 +1096,7 @@ type DefaultPoseTests() =
         for start, pose in
             [ List.replicate 14 0., VrReady
               vr, TableReady
-              model.TrainingReady, VrReady
+              table, VrReady
               interrupted, TableReady ] do
             let request =
                 Fixture.json
@@ -1516,7 +1810,39 @@ module FingertipFloorTests =
             MotionResult.create constrained "bound request" [ measured; measured ] [] []
 
         Assert.Equal(0.43, accepted.GetProperty("minimum_tip_height").GetDouble())
-        Assert.Equal(2, accepted.GetProperty("tip_height_version").GetInt32())
+        Assert.Equal(SurfacePolicy.Version, accepted.GetProperty("tip_height_version").GetInt32())
+
+    [<Fact>]
+    let ``Scene height rejects an elbow dip between clear endpoints`` () =
+        let frames = MotionModel.frames Fixture.model measured
+
+        let at x =
+            measured |> List.mapi (fun i q -> if i = 6 then x else q)
+
+        let model =
+            { Fixture.model with
+                MinimumTipHeight = Some 0.43
+                FrameProvider =
+                    Some(fun q ->
+                        frames
+                        |> Map.change
+                            "left_e2"
+                            (Option.map (fun pose ->
+                                { pose with
+                                    Position =
+                                        { pose.Position with
+                                            Z = 0.35 + 0.6 * abs q[6] } }))) }
+
+        SurfaceClearance.checkPose model (at -0.5)
+        SurfaceClearance.checkPose model (at 0.5)
+
+        let failure =
+            Assert.Throws<SurfaceRejected>(fun () ->
+                SurfaceClearance.checkPath model [ at -0.5; at 0.5 ] CancellationToken.None)
+
+        match failure :> exn with
+        | SurfaceRejected failure -> Assert.Equal("left_elbow", failure.Part)
+        | _ -> failwith "Expected elbow clearance rejection"
 
     [<Fact>]
     let ``Missing jaw geometry cannot silently disable an active height floor`` () =
@@ -1539,7 +1865,7 @@ module FingertipFloorTests =
                    action =
                     {| kind = "hold"
                        minimum_tip_height = 0.51
-                       tip_height_version = 2
+                       tip_height_version = SurfacePolicy.Version
                        gripper_surface_margin = SurfacePolicy.Margin
                        gripper_surface_geometry = SurfacePolicy.GeometryId |} |}
 
@@ -1635,7 +1961,7 @@ module FingertipFloorTests =
     let ``Excessive lift retains only the ordered safe prefix and an unsafe start cannot move`` () =
         let model =
             { Fixture.model with
-                MinimumTipHeight = Some 0.48 }
+                MinimumTipHeight = Some 0.47 }
 
         let rows = [ retained[10]; retained[18] ]
         let repaired, count = SurfaceClearance.repair model rows CancellationToken.None
@@ -1903,7 +2229,7 @@ module RaisedPoseRouteTests =
             |> Async.RunSynchronously
 
         let rows = Fixture.rows "path" result
-        Assert.Equal<float list>(model.TrainingReady, List.last rows)
+        Assert.Equal<float list>(DefaultPose.target model TableReady, List.last rows)
         SurfaceClearance.checkPath model rows CancellationToken.None
 
         MotionGeometry.checkPath model rows None None None CancellationToken.None
@@ -2091,7 +2417,7 @@ module PoseRetractionTests =
                    pose_retraction_policy = policy
                    operator_direct = true
                    minimum_tip_height = 0.451
-                   tip_height_version = 2
+                   tip_height_version = SurfacePolicy.Version
                    gripper_surface_margin = SurfacePolicy.Margin
                    gripper_surface_geometry = SurfacePolicy.GeometryId
                    preparation_binding =
@@ -2124,7 +2450,7 @@ module PoseRetractionTests =
             CancellationToken.None
 
         Assert.Equal<float list>(start, rows.Head)
-        Assert.Equal<float list>(model.TrainingReady, List.last rows)
+        Assert.Equal<float list>(DefaultPose.target model TableReady, List.last rows)
 
         let n =
             result.GetProperty("pose_retraction").GetProperty("prefix_samples").GetInt32()
@@ -2212,3 +2538,388 @@ module PoseDepthTests =
 
         Assert.Throws<ArgumentException>(fun () -> PoseDepthGrid.Read(Guid.NewGuid(), wire) |> ignore)
         |> ignore
+
+
+module RaisedReadyTests =
+    let start =
+        [ -0.4534989595413208
+          -0.7498239874839783
+          0.05844855308532715
+          2.2895348072052
+          0.30771708488464355
+          0.03287768363952637
+          -0.4012414216995239
+          0.7020003795623779
+          0.4530029296875
+          0.31308579444885254
+          -2.5292160511016846
+          0.06956982612609863
+          -0.2636704444885254
+          0.1654895544052124 ]
+
+    let calibrated () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        use calibration =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "training-ready-pose.json")))
+
+        let sdk =
+            MotionModel.load (Path.Combine(Fixture.cache, Guid.NewGuid().ToString("N"))) profile.RootElement
+
+        { sdk with
+            MinimumTipHeight = Some 0.570
+            TableReadySplayed =
+                Some(
+                    calibration.RootElement.GetProperty("table_ready_splayed_by_model").GetProperty(sdk.Id)
+                    |> MotionJson.numbers 14
+                )
+            TableReadySplayedLevels =
+                calibration.RootElement
+                    .GetProperty("table_ready_splayed_levels_by_model")
+                    .GetProperty(sdk.Id)
+                    .EnumerateArray()
+                |> Seq.map (MotionJson.numbers 14)
+                |> Seq.toList }
+
+    let action model =
+        Fixture.element
+            {| kind = DefaultPose.profile TableReadySplayed
+               raised_ready_policy = RaisedReady.policy
+               table_ready_goal_height = 0.570
+               model_id = model.Id
+               request_id = "raised-ready-regression"
+               carry_policy = "forward_fold_v1"
+               default_pose_policy = DefaultPose.policy
+               operator_direct = true
+               minimum_tip_height = 0.570
+               tip_height_version = SurfacePolicy.Version
+               gripper_surface_margin = SurfacePolicy.Margin
+               gripper_surface_geometry = SurfacePolicy.GeometryId
+               preparation_binding =
+                {| carry_policy = "forward_fold_v1"
+                   default_pose_policy = DefaultPose.policy
+                   location = "unmodeled_scene" |} |}
+
+    [<Fact>]
+    let ``Reviewed raised ready rises from the captured posture to full clearance`` () =
+        let model = calibrated ()
+        let requested = action model
+        let request = Fixture.json {| start = start; action = requested |}
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                request
+                (Fixture.element {| default_contact_threshold = 6. |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        let path = Fixture.rows "path" result
+        Assert.Equal<float list>(start, path.Head)
+        Assert.Equal<float list>(DefaultPose.targetForAction model requested TableReadySplayed, List.last path)
+        Assert.Equal(RaisedReady.policy, result.GetProperty("raised_ready_policy").GetString())
+        Assert.InRange(result.GetProperty("duration").GetDouble(), 20., 60.)
+        Assert.False(result.TryGetProperty("path16") |> fst)
+        let heights = path |> List.map (RaisedReady.heights model)
+        Assert.InRange((List.head heights)[2], 0.555, 0.558)
+        Assert.InRange((List.last heights)[2], 0.598, 0.601)
+        Assert.All(List.last heights, fun h -> Assert.True(h >= 0.588))
+
+        for a, b in List.pairwise heights do
+            Assert.All(List.map2 (-) b a, fun rise -> Assert.True(rise >= -1e-7))
+
+        MotionGeometry.checkPath { model with MinimumTipHeight = None } path None None None CancellationToken.None
+        |> ignore
+
+        Assert.ThrowsAny<Exception>(fun () -> SurfaceClearance.checkPath model path CancellationToken.None)
+        |> ignore
+
+    [<Fact>]
+    let ``Raised ready rejects lowering edited goals stale height and cancellation`` () =
+        let model = calibrated ()
+        let requested = action model
+        let goal = DefaultPose.targetForAction model requested TableReadySplayed
+
+        let path =
+            (BasicPlanner.tableReadyTiming model [ start; goal ] 60. CancellationToken.None).Positions
+
+        RaisedReady.checkPath model requested path CancellationToken.None
+        let down = List.map2 (fun a b -> a - (b - a) * 0.1) start goal
+
+        for invalid in [ start :: down :: List.tail path; List.rev path; path @ [ start ] ] do
+            Assert.ThrowsAny<Exception>(fun () -> RaisedReady.checkPath model requested invalid CancellationToken.None)
+            |> ignore
+
+        Assert.ThrowsAny<Exception>(fun () ->
+            RaisedReady.entry
+                { model with
+                    MinimumTipHeight = Some 0.58 }
+                start
+            |> ignore)
+        |> ignore
+
+        Assert.ThrowsAny<Exception>(fun () ->
+            RaisedReady.checkPath
+                { model with
+                    MinimumTipHeight = Some 0.569 }
+                requested
+                path
+                CancellationToken.None)
+        |> ignore
+
+        use cancelled = new CancellationTokenSource()
+        cancelled.Cancel()
+
+        Assert.Throws<OperationCanceledException>(fun () -> RaisedReady.checkPath model requested path cancelled.Token)
+        |> ignore
+
+
+module TaskSurfaceRetargetTests =
+    let replay marker token =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        let model =
+            MotionModel.load (Path.Combine(Fixture.cache, Guid.NewGuid().ToString("N"))) profile.RootElement
+
+        let text =
+            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "retarget-task-request.json"))
+
+        let text = text.Replace(TaskSurfaceRetarget.policy, marker)
+
+        let plan =
+            MotionPlanning.plan MotionPlanning.defaults model text (Fixture.element {| |}) ignore token
+            |> Async.RunSynchronously
+
+        model, plan
+
+    [<Fact>]
+    let ``Retained blocked task produces a guarded elbows-up approach with jaws held`` () =
+        let model, plan = replay TaskSurfaceRetarget.policy CancellationToken.None
+        let path = Fixture.rows "path" plan
+
+        let guarded =
+            { model with
+                MinimumTipHeight = Some 0.57 }
+
+        SurfaceClearance.checkPath guarded path CancellationToken.None
+
+        MotionGeometry.checkPath guarded path None None None CancellationToken.None
+        |> ignore
+
+        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 24.)
+        let repair = plan.GetProperty("surface_repair")
+        Assert.Equal(TaskSurfaceRetarget.policy, repair.GetProperty("policy").GetString())
+        Assert.Equal(1, repair.GetProperty("accepted_steps").GetInt32())
+        Assert.InRange(repair.GetProperty("approach_scale").GetDouble(), 0.0625, 0.75)
+
+        let native =
+            plan.GetProperty("path16").EnumerateArray()
+            |> Seq.map (MotionJson.numbers 16)
+            |> Seq.toList
+
+        Assert.All(
+            native,
+            fun row ->
+                Assert.Equal(1., row[7])
+                Assert.Equal(1., row[15])
+        )
+
+        Assert.True(List.map2 (fun a b -> abs (a - b)) path.Head (List.last path) |> List.max > Math.PI / 360.)
+        Assert.All(path, fun q -> Assert.True(snd (SurfaceClearance.lowest model (MotionModel.frames model q)) >= 0.58))
+
+        Assert.All(
+            repair.GetProperty("approach_lifts").EnumerateArray(),
+            fun lift -> Assert.InRange(lift.GetDouble(), 0., 0.15)
+        )
+
+    [<Fact>]
+    let ``Extended retargeting requires matching policy and supports cancellation`` () =
+        Assert.ThrowsAny<Exception>(fun () -> replay "unsupported" CancellationToken.None |> ignore)
+        |> ignore
+
+        use cancelled = new CancellationTokenSource()
+        cancelled.Cancel()
+
+        Assert.Throws<OperationCanceledException>(fun () -> replay TaskSurfaceRetarget.policy cancelled.Token |> ignore)
+        |> ignore
+
+
+    [<Fact>]
+    let ``Read-only preview shows the retargeted route without returning executable authority`` () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        use original =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "retarget-task-request.json")))
+
+        let model =
+            MotionModel.load (Path.Combine(Fixture.cache, Guid.NewGuid().ToString("N"))) profile.RootElement
+
+        let action =
+            [ for property in original.RootElement.GetProperty("action").EnumerateObject() do
+                  if property.Name <> "kind" then
+                      yield property.Name, MotionResult.raw property.Value ]
+            @ [ "kind", MotionResult.value "task_visualization" ]
+            |> MotionResult.objectOf
+            |> MotionResult.element
+
+        let input =
+            MotionResult.objectOf [ "action", MotionResult.raw action ]
+            |> MotionResult.element
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                (input.GetRawText())
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        Assert.True(result.GetProperty("visualization_only").GetBoolean())
+        Assert.Equal(33, result.GetProperty("links").GetArrayLength())
+        Assert.True(result.GetProperty("corrected_links").GetArrayLength() > 1)
+
+        for forbidden in [ "path"; "path16"; "digest"; "id" ] do
+            Assert.False(result.TryGetProperty(forbidden) |> fst)
+
+        Assert.Contains("elbows-up", result.GetProperty("surface_audit").GetProperty("status").GetString())
+
+    [<Fact>]
+    let ``Follow-up prediction projects the hands minimally before lifting elbows`` () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        use request =
+            JsonDocument.Parse(
+                File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "retarget-followup-request.json"))
+            )
+
+        let original =
+            MotionModel.load (Path.Combine(Fixture.cache, Guid.NewGuid().ToString("N"))) profile.RootElement
+
+        let model =
+            { original with
+                MinimumTipHeight = Some 0.57 }
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                original
+                (request.RootElement.GetRawText())
+                (Fixture.element {| |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        let repair = result.GetProperty("surface_repair")
+        Assert.Equal(JsonValueKind.Null, repair.GetProperty("approach_scale").ValueKind)
+
+        let raw =
+            request.RootElement.GetProperty("action").GetProperty("actions")[0]
+            |> MotionJson.numbers 16
+
+        let projected = repair.GetProperty("rows")[0] |> MotionJson.numbers 16
+        let before = MotionModel.frames model (TaskPlanner.arms raw)
+        let after = MotionModel.frames model (TaskPlanner.arms projected)
+
+        for side in [ "left"; "right" ] do
+            let hand = side + "_gripper"
+
+            let lowest =
+                model.Surfaces
+                |> List.filter (fun part -> part.Link = hand)
+                |> List.collect _.Vertices
+                |> List.map (fun point ->
+                    (FsIK.Geometry.add before[hand].Position (FsIK.Geometry.rotate before[hand].Orientation point)).Z)
+                |> List.min
+
+            let lift = max 0. (0.58 + TaskSurfaceRetarget.reserve - lowest)
+            let delta = FsIK.Geometry.subtract after[hand].Position before[hand].Position
+            Assert.InRange(abs (delta.Z - lift), 0., 0.001)
+            Assert.InRange(sqrt (delta.X * delta.X + delta.Y * delta.Y), 0., 0.001)
+            Assert.True(SurfaceClearance.elbowHeight model after side >= 0.582 - 1e-9)
+
+            let rotation =
+                FsIK.Geometry.multiply (FsIK.Geometry.conjugate before[hand].Orientation) after[hand].Orientation
+
+            Assert.InRange(2. * acos (min 1. (abs rotation.W)), 0., Math.PI / 180.)
+
+        Assert.InRange(after["right_gripper"].Position.Z - before["right_gripper"].Position.Z, 0.165, 0.168)
+        SurfaceClearance.checkPath model (Fixture.rows "path" result) CancellationToken.None
+        Assert.Equal(0.2, repair.GetProperty("maximum_lift").GetDouble())
+        Assert.False(String.IsNullOrWhiteSpace(repair.GetProperty("limited_by").GetString()))
+
+    [<Fact>]
+    let ``Already clear hands and elbows retain the complete native prediction`` () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        use request =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "retarget-task-request.json")))
+
+        let original =
+            MotionModel.load (Path.Combine(Fixture.cache, Guid.NewGuid().ToString("N"))) profile.RootElement
+
+        let model =
+            { original with
+                MinimumTipHeight = Some 0.57 }
+
+        let start =
+            request.RootElement.GetProperty("action").GetProperty("state")
+            |> MotionJson.numbers 16
+
+        let rows =
+            [ for i in 0..31 ->
+                  start
+                  |> List.mapi (fun joint q ->
+                      if joint = 7 then float i / 31.
+                      elif joint = 15 then 1. - float i / 31.
+                      else q) ]
+
+        let repaired = TaskSurfaceRetarget.repair model start rows CancellationToken.None
+        Assert.Equal<float list list>(rows, repaired.Rows)
+        Assert.Equal(32, repaired.AcceptedSteps)
+        Assert.Equal(None, repaired.LimitedBy)
+
+module TableOverrideReplayTests =
+    [<Fact>]
+    let ``Captured low hand has a complete reduced-margin route to the unchanged high table pose`` () =
+        let model = RaisedReadyTests.calibrated ()
+
+        let request =
+            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "table-override-request.json"))
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                request
+                (Fixture.element {| default_contact_threshold = 6. |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        Assert.False(result.TryGetProperty("pose_retraction") |> fst)
+        Assert.False(result.TryGetProperty("raised_ready_policy") |> fst)
+        let path = Fixture.rows "path" result
+
+        SurfaceClearance.checkPath
+            { model with
+                MinimumTipHeight = Some 0.562 }
+            path
+            CancellationToken.None
+
+        SurfaceClearance.checkPose model (List.last path)
+        Assert.InRange(result.GetProperty("duration").GetDouble(), 2., 60.)
+        use document = JsonDocument.Parse request
+
+        let expected =
+            DefaultPose.targetForAction model (document.RootElement.GetProperty "action") TableReadySplayed
+
+        Assert.Equal<float list>(expected, List.last path)

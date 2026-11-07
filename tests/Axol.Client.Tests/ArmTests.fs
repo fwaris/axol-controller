@@ -149,6 +149,7 @@ type ArmSimulator() =
 
     member _.Access: ArmAccess =
         { Endpoint = Uri $"ws://127.0.0.1:{armPort}/arms"
+          TaskEndpoint = Uri $"ws://127.0.0.1:{armPort}/task-plan"
           Token = "simulation" }
 
     member _.TerminateArms() =
@@ -1123,6 +1124,7 @@ asyncio.run(main())
             try
                 runtime.Connect(
                     { Endpoint = Uri $"ws://127.0.0.1:{port}/arms"
+                      TaskEndpoint = Uri $"ws://127.0.0.1:{port}/task-plan"
                       Token = "simulation" },
                     true
                 )
@@ -1246,6 +1248,7 @@ asyncio.run(main())
             try
                 runtime.Connect(
                     { Endpoint = Uri $"ws://127.0.0.1:{port}/arms"
+                      TaskEndpoint = Uri $"ws://127.0.0.1:{port}/task-plan"
                       Token = "simulation" },
                     true
                 )
@@ -1356,7 +1359,7 @@ module FingertipFloorProtocolTests =
 
         let wire = document.RootElement
         Assert.Equal(0.51, wire.GetProperty("minimum_tip_height").GetDouble())
-        Assert.Equal(2, wire.GetProperty("tip_height_version").GetInt32())
+        Assert.Equal(Axol.Motion.SurfacePolicy.Version, wire.GetProperty("tip_height_version").GetInt32())
         Assert.Equal("model_led", wire.GetProperty("table_mode").GetString())
         Assert.Equal(string token, wire.GetProperty("operator_token").GetString())
         Assert.False(fst (wire.TryGetProperty "can_move"))

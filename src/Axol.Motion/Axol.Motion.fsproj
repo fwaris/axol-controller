@@ -1,22 +1,29 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <Compile Include="PoseDepthGrid.fs" />
+    <Compile Include="CollisionBounds.fs" />
+    <Compile Include="SdkBodyCollision.fs" />
     <Compile Include="MotionModel.fs" />
     <Compile Include="SurfaceClearance.fs" />
     <Compile Include="MotionGeometry.fs" />
     <Compile Include="SurfaceRecovery.fs" />
+    <Compile Include="ElbowSplay.fs" />
+    <Compile Include="DefaultPose.fs" />
+    <Compile Include="RaisedReady.fs" />
     <Compile Include="PoseRetraction.fs" />
     <Compile Include="CarryPolicy.fs" />
     <Compile Include="MotionResult.fs" />
     <Compile Include="BasicPlanner.fs" />
     <Compile Include="RecoveryPlanner.fs" />
-    <Compile Include="DefaultPose.fs" /><Compile Include="PreparationPlanner.fs" />
+    <Compile Include="PreparationPlanner.fs" />
     <Compile Include="PosePlanner.fs" />
     <Compile Include="TaskTrajectory.fs" />
+    <Compile Include="TaskSurfaceRetarget.fs" />
     <Compile Include="TaskPlanner.fs" />
     <Compile Include="SurfacePreview.fs" />
     <Compile Include="MotionPlanning.fs" />
     <Compile Include="AppPlanningHost.fs" />
+    <PackageReference Include="MathNet.Numerics" />
     <PackageReference Include="FsIK" />
     <PackageReference Include="FsMotion" />
     <PackageReference Include="FSharp.Control.AsyncSeq" />

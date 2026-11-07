@@ -34,9 +34,12 @@ def sdk_validate(solver, path, deadline=None):
         if len(invalid):
             frame, pair = map(int, invalid[0])
             collision = solver.robot_coll
-            mapping = np.asarray(collision._geom_to_link_idx)
-            a = collision.link_names[int(mapping[collision.active_idx_i[pair]])]
-            b = collision.link_names[int(mapping[collision.active_idx_j[pair]])]
+            first, second = collision.active_idx_i[pair], collision.active_idx_j[pair]
+            mapping = getattr(collision, "_geom_to_link_idx", None)
+            if mapping is not None:
+                first, second = mapping[first], mapping[second]
+            a = collision.link_names[int(first)]
+            b = collision.link_names[int(second)]
             raise ClearanceError(
                 "SDK body clearance",
                 f"{a}/{b} at sample {offset+frame}: {distances[frame,pair]*1000:.3f} mm; "

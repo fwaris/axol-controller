@@ -5,10 +5,11 @@
 
 # Default ready poses
 
-Tasks and Manual controls expose two reusable destinations:
+Set pose offers VR ready and Table ready. **Splay elbows** switches Table ready to the wider posture.
 
 - **VR ready**: left joints −9°, −5°, 0°, 18°, 0°, 0°, −9°; mirrored right arm. This keeps the SDK-style slight elbow bend with 5° outward shoulders. The stock configured/settled VR rest target failed the current SDK lift-plate clearance check; the outward adjustment passed independent installed-SDK screening. This preset is separate from the existing SDK reset recovery action.
-- **Table ready**: the unchanged recorded operating pose, episode 0/frame 352.
+- **Table ready**: on SDK 0.2.37, both grippers sit 101.6 mm (4 inches) above the recorded operating pose from episode 0/frame 352. This adds 76.2 mm over the previous Table ready pose. Both calibrations preserve the recorded horizontal positions and orientations. The older arm model retains its validated 25.4 mm lift. Verify actual clearance before driving toward the table.
+- **Table ready (splayed elbows)**: keeps the standard preset’s wrist position and orientation, with higher, wider elbows. On SDK 0.2.37 the left elbow surface rises about 58 mm and the right about 11 mm. Preview the wider sweep before moving.
 
 Open **Set pose** from Tasks or Manual controls. The dedicated panel has **Poses**,
 **Position robot**, and **Advanced** tabs. **Back** restores the original page and task draft.
@@ -73,3 +74,61 @@ The tabletop-height field starts at **30 inches / 0.762 m** above the modeled fl
 This is an editable estimate. Blank or absent saved heights use it; explicit heights
 are preserved. Base positioning clears the footprint and all geometry confirmation,
 while retaining the height as a starting value for the next confirmation.
+
+## Raising into the higher splayed pose
+
+With Splay elbows selected, Table ready chooses a calibrated posture for the
+configured tabletop and the normal 10 mm surface margin, plus 8 mm of settling
+reserve. At the provisional 0.570 m table setting, the SDK 0.2.37 target has
+elbow-envelope lows of 0.5980/0.5998 m and conservative gripper lows of
+0.6083/0.6668 m. These are robot-model coordinates, not a verified floor-to-table
+measurement.
+
+If the current elbows are below the global floor, Preview can offer the existing
+clearance review. A matching app and adapter may produce a one-use
+raised_ready_v1 route only to that exact high splayed destination. The normal
+tabletop setting is retained. Both grippers must initially clear the tabletop by
+2 mm and neither elbow may start more than 40 mm below the normal floor.
+Initially low surfaces cannot descend along the accepted path. Full joint,
+body/cross-arm, SDK, scene and interval clearance checks still apply.
+
+Review the actual upward sweep and use Raise to Table ready once. The review is
+bound to the original posture, tabletop, scene capture, plan digest, model,
+operator token and arm/base epochs. Changed or expired reviews require a new
+route. Speeds stay at 0.05 rad/s and 0.01 m/s hand speed, with the SDK contact
+guard and existing tracking/freshness checks. As each measured surface clears
+the normal floor its full guard latches on. Arrival requires measured normal
+clearance. This exception grants no task authority. A fresh explicit task Start
+uses the full normal floor.
+
+The captured-posture offline regression produces a 22.325 s upward route.
+A representative guarded task approach from its endpoint also passes app and
+adapter validation. This verifies numerical feasibility, not successful cup
+manipulation or physical commissioning.
+
+The read-only Jetson guard benchmark (512 samples, no motor drivers) measured
+1.19 ms median, 1.42 ms p95 and 4.33 ms maximum on the connected robot. This is
+the guard cost alone, not the complete control-loop duration. The existing 50 ms
+local watchdog and configured remote authority budget remain unchanged.
+
+### Combined stereo and height review
+
+Stereo-cell conflicts and the scalar scene-height margin are evaluated separately.
+When a retained Table ready start is inside the normal 10 mm margin but clears the
+existing 2 mm reviewed minimum, a voxel conflict must not hide **Review clearance
+override**. That one review displays the exact route and intersecting cells, keeps
+the calibrated high splayed endpoint, and requires the existing explicit one-use
+**Override clearance & move once** action. Reviewing alone grants no authority.
+The normal scene height, recovery entry thresholds, 0.25 mm live recovery bound,
+tracking/freshness/watchdog checks and gripper behavior are unchanged.
+
+The captured November 7 start had a left finger at 0.57476 m versus a normal
+0.580 m minimum. Its former stereo-only exception entered lift-first recovery and
+stopped on its starting-height guard. The explicit combined 2 mm review instead
+produces a complete 13.075-second route with a 0.57476 m minimum and the unchanged
+high splayed destination. This is an offline replay and a simulated execution;
+physical commissioning remains operator-controlled. Recovery failures now identify
+the measured or next-target surface, its actual height and bound in the app and
+bounded .NET logs.
+The installed SDK independently accepted the captured combined-review route in a
+motor-free audit: 9.81 s cold validation and 0.391 s for three warm repeats.

@@ -54,6 +54,7 @@ type PosePanelMessage =
     | ClosePosePanel
     | SelectPosePanelTab of PosePanelTab
     | SelectDefaultPose of Axol.Motion.DefaultPose
+    | SetTableReadySplay of bool
     | ExpandPoseSection of string * bool
     | EditPoseTable
     | ReturnToPosePanel
@@ -65,6 +66,7 @@ type PosePanelState =
       Tab: PosePanelTab
       PreparationPlanId: Guid option
       Selected: Axol.Motion.DefaultPose option
+      SplayTableReady: bool
       Expanded: Set<string> }
 
 module PosePanelState =
@@ -75,7 +77,14 @@ module PosePanelState =
           Tab = PosesTab
           PreparationPlanId = None
           Selected = None
+          SplayTableReady = false
           Expanded = Set.empty }
+
+    let tableReady (panel: PosePanelState) =
+        if panel.SplayTableReady then
+            Axol.Motion.TableReadySplayed
+        else
+            Axol.Motion.TableReady
 
     let locked (preparation: PreparationState) (arms: ArmSnapshot) =
         match preparation.Stage with
@@ -142,12 +151,14 @@ type OperatorIntent =
     | SelectOperatorMode of OperatorMode
     | MoveOperatorPose of Axol.Motion.DefaultPose
     | PreviewOperatorPose of Axol.Motion.DefaultPose
-    | ReviewStereoRoute
-    | HoldForStereoReview
+    | ReviewStereoRoute of reducedMargin: bool
+    | HoldForStereoReview of reducedMargin: bool
     | AdjustTableHeight
     | MoveReviewedStereo of planId: Guid
     | FoldOperatorArms of execute: bool
     | LiftForClearance of execute: bool
+    | PreviewElbowSplay
+    | MoveReviewedElbowSplay of Guid
     | StartOperatorTask of Guid
 
 type OperatorStage =
@@ -163,6 +174,8 @@ type OperatorStage =
 type OperatorState =
     { Supported: bool
       RecoverySupported: bool
+      ElbowSplaySupported: bool
+      SplayedTableReadySupported: bool
       StereoReviewSupported: bool
       DepthSupported: bool
       RetractionSupported: bool
@@ -179,6 +192,8 @@ module OperatorStateDefaults =
     let empty =
         { Supported = false
           RecoverySupported = false
+          ElbowSplaySupported = false
+          SplayedTableReadySupported = false
           StereoReviewSupported = false
           DepthSupported = false
           RetractionSupported = false
@@ -862,8 +877,25 @@ module ControllerState =
                         EditingTable = false },
                     ui.ReturnPage
                 | SelectPosePanelTab tab -> { ui with Tab = tab }, model.Workspace.Page
-                | SelectDefaultPose pose when not (PosePanelState.locked prep model.Arms) ->
+                | SelectDefaultPose pose when
+                    model.Operator.Request.IsNone && not (PosePanelState.locked prep model.Arms)
+                    ->
                     { ui with Selected = Some pose }, model.Workspace.Page
+                | SetTableReadySplay enabled when
+                    enabled <> ui.SplayTableReady
+                    && model.Operator.Request.IsNone
+                    && model.Operator.Intent.IsNone
+                    && not (PosePanelState.locked prep model.Arms)
+                    ->
+                    let changed = { ui with SplayTableReady = enabled }
+
+                    { changed with
+                        Selected =
+                            if ui.Selected |> Option.exists Axol.Motion.DefaultPose.isTable then
+                                Some(PosePanelState.tableReady changed)
+                            else
+                                ui.Selected },
+                    model.Workspace.Page
                 | ExpandPoseSection(name, expanded) ->
                     { ui with
                         Expanded =
@@ -885,23 +917,54 @@ module ControllerState =
                     ui.ReturnPage
                 | _ -> ui, model.Workspace.Page
 
+            let changedPose =
+                next.Selected <> ui.Selected || next.SplayTableReady <> ui.SplayTableReady
+
+            let oldPosePreview =
+                changedPose
+                && (model.Operator.PreviewDestination.IsSome
+                    || (prep.Plan
+                        |> Option.exists (fun plan ->
+                            match plan.Kind with
+                            | MoveToDefault _ -> true
+                            | _ -> false)))
+
             let preparation =
-                match action, prep.Stage with
-                | SelectDefaultPose _, (DefaultPoseReached _ | PreparationComplete) when
-                    not (PosePanelState.locked prep model.Arms)
-                    ->
+                if
+                    oldPosePreview
+                    || (changedPose
+                        && (match prep.Stage with
+                            | DefaultPoseReached _
+                            | PreparationComplete -> true
+                            | _ -> false))
+                then
                     { prep with
                         Stage = PreparationIdle
                         Plan = None
                         EnvelopeClear = false }
-                | _ -> prep
+                else
+                    prep
 
             { model with
                 PosePanel = next
+                Operator =
+                    if oldPosePreview then
+                        { model.Operator with
+                            PreviewDestination = None
+                            DepthRequest = None
+                            Notice = "" }
+                    else
+                        model.Operator
                 Workspace =
                     { model.Workspace with
                         Page = page
-                        Preparation = preparation } },
+                        Preparation = preparation
+                        Visualization =
+                            if oldPosePreview then
+                                NoVisualization
+                            else
+                                model.Workspace.Visualization
+                        PreviewPlaying = not oldPosePreview && model.Workspace.PreviewPlaying } },
             []
         | CaptureNavigationPose ->
             match model.Arms.Telemetry with
@@ -1930,7 +1993,7 @@ module ControllerEffects =
                         Cmd.ofMsg (
                             ArmCommandQueued(
                                 armCommand,
-                                Error "Reconnect the matching adapter for gripper surface clearance support."
+                                Error "Reconnect the matching adapter for scene height clearance support."
                             )
                         )
                     | Error reason, _
@@ -1953,7 +2016,7 @@ module ControllerEffects =
                     Cmd.ofMsg (
                         ArmCommandQueued(
                             armCommand,
-                            Error "Select Arms mode before planning with gripper surface clearance."
+                            Error "Select Arms mode before planning with scene height clearance."
                         )
                     )
                 | _ ->

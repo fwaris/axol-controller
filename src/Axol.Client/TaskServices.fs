@@ -2,10 +2,14 @@ namespace Axol.Client
 
 open System
 open System.Diagnostics
+open System.IO
+open System.IO.Compression
 open System.Net.Http
+open System.Net.WebSockets
 open System.Text
 open System.Text.Json
 open System.Threading
+open Axol.Motion
 
 module TaskVision =
     let private localEndpoint endpoint =
@@ -153,10 +157,63 @@ module TaskVision =
                 property.Name, (property.Value.GetString() |> Option.ofObj |> Option.defaultValue ""))
             |> Seq.toList
 
+module private DesktopTaskWire =
+    let receive (socket: ClientWebSocket) (cancellation: CancellationToken) =
+        task {
+            use stream = new MemoryStream()
+            let buffer = Array.zeroCreate<byte> 8192
+            let mutable finished = false
+
+            while not finished do
+                let! received = socket.ReceiveAsync(buffer.AsMemory(), cancellation)
+
+                if
+                    received.MessageType <> WebSocketMessageType.Text
+                    || stream.Length + int64 received.Count > 1024L * 1024L
+                then
+                    raise (IOException "Invalid desktop task planning reply")
+
+                stream.Write(buffer, 0, received.Count)
+                finished <- received.EndOfMessage
+
+            let document = JsonDocument.Parse(stream.ToArray())
+
+            if document.RootElement.GetProperty("ok").GetBoolean() then
+                return document
+            else
+                let reason = MotionJson.text (document.RootElement.GetProperty "error")
+                document.Dispose()
+                return raise (IOException reason)
+        }
+
+    let pack (plan: JsonElement) =
+        let raw = Encoding.UTF8.GetBytes(plan.GetRawText())
+
+        if raw.Length > 8 * 1024 * 1024 then
+            invalidOp "Desktop trajectory exceeds its decoded size bound"
+
+        use stream = new MemoryStream()
+
+        do
+            use gzip = new GZipStream(stream, CompressionLevel.Fastest, true)
+            gzip.Write raw
+
+        if stream.Length > 4L * 1024L * 1024L then
+            invalidOp "Desktop trajectory exceeds its compressed size bound"
+
+        stream.ToArray()
+
 /// Cancellation resources stay at the IO boundary; callbacks retain run identity.
 type TaskServices() =
     let gate = obj ()
     let mutable current: (Guid * CancellationTokenSource) option = None
+    let mutable taskModel: MotionModel option = None
+
+    let currentToken run =
+        lock gate (fun () ->
+            match current with
+            | Some(id, source) when id = run -> source.Token
+            | _ -> CancellationToken(true))
 
     let token run =
         lock gate (fun () ->
@@ -204,6 +261,96 @@ type TaskServices() =
             let! result = PolicyClient.predictWithCancellation endpoint instruction observation cameras (token run)
             return Stopwatch.GetElapsedTime(started).TotalSeconds, result
         }
+
+    member _.PlanTask(run, observation, generation, simulation, getAccess, actions, latency, inferenceSeconds) =
+        async {
+            do! Async.SwitchToThreadPool()
+            let cancellation = currentToken run
+            let mutable stage = "connection"
+
+            try
+                cancellation.ThrowIfCancellationRequested()
+                let! access = getAccess generation
+
+                match access with
+                | None -> return Error "Arm session changed before desktop task planning"
+                | Some(access: ArmAccess) ->
+                    return!
+                        task {
+                            use budget = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                            budget.CancelAfter(TimeSpan.FromSeconds 30.)
+                            use socket = new ClientWebSocket()
+                            do! socket.ConnectAsync(access.TaskEndpoint, budget.Token)
+                            stage <- "context exchange"
+                            let cached = lock gate (fun () -> taskModel)
+
+                            let hello =
+                                JsonSerializer.SerializeToUtf8Bytes
+                                    {| version = 1
+                                       token = access.Token
+                                       generation = generation
+                                       run_id = run
+                                       observation_id = observation
+                                       actions = actions
+                                       latency_budget = latency
+                                       inference_seconds = inferenceSeconds
+                                       profile_id = cached |> Option.map _.ProfileId |}
+
+                            do! socket.SendAsync(ReadOnlyMemory hello, WebSocketMessageType.Text, true, budget.Token)
+                            use! reply = DesktopTaskWire.receive socket budget.Token
+                            stage <- "planning"
+                            let root = reply.RootElement
+                            let fingerprint = MotionJson.text (root.GetProperty "profile_id")
+
+                            let model =
+                                match cached with
+                                | Some model when model.ProfileId = fingerprint -> model
+                                | _ ->
+                                    let profile = root.GetProperty "profile"
+
+                                    if profile.GetProperty("version").GetInt32() <> 1 then
+                                        invalidOp "Unsupported desktop task collision profile"
+
+                                    let cacheRoot =
+                                        Path.Combine(
+                                            Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData,
+                                            "Axol.Controller",
+                                            "desktop-task-models"
+                                        )
+
+                                    let model = MotionModel.load cacheRoot profile
+                                    lock gate (fun () -> taskModel <- Some model)
+                                    model
+
+                            if model.ProfileId <> fingerprint || model.Simulation <> simulation then
+                                invalidOp "Desktop task profile or mode changed"
+
+                            let request = MotionJson.text (root.GetProperty "request")
+                            let context = JsonSerializer.SerializeToElement {| |}
+
+                            let! plan =
+                                MotionPlanning.plan MotionPlanning.defaults model request context ignore budget.Token
+                                |> fun work -> Async.StartAsTask(work, cancellationToken = budget.Token)
+
+                            let payload = DesktopTaskWire.pack plan
+                            stage <- "submission"
+
+                            do!
+                                socket.SendAsync(
+                                    ReadOnlyMemory payload,
+                                    WebSocketMessageType.Binary,
+                                    true,
+                                    budget.Token
+                                )
+
+                            use! _receipt = DesktopTaskWire.receive socket budget.Token
+                            return Ok()
+                        }
+                        |> Async.AwaitTask
+            with error ->
+                return Error $"Desktop task {stage} failed. {MotionGeometry.errorText error}"
+        }
+        |> Async.StartAsTask
 
     member _.Verify(run, access, simulation, endpoint, model, condition) =
         task {

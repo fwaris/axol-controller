@@ -16,7 +16,7 @@ module SurfaceClearance =
     let minimum (model: MotionModel) =
         model.MinimumTipHeight |> Option.map (fun h -> h + SurfacePolicy.Margin)
 
-    let lowest (model: MotionModel) (frames: Map<string, Pose>) =
+    let lowestGripper (model: MotionModel) (frames: Map<string, Pose>) =
         if
             model.Surfaces.Length <> 6
             || model.Surfaces |> List.exists (fun p -> p.Vertices.IsEmpty)
@@ -33,10 +33,32 @@ module SurfaceClearance =
              |> List.min))
         |> List.minBy snd
 
-    let describe (failure: SurfaceViolation) =
-        $"Gripper surface clearance: {failure.Part} reaches {failure.Height:F4} m; requires {failure.Minimum:F4} m including 10 mm clearance. Hold retained; supervised recovery required if already below the floor."
+    let private minByHeight a b = if snd a <= snd b then a else b
 
-    let checkFrames (model: MotionModel) frames =
+    let elbowHeight (model: MotionModel) (frames: Map<string, Pose>) side =
+        let link = side + "_e2"
+
+        let envelope =
+            model.Envelope
+            |> List.tryFind (fun part -> part.Link = link && part.Corners.Length = 8)
+            |> Option.defaultWith (fun () -> invalidOp $"Missing modeled {side} elbow envelope")
+
+        let frame = frames[link]
+
+        envelope.Corners
+        |> List.map (fun point -> (Geometry.add frame.Position (Geometry.rotate frame.Orientation point)).Z)
+        |> List.min
+
+    let private lowestElbow model frames =
+        minByHeight ("left_elbow", elbowHeight model frames "left") ("right_elbow", elbowHeight model frames "right")
+
+    let lowest (model: MotionModel) frames =
+        minByHeight (lowestGripper model frames) (lowestElbow model frames)
+
+    let describe (failure: SurfaceViolation) =
+        $"Scene height clearance: {failure.Part} reaches {failure.Height:F4} m; requires {failure.Minimum:F4} m including 10 mm clearance. Hold retained; supervised recovery required if already below the floor."
+
+    let private checkFramesWith lowest (model: MotionModel) frames =
         match minimum model with
         | None -> ()
         | Some floor ->
@@ -50,12 +72,17 @@ module SurfaceClearance =
                           Minimum = floor }
                 )
 
+    let checkFrames model frames = checkFramesWith lowest model frames
+
+    let checkElbows model frames =
+        checkFramesWith lowestElbow model frames
+
     let checkPose model q =
         checkFrames model (MotionModel.frames model q)
 
     /// The controller linearly interpolates joint samples. A sum of link lengths
     /// bounds each vertex's displacement under every upstream joint rotation.
-    let checkPath (model: MotionModel) (rows: float list list) (token: CancellationToken) =
+    let private checkPathWith lowest (model: MotionModel) (rows: float list list) (token: CancellationToken) =
         match minimum model with
         | None -> ()
         | Some floor ->
@@ -79,7 +106,7 @@ module SurfaceClearance =
 
                 if min ha hb - displacement < floor then
                     if depth >= 16 then
-                        invalidOp "Cannot certify gripper clearance between trajectory samples"
+                        invalidOp "Cannot certify scene height clearance between trajectory samples"
 
                     let middle = List.map2 (fun x y -> (x + y) * 0.5) a b
                     let hm = height middle
@@ -98,8 +125,70 @@ module SurfaceClearance =
                     (first, height first)
                 |> ignore
 
-    /// Bounded vertical IK; no jaws or horizontal/orientation targets are changed.
-    let private liftPose (model: MotionModel) desired (original: float list) (token: CancellationToken) =
+    let checkPath model rows token = checkPathWith lowest model rows token
+
+    let checkElbowPath model rows token =
+        checkPathWith lowestElbow model rows token
+
+    let private elbowDetour (model: MotionModel) floor side offset (original: float list) (token: CancellationToken) =
+        let originalFrames = MotionModel.frames model original
+        let initialHeight = elbowHeight model originalFrames side
+
+        if initialHeight >= floor || initialHeight < floor - 0.015 then
+            invalidOp "Predicted elbow is outside the bounded splay repair range"
+
+        let sign = if offset = 0 then 1. else -1.
+        let link = side + "_e2"
+        let originalY = originalFrames[link].Position.Y
+        let originalHand = originalFrames[side + "_gripper"]
+
+        let target =
+            { originalHand with
+                Position = Geometry.add originalHand.Position (Geometry.v 0. 0. 0.0001) }
+
+        let chain = if offset = 0 then model.Left else model.Right
+        let seed = original |> List.skip offset |> List.take 7
+
+        let options =
+            { Solver.defaults with
+                PositionTolerance = 0.00004
+                OrientationTolerance = Math.PI / 1800.
+                MaxIterations = 60 }
+
+        [ for joint in 0..3 do
+              for delta in [ -0.045; 0.045; -0.09; 0.09; -0.15; 0.15 ] do
+                  token.ThrowIfCancellationRequested()
+
+                  let perturbed =
+                      seed
+                      |> List.mapi (fun i value ->
+                          let bound = model.Limits[offset + i]
+                          Math.Clamp(value + (if i = joint then delta else 0.), bound.Lower, bound.Upper))
+
+                  match Solver.solveNear options 0.2 chain target perturbed with
+                  | Failed _ -> ()
+                  | Solved solution ->
+                      let changes = List.map2 (fun a b -> abs (a - b)) seed solution.Angles
+
+                      if List.max changes <= 0.18 then
+                          let candidate =
+                              List.take offset original @ solution.Angles @ List.skip (offset + 7) original
+
+                          let frames = MotionModel.frames model candidate
+                          let outward = sign * (frames[link].Position.Y - originalY)
+
+                          if
+                              outward > 0.00001
+                              && outward <= 0.06
+                              && elbowHeight model frames side >= floor + 0.002
+                          then
+                              yield List.sumBy (fun d -> d * d) changes, candidate ]
+        |> List.sortBy fst
+        |> List.tryHead
+        |> Option.map snd
+        |> Option.defaultWith (fun () -> invalidOp "No bounded outward elbow correction meets scene height clearance")
+
+    let private liftPose repairElbows (model: MotionModel) desired (original: float list) (token: CancellationToken) =
         let options =
             { Solver.defaults with
                 PositionTolerance = 0.0001
@@ -118,7 +207,7 @@ module SurfaceClearance =
             let low =
                 model.Surfaces
                 |> List.filter (fun p -> p.Link = side + "_gripper")
-                |> List.collect (fun p -> p.Vertices)
+                |> List.collect _.Vertices
                 |> List.map (fun p -> (Geometry.add frame.Position (Geometry.rotate frame.Orientation p)).Z)
                 |> List.min
 
@@ -138,30 +227,37 @@ module SurfaceClearance =
                 match Solver.solveNear options 0.5 chain target seed with
                 | Failed _ -> invalidOp "Cannot lift prediction within the gripper surface correction bound"
                 | Solved result ->
-                    let next =
+                    q <-
                         if offset = 0 then
-                            result.Angles @ (q |> List.skip 7)
+                            result.Angles @ List.skip 7 q
                         else
-                            (q |> List.take 7) @ result.Angles
+                            List.take 7 q @ result.Angles
 
-                    let actual = (MotionModel.frames model next)[side + "_gripper"]
-                    let delta = Geometry.subtract actual.Position frame.Position
+            let splay =
+                repairElbows && elbowHeight model (MotionModel.frames model q) side < floor
 
-                    let relative =
-                        Geometry.multiply (Geometry.conjugate frame.Orientation) actual.Orientation
+            if splay then
+                q <- elbowDetour model floor side offset q token
 
-                    let angle = 2. * acos (min 1. (abs relative.W))
+            if splay || lift > 0. then
+                let actual = (MotionModel.frames model q)[side + "_gripper"]
+                let delta = Geometry.subtract actual.Position frame.Position
 
-                    if
-                        sqrt (delta.X * delta.X + delta.Y * delta.Y) > 0.001
-                        || delta.Z < -1e-9
-                        || delta.Z > 0.030
-                        || angle > Math.PI / 180.
-                    then
-                        invalidOp "Surface correction exceeds horizontal, vertical or orientation bounds"
+                let relative =
+                    Geometry.multiply (Geometry.conjugate frame.Orientation) actual.Orientation
 
-                    maximumLift <- max maximumLift delta.Z
-                    q <- next
+                let angle = 2. * acos (min 1. (abs relative.W))
+
+                if
+                    sqrt (delta.X * delta.X + delta.Y * delta.Y) > 0.001
+                    || delta.Z < -1e-9
+                    || delta.Z > 0.030
+                    || angle > Math.PI / 180.
+                    || (splay && lift = 0. && Geometry.norm delta > 0.001)
+                then
+                    invalidOp "Surface correction exceeds horizontal, vertical or orientation bounds"
+
+                maximumLift <- max maximumLift delta.Z
 
         checkPose model q
         let _, low = lowest model (MotionModel.frames model q)
@@ -171,9 +267,42 @@ module SurfaceClearance =
 
         q, maximumLift
 
+    let private approach (model: MotionModel) floor (start: float list) (first: float list) token =
+        let arms row =
+            List.take 7 row @ (row |> List.skip 8 |> List.take 7)
 
-    /// Task predictions may be raised; keep their original jaws and ordered prefix.
-    let repair (model: MotionModel) (rows: float list list) (token: CancellationToken) =
+        let measured, predicted = arms start, arms first
+        let _, rawGripper = lowestGripper model (MotionModel.frames model predicted)
+
+        if rawGripper >= floor - 0.0299 then
+            None
+        else
+            // This is only a stationary approach to the first prediction. Keep the measured jaws.
+            [ 0.75; 0.5; 0.375; 0.25; 0.125; 0.0625 ]
+            |> List.tryPick (fun fraction ->
+                let target = List.map2 (fun a b -> a + fraction * (b - a)) measured predicted
+                let moved = List.map2 (fun a b -> abs (a - b)) measured target |> List.max
+
+                if
+                    moved < Math.PI / 360.
+                    || snd (lowest model (MotionModel.frames model target)) < floor + 0.002
+                then
+                    None
+                else
+                    try
+                        checkPath model [ measured; target ] token
+                        Some(List.take 7 target @ [ start[7] ] @ List.skip 7 target @ [ start[15] ], fraction)
+                    with
+                    | SurfaceRejected _
+                    | :? InvalidOperationException -> None)
+
+    /// Preserve the original jaws and ordered prefix, or hold the observed jaws on a partial approach.
+    let repairWithApproach
+        (model: MotionModel)
+        (start: float list option)
+        (rows: float list list)
+        (token: CancellationToken)
+        =
         let arms row =
             List.take 7 row @ (row |> List.skip 8 |> List.take 7)
 
@@ -183,14 +312,14 @@ module SurfaceClearance =
         let adjust row =
             match minimum model with
             | None -> row
-            | Some floor -> liftPose model floor (arms row) token |> fst |> (fun q -> native q row)
+            | Some floor -> liftPose true model floor (arms row) token |> fst |> (fun q -> native q row)
 
         match minimum model with
-        | None -> rows, rows.Length
-        | Some _ ->
+        | None -> rows, rows.Length, None
+        | Some floor ->
             let rec collect accepted rest =
                 match rest with
-                | [] -> List.rev accepted, rows.Length
+                | [] -> List.rev accepted, rows.Length, None
                 | row :: tail ->
                     let adjusted =
                         try
@@ -203,10 +332,17 @@ module SurfaceClearance =
                     | Ok next -> collect (next :: accepted) tail
                     | Error reason ->
                         match accepted with
-                        | [] -> invalidOp ("No safe task prefix fits gripper surface clearance: " + reason)
-                        | last :: _ -> List.rev accepted @ List.replicate rest.Length last, accepted.Length
+                        | [] ->
+                            match start |> Option.bind (fun observed -> approach model floor observed row token) with
+                            | Some(target, fraction) -> List.replicate rows.Length target, 1, Some fraction
+                            | None -> invalidOp ("No safe task prefix meets scene height clearance: " + reason)
+                        | last :: _ -> List.rev accepted @ List.replicate rest.Length last, accepted.Length, None
 
             collect [] rows
+
+    let repair model rows token =
+        let repaired, count, _ = repairWithApproach model None rows token
+        repaired, count
 
     /// Adjust only interior waypoints. Start and requested destination remain exact.
     /// Each correction is bounded against the immutable original route, preventing
@@ -228,7 +364,7 @@ module SurfaceClearance =
                 List.map2 (fun a b -> a + (b - a) * fraction) original[edge] original[edge + 1]
 
             let adjust phase =
-                liftPose model (floor + 0.002) (at phase) token
+                liftPose false model (floor + 0.002) (at phase) token
 
             let anchors =
                 points
@@ -268,6 +404,6 @@ module SurfaceClearance =
                         invalidOp "Height detour made no progress"
 
                     refine (attempt + 1) ((phase, q, lift) :: anchors |> List.sortBy (fun (t, _, _) -> t))
-                | _ -> invalidOp "No bounded upward detour meets the gripper surface minimum"
+                | _ -> invalidOp "No bounded upward detour meets the scene height minimum"
 
             refine 0 anchors

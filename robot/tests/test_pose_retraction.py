@@ -88,3 +88,22 @@ class RetractionTests(unittest.TestCase):
         measured=[-0.1804671288, -0.5560619235, -0.04450583458, 1.909564734, 0.2281146049, -0.3070169687, -0.3959008455, 0.7785913944, 0.230034411, 0.2111847401, -2.09352231, 0.001221656799, 0.2372069359, 0.08232796192]
         with self.assertRaisesRegex(ValueError,'right gripper 0.4437 m < starting limit 0.4460 m'):
             entry(self.model,measured,self.action)
+
+    def test_live_start_bound_is_unchanged_and_identifies_the_measured_surface(self):
+        plan=copy.deepcopy(self.result)
+        matched=False
+        for joint in range(7,14):
+            for delta in (-.003,.003):
+                measured=np.asarray(START).copy();measured[joint]+=delta
+                c=self.controller(measured)
+                try:check_live(c,plan,START)
+                except ValueError as error:
+                    if str(error).startswith('Upward recovery measured'):
+                        self.assertIn('right_',str(error))
+                        self.assertIn('requires',str(error))
+                        self.assertIn('start ',str(error))
+                        self.assertIn('tabletop 0.4510 m',str(error))
+                        matched=True
+                        break
+            if matched:break
+        self.assertTrue(matched,'Existing start-height bound must still stop a measured dip')

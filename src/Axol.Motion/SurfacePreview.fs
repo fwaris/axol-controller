@@ -41,9 +41,10 @@ module SurfacePreview =
                     // They are never transmitted or installed as movement authority.
                     let numerical =
                         [ for property in action.EnumerateObject() do
-                              if property.Name <> "kind" then
+                              if property.Name <> "kind" && property.Name <> "surface_retarget_policy" then
                                   yield property.Name, MotionResult.raw property.Value ]
                         @ [ "kind", MotionResult.value "task_policy"
+                            "surface_retarget_policy", MotionResult.value TaskSurfaceRetarget.policy
                             "operator_direct", MotionResult.value true
                             "operator_token", MotionResult.value (string Guid.Empty)
                             "run_id", MotionResult.value (string Guid.Empty)
@@ -70,7 +71,7 @@ module SurfacePreview =
                     let planned = TaskPlanner.plan model (request.GetRawText()) request token
 
                     Some(planned.GetProperty "links"),
-                    "Height-checked route shown in blue; raw prediction retains its original timing. Start plans again from fresh measurements."
+                    "Height-checked elbows-up route shown in blue; raw prediction retains its original timing. Start plans again from fresh measurements."
                 with
                 | :? OperationCanceledException -> reraise ()
                 | error -> None, ("No corrected route: " + MotionGeometry.errorText error)

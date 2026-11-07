@@ -56,7 +56,7 @@ class SurfaceClearanceTests(unittest.TestCase):
         for value in (True, float('nan'), float('inf'), -1., 2., '0.51'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 height_floor(dict(binding(.51), minimum_tip_height=value))
-        for key, value in [('tip_height_version', 1), ('tip_height_version', True),
+        for key, value in [('tip_height_version', 2), ('tip_height_version', True),
                            ('gripper_surface_margin', 0), ('gripper_surface_geometry', 'old')]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 height_floor(dict(binding(.51), **{key: value}))
@@ -84,8 +84,24 @@ class SurfaceClearanceTests(unittest.TestCase):
             return frames
         with patch('preparation_kinematics.transforms', side_effect=dipping):
             check_rows(self.model, [a, b], .451)
-            with self.assertRaisesRegex(ValueError, 'Gripper surface clearance'):
+            with self.assertRaisesRegex(ValueError, 'Scene height clearance'):
                 check_path(self.model, [a, b], .451)
+
+    def test_elbow_dip_rejects_path_even_with_clear_grippers(self):
+        a, b = Q.copy(), Q.copy()
+        a[6], b[6] = -.5, .5
+
+        def dipping(model, rows):
+            # Isolate the elbow dip from the wrist-dependent gripper geometry.
+            frames = {name: np.repeat(frame, len(rows), axis=0)
+                      for name, frame in transforms(model, Q[None, :]).items()}
+            frames['left_e2'][:, 2, 3] = .35 + .6 * np.abs(np.asarray(rows)[:, 6])
+            return frames
+
+        with patch('preparation_kinematics.transforms', side_effect=dipping):
+            check_rows(self.model, [a, b], .43)
+            with self.assertRaisesRegex(ValueError, r'left_elbow reaches .* requires 0.4400'):
+                check_path(self.model, [a, b], .43)
 
     def test_fsharp_repair_is_independently_accepted_with_full_path_guard(self):
         from app_planner_fixture import plan
@@ -115,6 +131,109 @@ class SurfaceClearanceTests(unittest.TestCase):
         bad['surface_repair']['rows'][18][0] += .2
         with self.assertRaises(ValueError):
             verify_repair(self.model, projected, bad, .451)
+
+    def test_low_predicted_elbow_is_repaired_before_the_task_moves(self):
+        from app_planner_fixture import plan
+        from preparation_geometry import default_pose_target
+        from tip_height import elbow_lows, gripper_lows
+
+        standard = default_pose_target('preparation_default_table')
+        wide = default_pose_target('preparation_default_table_splayed')
+
+        def sample(phase):
+            q = standard + phase * (wide - standard)
+            return np.r_[q[:7], .4, q[7:], .7]
+
+        start = sample(.45)
+        actions = np.asarray([sample(phase) for phase in np.linspace(.22, .28, 32)])
+        before = transforms(self.model, actions[:, SLOTS])
+        self.assertLess(float(np.max(dict(elbow_lows(self.model, before))['left_elbow'])), .51)
+        self.assertGreater(min(float(np.min(z)) for _, z in gripper_lows(self.model, before)), .51)
+
+        action = dict(kind='task_policy', state=start.tolist(), actions=actions.tolist(),
+                      operator_direct=True, operator_token='00000000-0000-0000-0000-000000000001',
+                      run_id='00000000-0000-0000-0000-000000000002',
+                      observation_id='00000000-0000-0000-0000-000000000003',
+                      table_mode='model_led', task_execution_policy='bounded_prefix_v1',
+                      joint_target_policy='range_margin_10pct_v1', continuity_version=1,
+                      observation_budget=dict(version=1, age_seconds=0., force_prefix=False),
+                      latency_budget=1., **binding(.50))
+        result = plan(dict(start=start[SLOTS].tolist(), action=action), True)
+        self.assertEqual(32, result['surface_repair']['accepted_steps'])
+        repaired = verify_repair(self.model, actions, result, .50)
+        np.testing.assert_array_equal(repaired[:, 7:], actions[:, 7:])
+        self.assertGreater(np.max(np.abs(np.array(result['path']) - start[SLOTS])), .001)
+        check_path(self.model, result['path'], .50)
+
+        tampered = copy.deepcopy(result)
+        tampered['surface_repair']['rows'][0][8] += .0001
+        with self.assertRaises(ValueError):
+            verify_repair(self.model, actions, tampered, .50)
+
+    def height_task(self, start, actions, continuous):
+        action = dict(kind='task_policy', state=start.tolist(), actions=actions.tolist(),
+                      operator_direct=True, operator_token='00000000-0000-0000-0000-000000000001',
+                      run_id='00000000-0000-0000-0000-000000000002',
+                      observation_id='00000000-0000-0000-0000-000000000003',
+                      table_mode='model_led', task_execution_policy='bounded_prefix_v1',
+                      joint_target_policy='range_margin_10pct_v1',
+                      observation_budget=dict(version=1, age_seconds=0., force_prefix=False),
+                      latency_budget=1., **binding(.50))
+        if continuous:
+            action['continuity_version'] = 1
+        return dict(start=start[SLOTS].tolist(), action=action)
+
+    def test_excessively_low_first_gripper_can_make_a_safe_partial_approach(self):
+        from app_planner_fixture import plan
+        from preparation_geometry import default_pose_target
+        from tip_height import gripper_lows
+
+        wide = default_pose_target('preparation_default_table_splayed')
+        start = np.r_[wide[:7], .4, wide[7:], .7]
+        actions = np.broadcast_to(start, (32, 16)).copy()
+        actions[:, 0] -= .35
+        actions[:, [7, 15]] = [.1, .9]
+        self.assertLess(min(value for _, value in gripper_lows(self.model, self.model.transforms(actions[0, SLOTS]))), .480)
+
+        for continuous in (False, True):
+            with self.subTest(continuous=continuous):
+                result = plan(self.height_task(start, actions, continuous), True)
+                repair = result['surface_repair']
+                self.assertEqual(1, repair['accepted_steps'])
+                self.assertGreater(repair['approach_scale'], 0.)
+                self.assertLess(repair['approach_scale'], 1.)
+                path = np.asarray(result['path16'])
+                np.testing.assert_allclose(path[:, [7, 15]], np.broadcast_to(start[[7, 15]], (len(path), 2)), atol=1e-10)
+                self.assertGreater(np.max(np.abs(path[-1, SLOTS] - start[SLOTS])), .008)
+                check_path(self.model, result['path'], .50)
+                with self.assertRaisesRegex(ValueError, 'stationary task'):
+                    verify_repair(self.model, actions, result, .50)
+                changed = copy.deepcopy(result)
+                changed['surface_repair']['rows'][0][7] = .1
+                with self.assertRaisesRegex(ValueError, 'jaws held'):
+                    verify_repair(self.model, actions, changed, .50, start)
+
+    def test_lift_and_elbow_splay_can_repair_the_same_predicted_arm(self):
+        from app_planner_fixture import plan
+        from preparation_geometry import default_pose_target
+        from tip_height import elbow_lows, gripper_lows
+
+        standard = default_pose_target('preparation_default_table')
+        wide = default_pose_target('preparation_default_table_splayed')
+        q = standard + .22 * (wide - standard)
+        q[4] -= .4
+        first = np.r_[q[:7], .4, q[7:], .7]
+        frames = self.model.transforms(q)
+        self.assertLess(dict(elbow_lows(self.model, frames))['left_elbow'], .51)
+        self.assertLess(min(value for name, value in gripper_lows(self.model, frames) if name.startswith('left_')), .51)
+        actions = np.broadcast_to(first, (32, 16)).copy()
+        start = np.r_[wide[:7], .4, wide[7:], .7]
+        result = plan(self.height_task(start, actions, True), True)
+        self.assertEqual(32, result['surface_repair']['accepted_steps'])
+        self.assertIsNone(result['surface_repair'].get('approach_scale'))
+        repaired = verify_repair(self.model, actions, result, .50)
+        self.assertGreaterEqual(dict(elbow_lows(self.model, self.model.transforms(repaired[0, SLOTS])))['left_elbow'], .512 - 1e-9)
+        check_path(self.model, result['path'], .50)
 
     def test_guarded_continuous_handoff_keeps_c2_and_validated_stopping_path(self):
         from app_planner_fixture import plan
@@ -167,7 +286,7 @@ class SurfaceClearanceTests(unittest.TestCase):
         self.assertEqual(VERSION, result['tip_height_version'])
         np.testing.assert_array_equal(Q, result['target'])
         request['action'].update(binding(.451))
-        with self.assertRaisesRegex(ValueError, 'Gripper surface clearance'):
+        with self.assertRaisesRegex(ValueError, 'Scene height clearance'):
             plan(request, True)
         request['action'].update(binding(.43))
         text = json.dumps(request, separators=(',', ':'))

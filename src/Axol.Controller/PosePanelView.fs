@@ -223,7 +223,7 @@ module PosePanelView =
             | _ -> model.PosePanel.Selected
 
         stack
-            [ for pose, description in [ VrReady, "Slightly bent elbows."; TableReady, "Recorded operating pose." ] do
+            [ for pose, description in [ VrReady, "Slightly bent elbows."; TableReady, "Raised grippers." ] do
                   Button.create
                       [ Button.name (
                             if pose = VrReady then
@@ -612,19 +612,120 @@ module PosePanelView =
 
 
     let view (model: Model) dispatch : IView =
-        let selected = model.PosePanel.Selected
-        let target = selected |> Option.defaultValue Axol.Motion.VrReady
+        let target = PosePanelState.tableReady model.PosePanel
 
         let available =
             model.Workspace.Run.IsNone
+            && model.Operator.Request.IsNone
             && (model.Arms.Telemetry
                 |> Option.forall (fun arm -> arm.Phase <> MovingArms && arm.Phase <> PlanningArms))
 
-        let canAct = selected.IsSome && OperatorControls.poseActionsAvailable model
+        let supported =
+            target <> TableReadySplayed || model.Operator.SplayedTableReadySupported
+
+        let canAct = OperatorControls.poseActionsAvailable model
+        let canMoveTable = supported && canAct
 
         stack
             [ button "BackFromPoses" "← Back" true (PoseControls ClosePosePanel) dispatch
               text "Set pose" 20.
+              CheckBox.create
+                  [ CheckBox.name "SplayTableReady"
+                    CheckBox.content "Splay elbows"
+                    CheckBox.isChecked model.PosePanel.SplayTableReady
+                    CheckBox.isEnabled (available && model.Operator.Intent.IsNone)
+                    CheckBox.onClick (fun event ->
+                        match event.Source with
+                        | :? CheckBox as control ->
+                            dispatch (PoseControls(SetTableReadySplay(control.IsChecked.GetValueOrDefault())))
+                        | _ -> ()) ]
+              |> View.withKey "SplayTableReady"
+
+              if model.Session.Stage = Ready && not supported then
+                  text "Reconnect with the matching adapter to use splayed elbows." 12.
+
+              row
+                  [ button
+                        "PreviewOperatorPose"
+                        "Preview Table ready"
+                        canMoveTable
+                        (Operator(RequestOperator(PreviewOperatorPose target)))
+                        dispatch
+                    button
+                        "MoveOperatorPose"
+                        "Move to Table ready"
+                        canMoveTable
+                        (Operator(RequestOperator(MoveOperatorPose target)))
+                        dispatch ]
+
+              match OperatorControls.stereoDepth model with
+              | Some { Review = Some review } ->
+                  if not review.Held then
+                      button
+                          "HoldForStereoReview"
+                          "Enable arm hold & refresh review"
+                          canAct
+                          (Operator(RequestOperator(HoldForStereoReview review.ReducedMargin)))
+                          dispatch
+                  elif System.Diagnostics.Stopwatch.GetTimestamp() >= review.ExpiresAt then
+                      button
+                          "RefreshStereoReview"
+                          "Refresh expired review"
+                          canAct
+                          (Operator(RequestOperator(ReviewStereoRoute review.ReducedMargin)))
+                          dispatch
+                  else
+                      if review.RaisedReady then
+                          text
+                              "Verify the upward sweep is clear. This raises the arms from their current height into normal clearance."
+                              12.
+                      elif review.ReducedMargin then
+                          text "Verify the sweep locally. This move uses 2 mm above the configured tabletop." 12.
+
+                      if not review.Conflicts.IsEmpty then
+                          text $"Override applies only to the {review.Conflicts.Length} marked cells on this route." 12.
+
+                      button
+                          "MoveReviewedStereo"
+                          (if review.RaisedReady then
+                               "Raise to Table ready once"
+                           elif review.ReducedMargin then
+                               "Override clearance & move once"
+                           else
+                               "Override marked cells & move once")
+                          (canAct
+                           && model.Workspace.ShowVisualization
+                           && (not model.Workspace.Compact || model.Workspace.ShowSimulation))
+                          (Operator(RequestOperator(MoveReviewedStereo review.PlanId)))
+                          dispatch
+              | Some depth when depth.Blocked.IsSome || depth.HeightOverrideAvailable ->
+                  button
+                      "ReviewStereoRoute"
+                      (if depth.HeightOverrideAvailable then
+                           "Review clearance override"
+                       else
+                           "Review stereo override route")
+                      canAct
+                      (Operator(RequestOperator(ReviewStereoRoute depth.HeightOverrideAvailable)))
+                      dispatch
+              | _ -> ()
+
+              row
+                  [ button
+                        "PreviewVrReady"
+                        "Preview VR ready"
+                        canAct
+                        (Operator(RequestOperator(PreviewOperatorPose VrReady)))
+                        dispatch
+                    button
+                        "MoveVrReady"
+                        "Move to VR ready"
+                        canAct
+                        (Operator(RequestOperator(MoveOperatorPose VrReady)))
+                        dispatch ]
+
+              text model.Operator.Notice 13.
+
               let footprint =
                   if model.Workspace.TableMode = MeasuredTable then
                       "Measured footprint required"
@@ -634,7 +735,8 @@ module PosePanelView =
               let heightGuard =
                   if model.Workspace.TipHeightEnabled then
                       match PolicyTrial.minimumTipHeight model.Policy with
-                      | Ok height -> $"grippers ≥ {height + Axol.Motion.SurfacePolicy.Margin:F3} m everywhere"
+                      | Ok height ->
+                          $"elbows and grippers ≥ {height + Axol.Motion.SurfacePolicy.Margin:F3} m everywhere"
                       | Error error -> error
                   else
                       "global height limit off"
@@ -698,70 +800,47 @@ module PosePanelView =
                   model
                   dispatch
 
-              for pose, description in
-                  [ Axol.Motion.VrReady, "Slightly bent elbows"
-                    Axol.Motion.TableReady, "Recorded operating pose" ] do
-                  button
-                      (if pose = Axol.Motion.VrReady then
-                           "SelectVrReady"
-                       else
-                           "SelectTableReady")
-                      (Axol.Motion.DefaultPose.name pose + " · " + description)
-                      available
-                      (PoseControls(SelectDefaultPose pose))
+              if model.Workspace.TipHeightEnabled && model.Operator.ElbowSplaySupported then
+                  details
+                      "ElbowSplay"
+                      "Recovery for an elbow below the height limit"
+                      [ text
+                            "Preview a short outward lift from the current posture while the grippers hold position."
+                            12.
+                        if not (OperatorPolicy.armsReady model) then
+                            button
+                                "HoldForElbowSplay"
+                                "Park & enable arm hold"
+                                (OperatorControls.poseActionsAvailable model)
+                                (Operator(RequestOperator(SelectOperatorMode ArmsMode)))
+                                dispatch
+                        else
+                            button
+                                "PreviewElbowSplay"
+                                "Preview elbow splay"
+                                (OperatorControls.poseActionsAvailable model)
+                                (Operator(RequestOperator PreviewElbowSplay))
+                                dispatch
+
+                            match model.Workspace.Preparation.Plan with
+                            | Some plan when plan.Kind = SplayClearance ->
+                                text
+                                    $"~{plan.Duration:F0} s · left sweep {plan.Bounds.Left:F3} m · right sweep {plan.Bounds.Right:F3} m"
+                                    12.
+
+                                text
+                                    "Verify locally that the elbow is free of contact and the outward sweep is clear."
+                                    12.
+
+                                button
+                                    "MoveElbowSplay"
+                                    "Sweep clear · Move"
+                                    (OperatorControls.poseActionsAvailable model && model.Workspace.ShowVisualization)
+                                    (Operator(RequestOperator(MoveReviewedElbowSplay plan.Id)))
+                                    dispatch
+                            | _ -> () ]
+                      model
                       dispatch
-
-              row
-                  [ button
-                        "PreviewOperatorPose"
-                        "Preview"
-                        canAct
-                        (Operator(RequestOperator(PreviewOperatorPose target)))
-                        dispatch
-                    button
-                        "MoveOperatorPose"
-                        ("Move to " + Axol.Motion.DefaultPose.name target)
-                        canAct
-                        (Operator(RequestOperator(MoveOperatorPose target)))
-                        dispatch ]
-
-              match OperatorControls.stereoDepth model with
-              | Some { Review = Some review } ->
-                  if not review.Held then
-                      button
-                          "HoldForStereoReview"
-                          "Enable arm hold & refresh review"
-                          canAct
-                          (Operator(RequestOperator HoldForStereoReview))
-                          dispatch
-                  elif System.Diagnostics.Stopwatch.GetTimestamp() >= review.ExpiresAt then
-                      button
-                          "RefreshStereoReview"
-                          "Refresh expired stereo review"
-                          canAct
-                          (Operator(RequestOperator ReviewStereoRoute))
-                          dispatch
-                  else
-                      text $"Override applies only to the {review.Conflicts.Length} marked cells on this route." 12.
-
-                      button
-                          "MoveReviewedStereo"
-                          "Override marked cells & move once"
-                          (canAct
-                           && model.Workspace.ShowVisualization
-                           && (not model.Workspace.Compact || model.Workspace.ShowSimulation))
-                          (Operator(RequestOperator(MoveReviewedStereo review.PlanId)))
-                          dispatch
-              | Some depth when depth.Blocked.IsSome ->
-                  button
-                      "ReviewStereoRoute"
-                      "Review stereo override route"
-                      canAct
-                      (Operator(RequestOperator ReviewStereoRoute))
-                      dispatch
-              | _ -> ()
-
-              text model.Operator.Notice 13.
 
               match model.Operator.Stage with
               | OperatorProblem _ -> button "PoseFailureDetails" "Details" true (Operator OpenOperatorDetails) dispatch

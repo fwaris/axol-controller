@@ -18,6 +18,7 @@ import numpy as np
 MAGIC=b'AXOLMOTION1\n'
 MAX_COMPRESSED=16*1024*1024
 MAX_DECODED=32*1024*1024
+MAX_TASK_UPLOAD=4*1024*1024
 
 
 def read_exact(stream,count):
@@ -101,7 +102,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     from arm_model import RATE,MAX_VEL,MAX_ACCEL,MAX_TIP_SPEED,vector
     from preparation_geometry import Envelope,normalization_reference,validate_forward_carry,require_carry_policy
     from sdk_collision import sdk_validate
-    from preparation_kinematics import validate,validate_measurement_span,all_tips
+    from preparation_kinematics import validate,validate_measurement_span,all_tips,check_sampled_cross_arm_path
     from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table,task_workspace,policy_target,policy_commands,projected_task_target,GRIPPER_TARGET_POLICY,TASK_EXECUTION_POLICY,JOINT_TARGET_POLICY,TASK_OBSERVATION_TIMEOUT,TASK_OBSERVATION_RESERVE
     action=request['action'];kind=action['kind']
     if kind!='surface_recovery' and isinstance(plan,dict) and ('surface_recovery_policy' in plan or plan.get('preparation_profile')=='surface_recovery'):
@@ -125,14 +126,19 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     if plan.get('planner')!='fsharp' or plan.get('collision_profile')!=profile:
         raise ValueError('App collision profile mismatch')
     if plan.get('digest')!=digest(request_text,profile,plan):raise ValueError('App plan/request integrity mismatch')
-    from preparation_geometry import DEFAULT_POSE_POLICY, DEFAULT_PROFILES, default_pose_target, gripper_bottoms
+    from preparation_geometry import DEFAULT_POSE_POLICY, DEFAULT_PROFILES, TABLE_PROFILES, scene_default_pose_target, gripper_bottoms
     default=kind in DEFAULT_PROFILES
     preparation=kind in ('preparation_raise','preparation_unfold') or default
     maximum=72001 if preparation else 18001
     path=_rows(plan.get('path'),14,maximum)
     from tip_height import height_floor, require_binding, check_path, verify_repair
     require_binding(plan, action)
-    if kind=='surface_recovery':
+    if plan.get('raised_ready_policy') is not None:
+        from raised_ready import validate as validate_raised_ready
+        validate_raised_ready(model,path,action,plan)
+        if plan.get('rest_contact_threshold')!=context.get('default_contact_threshold') or not context.get('default_contact_threshold',0)>0:
+            raise ValueError('Raised ready contact guard mismatch')
+    elif kind=='surface_recovery':
         from surface_recovery import validate_path,require_binding as require_recovery
         require_recovery(plan,action)
         validate_path(model,path,action)
@@ -165,7 +171,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         if not np.array_equal(path[0],start):raise ValueError('App preparation begins at another pose')
         goal=path[-1]
         table=None
-        if plan.get('pose_retraction') is not None and (kind!='preparation_default_table' or plan.get('rest_contact_threshold')!=context.get('default_contact_threshold') or not context.get('default_contact_threshold',0)>0):
+        if plan.get('pose_retraction') is not None and (kind not in TABLE_PROFILES or plan.get('rest_contact_threshold')!=context.get('default_contact_threshold') or not context.get('default_contact_threshold',0)>0):
             raise ValueError('Lift-first retraction contact guard mismatch')
         if kind=='preparation_raise':
             validate_forward_carry(model,goal)
@@ -174,7 +180,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                 raise ValueError('Matching compact default-pose support required')
             location=action['preparation_binding'].get('location')
             if (location=='unmodeled_scene' and action.get('operator_direct') is not True) or location not in ('away_from_table','at_table','unmodeled_scene') or (location=='at_table')!=('workspace' in action):raise ValueError('Confirm the current default-pose workspace')
-            if not np.allclose(goal,default_pose_target(kind),atol=1e-10,rtol=0.):raise ValueError('Default pose target changed')
+            if not np.allclose(goal,scene_default_pose_target(kind, model, action),atol=1e-10,rtol=0.):raise ValueError('Default pose target changed')
             minimum=None
             target_bottoms=gripper_bottoms(model,envelope,goal)
             bottoms={name:min(height,target_bottoms[name]) for name,height in bottoms.items()}
@@ -182,7 +188,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             if kind=='preparation_default_vr' and plan.get('rest_contact_threshold')!=context.get('default_contact_threshold'):raise ValueError('VR ready contact guard changed')
         else:
             from preparation_geometry import asset
-            state=asset('training_ready_pose.json')['native_state']
+            state=asset('training_ready_pose.json', model.id)['native_state']
             if not np.allclose(goal,state[:7]+state[8:15],atol=1e-10,rtol=0.):raise ValueError('Recorded training target changed')
             minimum=None
             table=workspace(action['workspace'])
@@ -198,7 +204,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         bounds=validate(model,envelope,path,limits,minimum,table,minimum_grippers=bottoms)
         if 'pose_depth_grid' in action:
             from pose_obstacles import check_path as check_depth_path
-            if kind != 'preparation_default_table' or plan.get('depth_request') != action.get('request_id'):
+            if kind not in TABLE_PROFILES or plan.get('depth_request') != action.get('request_id'):
                 raise ValueError('Matching depth-aware Table ready planner required')
             check_depth_path(model,envelope,span,action['pose_depth_grid'],action['request_id'])
             check_depth_path(model,envelope,path,action['pose_depth_grid'],action['request_id'])
@@ -226,9 +232,12 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         table_mode,table=task_workspace(action,kind)
         if plan.get('table_mode','measured')!=table_mode or plan.get('workspace')!=table:
             raise ValueError('App task environment binding mismatch')
-        for q in path:
-            model.cross_arm_clearance(q)
-            if table_mode=='measured':check_table(model,q,table)
+        if table_mode == 'measured':
+            for q in path:
+                model.cross_arm_clearance(q)
+                check_table(model, q, table)
+        else:
+            check_sampled_cross_arm_path(model, path)
         source=vector(action['state'],16)
         if kind=='policy':
             if not isinstance(action.get('task'),str) or not 1<=len(action['task'].strip())<=1000:raise ValueError('A bounded nonempty task is required')
@@ -260,7 +269,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                 if any(key in plan for key in ('joint_target_policy','joint_correction_count')):
                     raise ValueError('Unexpected task joint projection metadata')
                 predictions=np.asarray([policy_commands(row) if bounded and 'task_prefix' in plan else policy_target(model,row) for row in action['actions']])
-            predictions=verify_repair(model,predictions,plan,height_floor(action))
+            approach_start = source if bounded and action.get('splice') is None else None
+            predictions=verify_repair(model,predictions,plan,height_floor(action),approach_start,action)
             if operator_task:
                 import uuid
                 uuid.UUID(action.get('operator_token',''))
@@ -379,6 +389,31 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     return plan
 
 
+def accept_desktop_task(request_text, payload, simulate):
+    """Validate the uploaded samples against the robot-issued planning request."""
+    from app_motion_model import collision_context, model_bundle
+
+    began = time.perf_counter()
+    if not 0 < len(payload) <= MAX_TASK_UPLOAD:
+        raise ValueError("Desktop task upload exceeds its compressed size bound")
+    with gzip.GzipFile(fileobj=io.BytesIO(payload)) as compressed:
+        raw = compressed.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise ValueError("Desktop task upload exceeds its decoded size bound")
+    plan = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    request = json.loads(request_text)
+    if request.get("action", {}).get("kind") != "task_policy":
+        raise ValueError("Desktop upload requires an issued task request")
+    model, solver, _, _ = collision_context(simulate)
+    profile = model_bundle(simulate)["profile_id"]
+    ready = time.perf_counter()
+    accepted = accept_plan(model, solver, request, request_text, profile, plan, {})
+    accepted["_planner_timings"] = dict(
+        desktop_submission=True, app_roundtrip_seconds=0.,
+        robot_model_seconds=ready-began, robot_validation_seconds=time.perf_counter()-ready)
+    return accepted
+
+
 def plan_on_app(request,simulate=False):
     began=time.perf_counter()
     from app_motion_model import collision_context,model_bundle
@@ -390,7 +425,8 @@ def plan_on_app(request,simulate=False):
     bundle=model_bundle(simulate)
     model_ready=time.perf_counter()
     context={}
-    if request.get("action",{}).get("kind")in ("preparation_default_vr","preparation_default_table","surface_recovery"):
+    from preparation_geometry import DEFAULT_PROFILES
+    if request.get("action",{}).get("kind") in (*DEFAULT_PROFILES, "surface_recovery"):
         from sdk_reset import configured_rest_pose
         context["default_contact_threshold"]=configured_rest_pose(simulate)[1]
     if request.get('action',{}).get('kind')=='rest':

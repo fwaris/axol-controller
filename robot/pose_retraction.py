@@ -1,6 +1,7 @@
 """Independent lift-first Table ready validation. No route generation or motor imports."""
 import numpy as np
 from tip_height import height_floor,check_path
+from preparation_geometry import TABLE_PROFILES
 from surface_recovery import _entry,_validate_path,_check_live,_complete
 POLICY='lift_first_v1'
 ENTRY_MARGIN=-.005
@@ -19,7 +20,7 @@ def entry(model,q,message):
 def validate(model,path,action,plan):
     meta=plan.get('pose_retraction')
     count=meta.get('prefix_samples') if isinstance(meta,dict) else None
-    if (not isinstance(meta,dict) or action.get('kind')!='preparation_default_table' or action.get('pose_retraction_policy')!=POLICY
+    if (not isinstance(meta,dict) or action.get('kind') not in TABLE_PROFILES or action.get('pose_retraction_policy')!=POLICY
         or type(meta.get('version')) is not int or meta['version']!=VERSION or meta.get('policy')!=POLICY
         or type(count) is not int or not 2<=count<min(len(path),1202)
         or meta.get('prefix_duration')!=(count-1)/120.

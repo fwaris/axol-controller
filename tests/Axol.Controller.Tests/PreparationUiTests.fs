@@ -26,6 +26,8 @@ module PreparationUiTests =
                     { OperatorStateDefaults.empty with
                         Supported = true
                         RecoverySupported = true
+                        ElbowSplaySupported = true
+                        SplayedTableReadySupported = true
                         RetractionSupported = true
                         Stage = OperatorReady ArmsMode }
                 Workspace =
@@ -105,11 +107,28 @@ module PreparationUiTests =
                         PosePanel =
                             { model.PosePanel with
                                 IsOpen = true
-                                Selected = Some Axol.Motion.VrReady } }
+                                SplayTableReady = false
+                                Expanded = Set.add "ElbowSplay" model.PosePanel.Expanded } }
 
                 render ()
                 reachable "PreviewOperatorPose"
                 reachable "MoveOperatorPose"
+                reachable "PreviewVrReady"
+                reachable "MoveVrReady"
+
+                let splay =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? CheckBox as control when control.Name = "SplayTableReady" -> Some control
+                        | _ -> None)
+
+                splay.BringIntoView()
+                Dispatcher.UIThread.RunJobs()
+                Assert.True(splay.IsEffectivelyVisible)
+                Assert.False(splay.IsChecked.GetValueOrDefault())
+                Assert.Equal("Move to Table ready", string (button "MoveOperatorPose").Content)
+                Assert.DoesNotContain(window.GetVisualDescendants(), fun c -> c.Name = "SelectTableReadySplayed")
+                reachable "PreviewElbowSplay"
                 reachable "EditPoseTable"
                 reachable "BackFromPoses"
                 reachable "FreezeRobot"
@@ -121,8 +140,41 @@ module PreparationUiTests =
 
                 messages <- []
                 (button "PreviewOperatorPose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                Assert.Contains(Operator(RequestOperator(PreviewOperatorPose Axol.Motion.VrReady)), messages)
-                Assert.DoesNotContain(Operator(RequestOperator(MoveOperatorPose Axol.Motion.VrReady)), messages)
+                Assert.Contains(Operator(RequestOperator(PreviewOperatorPose Axol.Motion.TableReady)), messages)
+                Assert.DoesNotContain(Operator(RequestOperator(MoveOperatorPose Axol.Motion.TableReady)), messages)
+                messages <- []
+                (button "PreviewElbowSplay").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                Assert.Contains(Operator(RequestOperator PreviewElbowSplay), messages)
+                Assert.DoesNotContain(window.GetVisualDescendants(), fun c -> c.Name = "MoveElbowSplay")
+                messages <- []
+                splay.IsChecked <- Nullable true
+                splay.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+
+                Assert.Equal<PosePanelMessage list>(
+                    [ SetTableReadySplay true ],
+                    messages
+                    |> List.choose (function
+                        | PoseControls msg -> Some msg
+                        | _ -> None)
+                )
+
+                let updated, effects =
+                    ControllerState.updateCore (PoseControls(SetTableReadySplay true)) model
+
+                Assert.Empty effects
+                Assert.True(updated.PosePanel.SplayTableReady)
+                model <- updated
+
+                render ()
+                reachable "PreviewOperatorPose"
+                reachable "MoveOperatorPose"
+                messages <- []
+                (button "PreviewOperatorPose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                Assert.Contains(Operator(RequestOperator(PreviewOperatorPose Axol.Motion.TableReadySplayed)), messages)
+                messages <- []
+                Assert.Equal("Move to Table ready", string (button "MoveOperatorPose").Content)
+                (button "MoveOperatorPose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                Assert.Contains(Operator(RequestOperator(MoveOperatorPose Axol.Motion.TableReadySplayed)), messages)
                 save (sprintf "poses-%dx%d" (int width) (int height))
 
                 let online = model
@@ -171,10 +223,25 @@ module PreparationUiTests =
                                 Expanded = set [ "SetupAdvanced" ] } }
 
                 render ()
-                reachable "TableModelOff"
-                reachable "TableModelMeasured"
                 reachable "TipHeightOff"
                 reachable "TipHeightOn"
+
+                Assert.DoesNotContain(
+                    window.GetVisualDescendants(),
+                    function
+                    | :? TextBox as box -> box.Name = "WorkspaceTableFootprint"
+                    | _ -> false
+                )
+
+                model <-
+                    { model with
+                        PosePanel =
+                            { model.PosePanel with
+                                Expanded = Set.add "SetupMeasuredTable" model.PosePanel.Expanded } }
+
+                render ()
+                reachable "TableModelOff"
+                reachable "TableModelMeasured"
 
                 Assert.Contains(
                     window.GetVisualDescendants(),

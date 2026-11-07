@@ -97,12 +97,15 @@ type StereoRouteReview =
       Epoch: int64
       Held: bool
       ExpiresAt: int64
+      ReducedMargin: bool
+      RaisedReady: bool
       Conflicts: float list list }
 
 type PoseDepthOverlay =
     { Grid: Axol.Motion.PoseDepthGrid
       Blocked: float list option
       PostureOnly: bool
+      HeightOverrideAvailable: bool
       Review: StereoRouteReview option }
 
 type VisualizationPreview =
@@ -202,7 +205,8 @@ type TaskRun =
       Latency: float list
       Returning: bool
       ReturnName: string
-      Accepted: bool }
+      Accepted: bool
+      PlanningRejections: int }
 
 type WorkspaceStatus =
     | WorkspaceIdle
@@ -220,6 +224,31 @@ type ServiceReadiness =
     | CheckingService
     | ServiceReady
     | ServiceUnavailable of string
+
+type DiagnosticVerbosity =
+    | LogOff
+    | LogError
+    | LogWarning
+    | LogInformation
+    | LogDebug
+    | LogTrace
+
+module DiagnosticVerbosity =
+    let choices =
+        [ LogOff, "Off"
+          LogError, "Error"
+          LogWarning, "Warning"
+          LogInformation, "Information"
+          LogDebug, "Debug"
+          LogTrace, "Trace" ]
+
+    let name level =
+        choices |> List.find (fst >> (=) level) |> snd
+
+    let parse text =
+        choices
+        |> List.tryPick (fun (level, name) -> if name = text then Some level else None)
+        |> Option.defaultValue LogInformation
 
 type TaskWorkspace =
     { Page: WorkspacePage
@@ -260,7 +289,8 @@ type TaskWorkspace =
       ShowRawActions: bool
       ActionChunk: TaskActionChunk option
       Notice: string
-      TaskDiagnostics: string list }
+      TaskDiagnostics: string list
+      DiagnosticVerbosity: DiagnosticVerbosity }
 
 type WorkspaceMessage =
     | Preparation of PreparationMessage
@@ -274,6 +304,7 @@ type WorkspaceMessage =
     | TaskTableModeChanged of TaskTableMode
     | TipHeightEnabledChanged of bool
     | TaskCompletionModeChanged of TaskCompletionMode
+    | DiagnosticVerbosityChanged of DiagnosticVerbosity
     | AddTask
     | RemoveTask of Guid
     | MoveTask of Guid * int
@@ -301,6 +332,8 @@ type WorkspaceMessage =
     | TaskCameraPrepared of Guid * Guid * Result<string * string, string>
     | TaskCameraCaptured of Guid * Guid * Result<string, string>
     | TaskInferenceReady of Guid * Guid * float * Result<float list * float list list, string>
+    | DesktopTaskInferenceReady of Guid * Guid * float * Result<float list * float list list, string>
+    | DesktopTaskSubmissionFinished of Guid * Guid * Result<unit, string>
     | TaskVerificationReady of Guid * Guid * bool * float * Result<CompletionEvidence, string>
     | TaskStorageFailed of string
     | PlayTaskPreview
@@ -325,6 +358,13 @@ type WorkspaceEffect =
     | SendTaskCommand of Guid * string * string
     | CaptureTaskObservation of Guid * Guid
     | InferTask of Guid * Guid * string * string * string * string
+    | SubmitDesktopTask of
+        run: Guid *
+        observation: Guid *
+        generation: Guid *
+        actions: float list list *
+        latency: float *
+        inferenceSeconds: float
     | VerifyTask of Guid * Guid * bool * string * string * string
     | ProbeTaskMotion of string
     | ProbeTaskServices of string * string * string
@@ -505,7 +545,8 @@ module TaskWorkspace =
           ShowRawActions = false
           ActionChunk = None
           Notice = "Describe a task, then preview it or start a continuous flow."
-          TaskDiagnostics = [] }
+          TaskDiagnostics = []
+          DiagnosticVerbosity = LogInformation }
 
     let modeName =
         function
@@ -739,6 +780,7 @@ module TaskWorkspaceStore =
                    cards = cards
                    show_visualization = workspace.ShowVisualization
                    show_raw_actions = workspace.ShowRawActions
+                   diagnostic_verbosity = DiagnosticVerbosity.name workspace.DiagnosticVerbosity
                    task_table_mode = TaskTableMode.wire workspace.TableMode
                    minimum_tip_height_enabled = workspace.TipHeightEnabled
                    continuous_default = (workspace.DraftMode = ContinuousTask)
@@ -818,6 +860,14 @@ module TaskWorkspaceStore =
             { TaskWorkspace.empty with
                 ShowVisualization = preference "show_visualization" true
                 ShowRawActions = preference "show_raw_actions" false
+                DiagnosticVerbosity =
+                    match root.TryGetProperty "diagnostic_verbosity" with
+                    | true, value when value.ValueKind = JsonValueKind.String ->
+                        value.GetString()
+                        |> Option.ofObj
+                        |> Option.map DiagnosticVerbosity.parse
+                        |> Option.defaultValue LogInformation
+                    | _ -> LogInformation
                 TipHeightEnabled = preference "minimum_tip_height_enabled" false
                 TableMode =
                     match root.TryGetProperty "task_table_mode" with

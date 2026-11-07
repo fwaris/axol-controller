@@ -2,8 +2,9 @@
 
 The upstream RoboLab adapter assumes one 7-joint arm and inverts its gripper.
 Axol instead supplies 16 native channels and an already transformed mosaic.
-No model forward pass, sampler, attention kernel or controller is replaced.
+Optional RTC guides the action latents within the existing sampler.
 """
+from contextvars import ContextVar
 def patch(module):
     import numpy as np
     import torch
@@ -12,6 +13,21 @@ def patch(module):
     cls = module.Cosmos3OmniDiffusersPipeline
     original_build = cls._build_robolab_policy_inputs
     original_forward = cls._forward_robolab_policy
+    original_diffuse = cls.diffuse
+    rtc_request = ContextVar("axol_rtc_request", default=None)
+
+    def diffuse(self, *args, **kwargs):
+        prefix = rtc_request.get()
+        if prefix is None:
+            return original_diffuse(self, *args, **kwargs)
+        if args or kwargs.get("sound_latents") is not None or kwargs.get("raw_action_dim") != 16:
+            raise ValueError("Unexpected Cosmos diffusion layout for Axol RTC")
+        from axol_rtc import RtcScheduler
+        scheduler = RtcScheduler(kwargs["scheduler"], prefix, kwargs["latents"], kwargs["action_latents"])
+        result = original_diffuse(self, **{**kwargs, "scheduler": scheduler})
+        if scheduler.steps != len(kwargs["timesteps"]):
+            raise RuntimeError("Axol RTC did not guide every Cosmos scheduler step")
+        return result
 
     def build(self, sp, prompt_data=None, request_id=None):
         extra = sp.extra_args if isinstance(sp.extra_args, dict) else {}
@@ -45,8 +61,20 @@ def patch(module):
             history_length=1, action_space='joint_pos', observation={'axol_state': state.tolist()})
 
     def forward(self, sp, inputs, pipeline_start, session_id=None):
-        result = original_forward(self, sp, inputs, pipeline_start, session_id=session_id)
-        if inputs.domain_id == 33 and 'axol_state' in inputs.observation:
+        extra = sp.extra_args if isinstance(sp.extra_args, dict) else {}
+        axol = inputs.domain_id == 33 and 'axol_state' in inputs.observation
+        prefix = None
+        if "axol_rtc" in extra:
+            if not axol:
+                raise ValueError("Axol RTC requires Axol measured-state conditioning")
+            from axol_rtc import RtcPrefix
+            prefix = RtcPrefix.parse(extra["axol_rtc"])
+        token = rtc_request.set(prefix)
+        try:
+            result = original_forward(self, sp, inputs, pipeline_start, session_id=session_id)
+        finally:
+            rtc_request.reset(token)
+        if axol:
             actions = result.output['payload']['actions']
             measured = torch.tensor(inputs.observation['axol_state'], dtype=actions.dtype)
             error = float((actions[0, 0] - measured).abs().max())
@@ -55,9 +83,11 @@ def patch(module):
             result.output['payload']['actions'] = actions[:, 1:, :]
             result.output['metadata']['internal'] = {}
             result.output['metadata']['actions']['measured_state_max_error'] = error
-            print(f'AXOL_POLICY_OUTPUT shape={tuple(actions[:, 1:, :].shape)} state_error={error}', flush=True)
+            print(f'AXOL_POLICY_OUTPUT shape={tuple(actions[:, 1:, :].shape)} state_error={error}'
+                  f' rtc_version={1 if prefix else 0}', flush=True)
         return result
 
     cls._build_robolab_policy_inputs = build
     cls._forward_robolab_policy = forward
+    cls.diffuse = diffuse
     print('AXOL_POLICY_EXTENSION_READY: 16 native channels, domain 33, measured state conditioned', flush=True)

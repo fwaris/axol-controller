@@ -50,13 +50,13 @@ module MotionPlanning =
                 then
                     invalidArg
                         "minimum_tip_height"
-                        "A finite tabletop estimate between -1 and 2 m and matching gripper surface support are required."
+                        "A finite tabletop estimate between -1 and 2 m and matching scene height clearance support are required."
             | None -> ()
 
             let depth =
                 MotionJson.optional "pose_depth_grid" action
                 |> Option.map (fun data ->
-                    if kind <> "preparation_default_table" then
+                    if not (DefaultPose.parse kind |> Option.exists DefaultPose.isTable) then
                         invalidArg "depth" "Depth scene is only supported for Table ready"
 
                     let grid = PoseDepthGrid.Read(action.GetProperty("request_id").GetGuid(), data)
@@ -100,7 +100,9 @@ module MotionPlanning =
 
             match kind with
             | "surface_recovery" -> return RecoveryPlanner.plan model request input context token
-            | "preparation_default_table" -> return! PosePlanner.plan options model request input context report token
+            | "preparation_default_table"
+            | "preparation_default_table_splayed" ->
+                return! PosePlanner.plan options model request input context report token
             | "preparation_raise"
             | "preparation_unfold"
             | "preparation_default_vr" ->

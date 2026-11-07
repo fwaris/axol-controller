@@ -260,7 +260,7 @@ LeRobot is useful for recording demonstrations and learning camera-guided action
 
 Fine-tuned policy with mandatory simulator review: [workflow and setup](docs/POLICY_PREVIEW.md).
 
-Two reusable [default ready poses](docs/DEFAULT_POSES.md) are available in Tasks and Manual controls: **VR ready** with slightly bent elbows and **Table ready** at the recorded operating posture. Each uses a freshly reviewed route that prioritizes minimal forward sweep and permits sideways clearance.
+Two reusable [default ready poses](docs/DEFAULT_POSES.md) are available in Tasks and Manual controls: **VR ready** with slightly bent elbows and **Table ready** with both grippers one inch above the recorded operating posture. Each uses a freshly reviewed route that prioritizes minimal forward sweep and permits sideways clearance.
 
 ### Focused pose controls
 
@@ -282,3 +282,11 @@ See [task workspace details](docs/TASK_WORKSPACE.md#model-led-task-environment).
 See [continuous inference and trajectory stitching](docs/CONTINUOUS_INFERENCE.md) for the asynchronous task pipeline and its validation.
 
 Gripper clearance uses the complete SDK gripper/finger surfaces, including every jaw opening. See [Gripper surface clearance](docs/OPERATOR_CONTROLS.md#gripper-surface-clearance) for the tabletop estimate, 10 mm margin, bounded task correction and supervised recovery behavior.
+
+### Log
+```
+Set-Location "$env:LOCALAPPDATA\Axol.Controller\diagnostics"
+Get-Content -LiteralPath .\desktop.jsonl -Tail 50 -Wait
+```
+### Real Time Chunking (RTC)
+https://www.pi.website/research/real_time_chunking

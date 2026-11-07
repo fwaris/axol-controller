@@ -5,6 +5,105 @@ open System.Text.Json
 open System.Threading
 
 module PosePlanner =
+    let private raisedPlan
+        (model: MotionModel)
+        request
+        (input: JsonElement)
+        (context: JsonElement)
+        (token: CancellationToken)
+        =
+        let action = input.GetProperty "action"
+        let start = MotionJson.numbers 14 (input.GetProperty "start")
+        RaisedReady.entry model start |> ignore
+        let goal = DefaultPose.targetForAction model action TableReadySplayed
+        let timed = BasicPlanner.tableReadyTiming model [ start; goal ] 60. token
+        RaisedReady.checkPath model action timed.Positions token
+
+        let table =
+            MotionJson.optional "workspace" action |> Option.map MotionGeometry.table
+
+        let geometryModel = { model with MinimumTipHeight = None }
+
+        let bounds =
+            MotionGeometry.checkPath geometryModel timed.Positions None None table token
+
+        MotionGeometry.checkDepthSweep model timed.Positions token
+
+        let forward =
+            max (MotionGeometry.bounds model start).Forward (MotionGeometry.bounds model goal).Forward
+            + 0.02
+
+        if
+            bounds.Forward > forward
+            || bounds.Left > 0.98
+            || bounds.Right > 0.98
+            || bounds.Rear > 0.88
+        then
+            invalidOp "Raised ready recovery exceeds the preparation corridor"
+
+        let threshold = MotionJson.number (context.GetProperty "default_contact_threshold")
+
+        if threshold <= 0. then
+            invalidOp "Positive SDK contact threshold required"
+
+        let samples = List.toArray timed.Positions
+
+        let floor =
+            MotionGeometry.boxesFromFrames model (MotionModel.frames model start)
+            |> List.find (fun (name, _) -> name = "base")
+            |> snd
+            |> List.minBy _.Z
+            |> _.Z
+
+        let limits =
+            { Forward = forward
+              Side = 0.98
+              Rear = 0.88
+              Floor = floor }
+
+        let binding = action.GetProperty "preparation_binding"
+
+        let preview =
+            MotionResult.objectOf
+                [ "carry_policy", MotionResult.value "forward_fold_v1"
+                  "default_pose_policy", MotionResult.value DefaultPose.policy
+                  "profile", MotionResult.value (DefaultPose.profile TableReadySplayed)
+                  "raised_ready_policy", MotionResult.value RaisedReady.policy
+                  "model_id", MotionResult.value model.Id
+                  "start", MotionResult.value start
+                  "target", MotionResult.value goal
+                  "duration", MotionResult.value timed.Duration
+                  "stages", MotionResult.value [ timed.Duration ]
+                  "bounds", MotionResult.value bounds
+                  "limits", MotionResult.value limits
+                  "table_ready_surface", MotionResult.value (List.min (RaisedReady.heights model goal))
+                  "links",
+                  MotionResult.value
+                      [ for i in 0..32 ->
+                            MotionGeometry.links
+                                model
+                                samples[int (Math.Round(float i * float (samples.Length - 1) / 32.))] ]
+                  "preparation_binding", MotionResult.raw binding ]
+
+        if table.IsSome then
+            preview["workspace"] <- MotionResult.raw (action.GetProperty "workspace")
+
+        MotionResult.create
+            model
+            request
+            timed.Positions
+            []
+            [ "carry_policy", MotionResult.value "forward_fold_v1"
+              "default_pose_policy", MotionResult.value DefaultPose.policy
+              "preparation_profile", MotionResult.value (DefaultPose.profile TableReadySplayed)
+              "raised_ready_policy", MotionResult.value RaisedReady.policy
+              "request_id", MotionResult.raw (action.GetProperty "request_id")
+              "preparation_binding", MotionResult.raw binding
+              "preparation_preview", preview
+              "rest_contact_threshold", MotionResult.value threshold ]
+
+
+
     let plan options (model: MotionModel) request (input: JsonElement) context report (token: CancellationToken) =
         async {
             let action = input.GetProperty "action"
@@ -17,7 +116,9 @@ module PosePlanner =
                     SurfaceRecovery.heights model start
                     |> List.exists (fun h -> h < table + SurfacePolicy.Margin)
 
-            if not needsLift then
+            if (MotionJson.optional "raised_ready_policy" action).IsSome then
+                return raisedPlan model request input context token
+            elif not needsLift then
                 return! PreparationPlanner.plan options model request input context report token
             else
                 if

@@ -115,6 +115,7 @@ type SshRobotSession
     let mutable videoForward: ForwardedPortLocal option = None
     let mutable armClient: SshClient option = None
     let mutable armForward: ForwardedPortLocal option = None
+    let mutable taskForward: ForwardedPortLocal option = None
     let mutable armAccess: ArmAccess option = None
     let mutable command: SshCommand option = None
     let mutable input: Stream option = None
@@ -237,11 +238,14 @@ type SshRobotSession
                                             { Endpoint = Uri $"ws://127.0.0.1:{settings.LocalPort + 1}/video"
                                               Token = line.Substring("VIDEO_SESSION ".Length) }
                             elif line.StartsWith "ARM_SESSION " then
-                                if armForward.IsSome then
+                                match armForward, taskForward with
+                                | Some _, Some tasks ->
                                     armAccess <-
                                         Some
                                             { Endpoint = Uri $"ws://127.0.0.1:{settings.LocalPort + 2}/arms"
+                                              TaskEndpoint = Uri $"ws://127.0.0.1:{tasks.BoundPort}/task-plan"
                                               Token = line.Substring("ARM_SESSION ".Length) }
+                                | _ -> ()
                             elif line <> "" then
                                 lock output (fun () ->
                                     output.AppendLine(safeText line) |> ignore
@@ -359,6 +363,8 @@ type SshRobotSession
                       "native_actions.py"
                       "tip_height.py"
                       "surface_recovery.py"
+                      "raised_ready.py"
+                      "task_surface_retarget.py"
                       "pose_retraction.py"
                       "pose_depth.py"
                       "center_lift.py"
@@ -501,6 +507,16 @@ type SshRobotSession
                             $"Cannot open local port {settings.LocalPort}. End the older controller or simulator session first."
                     )
 
+                if armForward.IsSome then
+                    // Bulk trajectory uploads must not share the SSH connection
+                    // that carries arm commands and movement authority.
+                    let tasks =
+                        new ForwardedPortLocal("127.0.0.1", 0u, "127.0.0.1", uint32 (settings.RemotePort + 2))
+
+                    taskForward <- Some tasks
+                    planningSsh.AddForwardedPort tasks
+                    tasks.Start()
+
                 let flags =
                     [ "--sdk-python", settings.SdkPython; "--almond-home", settings.AlmondHome ]
                     |> List.choose (fun (name, value) -> if value = "" then None else Some $" {name} '{value}'")
@@ -585,6 +601,13 @@ type SshRobotSession
                 videoClient |> Option.iter _.Dispose()
                 armForward |> Option.iter _.Dispose()
                 armClient |> Option.iter _.Dispose()
+
+                taskForward
+                |> Option.iter (fun value ->
+                    try
+                        value.Dispose()
+                    with _ ->
+                        ())
 
                 planningForward
                 |> Option.iter (fun value ->

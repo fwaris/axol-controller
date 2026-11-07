@@ -315,7 +315,7 @@ module ArmProtocol =
                 match request.MinimumTipHeight with
                 | Some height ->
                     writer.WriteNumber("minimum_tip_height", height)
-                    writer.WriteNumber("tip_height_version", 2)
+                    writer.WriteNumber("tip_height_version", Axol.Motion.SurfacePolicy.Version)
                     writer.WriteNumber("gripper_surface_margin", Axol.Motion.SurfacePolicy.Margin)
                     writer.WriteString("gripper_surface_geometry", Axol.Motion.SurfacePolicy.GeometryId)
                 | None -> ()

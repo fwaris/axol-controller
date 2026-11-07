@@ -7,19 +7,22 @@ module RecoveryPlanner =
     let plan (model: MotionModel) request (input: JsonElement) (context: JsonElement) (token: CancellationToken) =
         let action = input.GetProperty "action"
 
-        if
-            MotionJson.text (action.GetProperty "surface_recovery_policy")
-            <> SurfaceRecovery.policy
-        then
-            invalidArg "action" "Matching upward recovery support required"
-
+        let policy = MotionJson.text (action.GetProperty "surface_recovery_policy")
         let start = MotionJson.numbers 14 (input.GetProperty "start")
-        let goal = SurfaceRecovery.target model start token
-        let timed = BasicPlanner.tableReadyTiming model [ start; goal ] 10. token
-        SurfaceRecovery.checkPath model timed.Positions token
 
         let table =
             MotionJson.optional "workspace" action |> Option.map MotionGeometry.table
+
+        let points, maximum =
+            if policy = ElbowSplay.policy then
+                ElbowSplay.points model table start token, 12.
+            elif policy = SurfaceRecovery.policy then
+                [ start; SurfaceRecovery.target model start token ], 10.
+            else
+                invalidArg "action" "Matching upward recovery support required"
+
+        let timed = BasicPlanner.tableReadyTiming model points maximum token
+        let goal = List.last points
         // This specialized route is certified above its initial envelope separately.
         // Retain every ordinary body, joint, cross-arm and measured-table check.
         let bounds =
@@ -44,13 +47,13 @@ module RecoveryPlanner =
         let preview =
             MotionResult.objectOf
                 [ "carry_policy", MotionResult.value "forward_fold_v1"
-                  "surface_recovery_policy", MotionResult.value SurfaceRecovery.policy
+                  "surface_recovery_policy", MotionResult.value policy
                   "profile", MotionResult.value "surface_recovery"
                   "model_id", MotionResult.value model.Id
                   "start", MotionResult.value start
                   "target", MotionResult.value goal
                   "duration", MotionResult.value timed.Duration
-                  "stages", MotionResult.value timed.Stages
+                  "stages", MotionResult.value [ timed.Duration ]
                   "bounds", MotionResult.value bounds
                   "limits", MotionResult.value limits
                   "links",
@@ -69,7 +72,7 @@ module RecoveryPlanner =
             request
             timed.Positions
             []
-            [ "surface_recovery_policy", MotionResult.value SurfaceRecovery.policy
+            [ "surface_recovery_policy", MotionResult.value policy
               "carry_policy", MotionResult.value "forward_fold_v1"
               "preparation_profile", MotionResult.value "surface_recovery"
               "preparation_binding", MotionResult.raw (action.GetProperty "preparation_binding")

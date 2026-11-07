@@ -73,6 +73,51 @@ The full F# direct-client replay averaged 1.352 s warm, with p95
 The generic completion model was stopped; this is not a concurrent-model benchmark.
 
 
+## Opt-in RTC action guidance
+
+The direct `POST /v1/videos` action route accepts an optional
+`extra_params.axol_rtc` object for the Axol embodiment:
+
+| Field | Value |
+| --- | --- |
+| `version` | `1` |
+| `reference` | 2–32 rows of 16 native Axol channels, starting at the first predicted row after the measured state. Joint angles are in radians and jaws use 0 closed / 1 open. |
+| `committed_steps` | Count of fully weighted leading reference rows. Must leave at least one following overlap row. |
+| `max_guidance` | Optional positive cap up to 10, default 5. |
+
+The caller aligns the reference to the observation and the acknowledged,
+validated parent trajectory. The server uses full weight on committed rows
+and an exponential taper through the remaining overlap. At each flow step
+it estimates the clean action, computes the weighted reference residual
+with detached velocity, and applies the correction before the existing
+UniPC update. The standard measured-state row and the 32 × 16 response
+contract are preserved. Omitting the object uses the baseline sampler.
+See [LeRobot's RTC processor](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/rtc/modeling_rtc.py).
+
+The desktop app does not yet send RTC prefixes automatically. RTC guides a
+prediction and grants no execution authority. Candidate handoffs still
+require the existing trajectory planner and independent adapter validation.
+
+### Offline GPU replay
+
+On the RTX 5090 Laptop GPU, six paired handoffs used one archived camera
+observation, replayed joint states and a shared 12-second parent accepted
+by the F# planner and the independent adapter in simulation. Both modes
+used identical images, seeds and request settings within each pair.
+
+| Measurement | Baseline | RTC |
+| --- | ---: | ---: |
+| Median raw joint jump at first replaceable row, RMS | 5.56° | 2.17° |
+| Median largest raw hand-tip jump | 103.1 mm | 41.4 mm |
+| Successors accepted by the offline validators | 0 / 6 | 5 / 6 |
+| Median server inference time | 1.206 s | 1.239 s |
+| Reported peak GPU memory per request | 8,890 MiB | 8,890 MiB |
+
+The gripper-reversal check rejected the remaining RTC successor and all
+six baseline successors. These results characterize one frozen scene and
+its simulated handoffs. Physical task success and live handoff latency
+were outside the replay.
+
 ## Remote native camera snapshot handoff
 
 A live camera frame and a frozen inference snapshot have different deadlines.

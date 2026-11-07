@@ -6,6 +6,8 @@ isolated planner process. Stop invalidates run identity and cancels planning.
 import asyncio
 from collections import deque
 from dataclasses import replace
+import hmac
+import json
 import math
 import uuid
 import numpy as np
@@ -24,6 +26,7 @@ class TaskExecutor:
         self.deliveries=deque()
         self.trace=deque(maxlen=256)
         self.validation_task=None
+        self.desktop_offer=None
         self.observation=None
         self.review_started=None
         self.reviewed=False
@@ -63,6 +66,7 @@ class TaskExecutor:
         self.run=None; self.pending=None; self.observation=None; self.review_started=None;self.reviewed=False
         self.braking=False
         self.latest_prediction=None;self.active_observation=None;self.pending_observation=None
+        self.desktop_offer=None
         self.deliveries.clear()
         operation=self.owner.operation
         try: current=asyncio.current_task()
@@ -98,12 +102,19 @@ class TaskExecutor:
         fresh=type(age) in (int,float) and math.isfinite(age) and 0<=age<=100 and message.get("can_move") is True
         if kind=="task_pulse":
             self.check_identity(message)
-            if not fresh: raise ValueError("Task application heartbeat expired")
-            if not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
+            if c.remote_authority.required:
+                # The dedicated heartbeat owns the movement deadline. The
+                # task command cannot renew it or impose the legacy 100 ms rule.
+                if c.remote_authority.expired(c.state.last_authority):
+                    raise ValueError(c.remote_authority.failure_reason())
+            else:
+                if not fresh:
+                    raise ValueError("Task application heartbeat expired")
+                c.state=replace(c.state,last_authority=now)
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,pose_retraction_version=1,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -126,6 +137,9 @@ class TaskExecutor:
                 table=c.operator.environment(message)
                 table_mode=message['table_mode']
             else:table_mode,table=task_workspace(message,kind)
+            desktop=message.get('desktop_plan_version')
+            if desktop is not None and (type(desktop) is not int or desktop!=1 or intent is None):
+                raise ValueError('Matching desktop task planning support required')
             floor=height_floor(message)
             check_rows(c.backend.model,[c.state.measured],floor)
             run_id=str(uuid.UUID(message["run_id"]))
@@ -146,7 +160,8 @@ class TaskExecutor:
             c.remote_authority.begin(message)
             c.state=replace(c.state,last_authority=now)
             self.run=dict(id=run_id,deadline=now+limit,mode=mode,table_mode=table_mode,workspace=table,execution_intent=intent,operator_token=message.get("operator_token"),
-                          task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True,continuity_version=continuity)
+                          task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True,
+                          continuity_version=continuity,desktop_plan_version=desktop)
             bind_height(self.run,message)
             if kind=="task_return":
                 action=dict(kind="task_return",run_id=run_id,state=native(np.asarray(c.state.measured),c.backend.grippers).tolist(),
@@ -186,9 +201,13 @@ class TaskExecutor:
             self.observation=dict(id=str(uuid.uuid4()),seen=seen,state=state.tolist(),cameras=cameras,
                 generation=c.state.generation,model_id=c.backend.model.id,
                 transfer_age_ms=(c.clock()-min(times))*1000)
+            if self.run.get("desktop_plan_version")==1:
+                self.observation["desktop_plan_version"]=1
             self.diagnostic("observation",observation_id=self.observation["id"],age_ms=(now-seen)*1000)
             self.event("observation",observation=self.observation)
         elif kind=="task_predict":
+            if self.run.get("desktop_plan_version")==1:
+                raise ValueError("This task requires direct desktop trajectory submission")
             obs=self.observation
             if not obs or obs.get("consumed") or message.get("observation_id")!=obs["id"] or now-obs["seen"]>30:
                 raise ValueError("Expired or superseded task observation")
@@ -353,6 +372,141 @@ class TaskExecutor:
         return dict(kind="task_feedback",run_id=self.run["id"],links=links,diagnostics=list(self.trace)[-24:],
                     state=native(q,c.backend.grippers).tolist())
 
+    def desktop_observation(self, message):
+        c = self.owner
+        self.check_identity(message)
+        if (message.get("generation") != c.state.generation
+                or self.run.get("desktop_plan_version") != 1
+                or not c.policy_initialized
+                or c.operator.mode != "arms"
+                or c.operator.token != self.run.get("operator_token")
+                or c.remote_authority.expired(c.state.last_authority)):
+            raise ValueError("Desktop planning authority expired or changed")
+        obs = self.observation
+        age = c.clock() - obs["seen"] if obs else math.inf
+        if (not obs or obs.get("consumed") or obs["id"] != message.get("observation_id")
+                or not 0 <= age < TASK_OBSERVATION_TIMEOUT - TASK_OBSERVATION_RESERVE - 2.):
+            raise ValueError("Desktop prediction needs a fresh observation")
+        c.check_policy_cameras(obs["cameras"], compare_sequence=False)
+        return obs, age
+
+    def desktop_request(self, message, obs, age, now):
+        c = self.owner
+        latency = message.get("latency_budget")
+        if type(latency) not in (int, float) or not 0.1 <= latency <= 120.:
+            raise ValueError("Invalid desktop task latency budget")
+        rows = message.get("actions")
+        if (not isinstance(rows, list) or len(rows) != 32
+                or any(not isinstance(row, list) or len(row) != 16 or
+                       any(type(q) not in (int, float) or not math.isfinite(q) for q in row) for row in rows)):
+            raise ValueError("Desktop prediction requires 32 finite native action rows")
+        run = self.run
+        action = dict(
+            kind="task_policy", run_id=run["id"], state=obs["state"], actions=rows,
+            observation_id=obs["id"], workspace=run["workspace"], table_mode=run["table_mode"],
+            latency_budget=min(12., latency + self.planning_latency), operator_direct=True,
+            operator_token=run["operator_token"], task_execution_policy=TASK_EXECUTION_POLICY,
+            joint_target_policy=JOINT_TARGET_POLICY)
+        bind_height(action, run)
+        if self.continuous():
+            action["continuity_version"] = 1
+        parent = c.state.plan if c.state.phase == "moving" else None
+        if parent is not None:
+            if not self.continuous():
+                raise ValueError("Wait for task hold before planning a single chunk")
+            delay = max(.75, self.planning_latency * 1.5 + .25)
+            handoff = now + delay
+            if handoff + STOP_TIME >= c.state.started + parent["duration"]:
+                raise ValueError("Next prediction missed the validated handoff horizon")
+            q, v, a = sample(parent, handoff - c.state.started)
+            action["splice"] = dict(q=q.tolist(), v=v.tolist(), a=a.tolist(), start_at=handoff,
+                                    parent_plan_id=parent["id"], handoff_delay=delay, elapsed=handoff-obs["seen"])
+        else:
+            c.check_policy_pose(native(np.asarray(c.state.measured), c.backend.grippers), obs["state"])
+            # Leave room for the independent validation before a stationary start.
+            age += self.planning_latency + .25
+        if age >= TASK_OBSERVATION_TIMEOUT - TASK_OBSERVATION_RESERVE - 2.:
+            raise ValueError("Desktop prediction needs a fresh observation")
+        action["observation_budget"] = dict(version=1, age_seconds=age, force_prefix=False)
+        return dict(start=list(c.state.measured), action=action), parent
+
+    async def serve_desktop(self, socket, token, is_owner):
+        from app_motion_bridge import MAX_TASK_UPLOAD
+
+        c = self.owner
+        offer = None
+        try:
+            raw = await asyncio.wait_for(socket.recv(), 3.)
+            if not isinstance(raw, str) or len(raw.encode("utf-8")) > 65536:
+                raise ValueError("Invalid desktop task handshake")
+            message = json.loads(raw)
+            if (not isinstance(message, dict) or message.get("version") != 1 or not is_owner()
+                    or not isinstance(message.get("token"), str) or not hmac.compare_digest(message["token"], token)):
+                raise ValueError("Desktop task authentication refused")
+            obs, age = self.desktop_observation(message)
+            run, epoch = self.run, c.state.epoch
+            if self.desktop_offer is not None:
+                raise ValueError("Another desktop trajectory is in flight")
+            offer = object()
+            self.desktop_offer = offer
+            deadline = asyncio.get_running_loop().time() + 12.
+            while True:
+                obs, age = self.desktop_observation(message)
+                if self.desktop_offer is not offer or self.run is not run or c.state.epoch != epoch or not is_owner():
+                    raise ValueError("Desktop task context was superseded")
+                profile = getattr(c, "desktop_profile", None)
+                busy = self.pending is not None or self.braking or (c.operation is not None and not c.operation.done())
+                now = c.clock()
+                if c.state.phase == "moving" and self.continuous():
+                    delay = max(.75, self.planning_latency * 1.5 + .25)
+                    busy |= now + delay + STOP_TIME >= c.state.started + c.state.plan["duration"]
+                if profile is not None and not busy:
+                    break
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise ValueError("Waiting for a fresh desktop planning window")
+                await asyncio.sleep(.05)
+            requested, parent = self.desktop_request(message, obs, age, now)
+            request_text = json.dumps(requested, allow_nan=False, separators=(",", ":"))
+            response = dict(ok=True, request=request_text, profile_id=profile["profile_id"])
+            if message.get("profile_id") != profile["profile_id"]:
+                response["profile"] = profile
+            await socket.send(json.dumps(response, allow_nan=False))
+            payload = await asyncio.wait_for(socket.recv(), 12.)
+            if not isinstance(payload, bytes) or not 0 < len(payload) <= MAX_TASK_UPLOAD:
+                raise ValueError("Expected a bounded compressed desktop trajectory")
+            self.desktop_observation(message)
+            if (self.desktop_offer is not offer or self.run is not run or self.observation is not obs
+                    or c.state.epoch != epoch or not is_owner() or self.pending is not None
+                    or self.braking or (c.operation is not None and not c.operation.done())):
+                raise ValueError("Desktop task context was superseded")
+            self.require_desktop_parent(parent, requested["action"])
+            obs["consumed"] = True
+            upload = (requested, request_text, payload, parent, now)
+            action = requested["action"]
+            if self.continuous():
+                self.diagnostic("prediction_received", observation_id=obs["id"],
+                                inference_seconds=message.get("inference_seconds"), observation_age_ms=age*1000)
+                self.event("prediction_received", observation_id=obs["id"])
+                c.operation = self.validation_task = asyncio.create_task(self.plan_continuous(action, obs, upload))
+            else:
+                c.state = replace(c.state, phase="planning", reason="Validating desktop trajectory")
+                c.operation = asyncio.create_task(self.plan(action, upload))
+            await socket.send('{"ok":true}')
+        except (ValueError, TypeError, OverflowError, asyncio.TimeoutError) as error:
+            await socket.send(json.dumps(dict(ok=False, error=str(error) or "Desktop task upload timed out")))
+        finally:
+            if self.desktop_offer is offer:
+                self.desktop_offer = None
+
+    def require_desktop_parent(self, parent, action):
+        c = self.owner
+        if parent is None:
+            if c.state.phase == "moving":
+                raise ValueError("Stationary start changed before desktop validation")
+            c.check_policy_pose(native(np.asarray(c.state.measured), c.backend.grippers), action["state"])
+        elif c.state.phase != "moving" or c.state.plan is not parent or c.clock() >= action["splice"]["start_at"]:
+            raise ValueError("Desktop trajectory parent changed or handoff deadline missed")
+
     def schedule_continuous(self):
         c=self.owner
         if not self.continuous() or self.braking or self.pending is not None or self.latest_prediction is None:return
@@ -370,7 +524,7 @@ class TaskExecutor:
         self.validation_task=asyncio.create_task(self.plan_continuous(action,observed))
         c.operation=self.validation_task
 
-    async def plan_continuous(self,action,observed):
+    async def plan_continuous(self,action,observed,desktop=None):
         c=self.owner;run_id=action['run_id'];epoch=c.state.epoch;began=c.clock()
         parent=None
         try:
@@ -380,7 +534,11 @@ class TaskExecutor:
             now=c.clock();age=now-observed['seen']
             if age<0 or age>=TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-2.:raise ValueError('Prediction no longer has enough observation lifetime')
             requested=dict(action,observation_budget=dict(version=1,age_seconds=age,force_prefix=False))
-            if c.state.phase=='moving':
+            if desktop is not None:
+                request, request_text, payload, parent, began = desktop
+                requested = request["action"]
+                self.require_desktop_parent(parent, requested)
+            elif c.state.phase=='moving':
                 parent=c.state.plan
                 delay=max(.75,self.planning_latency*1.5+.25)
                 handoff=now+delay
@@ -393,7 +551,10 @@ class TaskExecutor:
                 c.check_policy_pose(native(np.asarray(c.state.measured),c.backend.grippers),observed['state'])
             self.diagnostic('validation_started',observation_id=observed['id'],parent_plan_id=parent['id'] if parent else None)
             self.event('validating',observation_id=observed['id'])
-            result=await c.planning_session.request(dict(start=list(c.state.measured),action=requested))
+            if desktop is None:
+                result=await c.planning_session.request(dict(start=list(c.state.measured),action=requested))
+            else:
+                result=await c.planning_session.request(dict(desktop_request=request_text), payload)
             if not self.run or self.run['id']!=run_id or c.state.epoch!=epoch:return
             self.planning_latency=max(.05,c.clock()-began)
             if not result['ok']:raise ValueError(result['error'])
@@ -464,21 +625,30 @@ class TaskExecutor:
         c.state=replace(c.state,phase='holding',plan=None,reason='Holding for fresh task observations')
         self.event('observation_required',observation_id=observation_id)
 
-    async def plan(self,action):
+    async def plan(self,action,desktop=None):
         c=self.owner;run_id=action['run_id'];epoch=c.state.epoch;began=c.clock()
         observed=self.observation
         direct=bool(self.run and self.run.get('execution_intent'))
         try:
-            for attempt in range(2 if direct else 1):
+            for attempt in range(2 if direct and desktop is None else 1):
                 if not self.run or self.run['id']!=run_id or c.state.epoch!=epoch:return
-                if direct:
+                if desktop is not None:
+                    request, request_text, payload, parent, began = desktop
+                    if self.observation is not observed:return
+                    self.require_desktop_parent(parent, request["action"])
+                    budget = request["action"]["observation_budget"]
+                    requested = request["action"]
+                elif direct:
                     if self.observation is not observed:return
                     if self.observation_remaining()<6.+TASK_OBSERVATION_RESERVE:
                         self.refresh_observation();return
                     budget=dict(version=1,age_seconds=max(0.,c.clock()-observed['seen']),force_prefix=attempt>0)
                     requested=dict(action,observation_budget=budget)
                 else:requested=action
-                result=await c.planning_session.request(dict(start=list(c.state.measured),action=requested))
+                if desktop is None:
+                    result=await c.planning_session.request(dict(start=list(c.state.measured),action=requested))
+                else:
+                    result=await c.planning_session.request(dict(desktop_request=request_text), payload)
                 if not self.run or self.run['id']!=run_id or c.state.epoch!=epoch:return
                 if direct and self.observation is not observed:return
                 if not result['ok']:raise ValueError(result['error'])
@@ -498,7 +668,7 @@ class TaskExecutor:
                     # SDK validation and transport also consume time. A late full
                     # chunk gets one fresh six-second replan, never a time-compressed path.
                     if self.observation_remaining()<plan['duration']+TASK_OBSERVATION_RESERVE:
-                        if attempt==0 and 'task_prefix' not in plan and self.observation_remaining()>=6.+TASK_OBSERVATION_RESERVE:
+                        if desktop is None and attempt==0 and 'task_prefix' not in plan and self.observation_remaining()>=6.+TASK_OBSERVATION_RESERVE:
                             continue
                         self.refresh_observation();return
                 elif self.observation and c.clock()-self.observation['seen']>TASK_OBSERVATION_TIMEOUT:
@@ -515,6 +685,10 @@ class TaskExecutor:
                 automatic=bool(self.run.get('execution_intent')) or (self.run['mode']=='continuous' and not self.run['preview_first']) or self.run['returning']
                 if automatic:self.start(plan,None)
                 self.event('planned',plan=self.public_plan(plan),automatic=automatic)
+            if desktop is not None:
+                self.diagnostic('validated',plan_id=plan['id'],seconds=c.clock()-began,
+                                worker_seconds=result.get('worker_seconds'),wire_decode_seconds=result.get('wire_decode_seconds'),
+                                stages=result.get('timings'))
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -609,13 +783,31 @@ class TaskExecutor:
             self.event("replaced",plan_id=candidate["id"])
             self.schedule_continuous()
         plan=c.state.plan
-        q,_,_=sample(plan,now-c.state.started)
-        if np.max(np.abs(np.asarray(c.state.measured)-q[ARM_SLOTS]))>math.radians(2):
-            c.stop("Task joint tracking error exceeds two degrees");return
+        elapsed=now-c.state.started
+        q,velocity,_=sample(plan,elapsed)
+        arm_target=q[ARM_SLOTS]
+        errors=np.abs(np.asarray(c.state.measured)-arm_target)
+        if errors.max()>math.radians(2):
+            joint=int(np.argmax(errors))
+            name=c.backend.model.names[joint]
+            measured=math.degrees(c.state.measured[joint])
+            target=math.degrees(arm_target[joint])
+            error=math.degrees(errors[joint])
+            feedback_age=(now-c.state.seen)*1000
+            sdk_target=getattr(c.backend,'commanded_target',lambda:None)()
+            self.diagnostic('joint_tracking_failure',plan_id=plan['id'],joint=name,joint_index=joint,
+                measured_deg=measured,target_deg=target,error_deg=error,
+                previous_target_deg=math.degrees(c.target[joint]) if c.target is not None else None,
+                sdk_target_deg=math.degrees(sdk_target[joint]) if sdk_target is not None else None,
+                target_velocity_deg_s=math.degrees(velocity[ARM_SLOTS[joint]]),
+                elapsed_s=elapsed,feedback_age_ms=feedback_age)
+            c.stop(f"Task joint tracking error exceeds two degrees: {name} {error:.2f} deg "
+                   f"(measured {measured:.2f}, target {target:.2f}; feedback {feedback_age:.1f} ms)")
+            return
         if np.max(np.abs(c.backend.grippers-q[GRIP_SLOTS]))>.03:
             c.stop("Task gripper tracking error exceeds native tolerance");return
-        c.target=q[ARM_SLOTS];c.backend.gripper_target=q[GRIP_SLOTS]
-        if now-c.state.started>=plan["duration"]:
+        c.target=arm_target;c.backend.gripper_target=q[GRIP_SLOTS]
+        if elapsed>=plan["duration"]:
             run_id=self.run["id"];returning=self.run["returning"];mode=self.run["mode"]
             stopped=self.braking;reason=self.run.get("stop_reason","")
             failed=self.run.get("stop_failed",False)

@@ -140,9 +140,15 @@ module PreparationFixtures =
                 (match plan.Kind with
                  | RaiseToCarry -> "preparation_raise"
                  | UnfoldToReady -> "preparation_unfold"
-                 | LiftClearance -> "surface_recovery"
+                 | LiftClearance
+                 | SplayClearance -> "surface_recovery"
                  | MoveToDefault pose -> Axol.Motion.DefaultPose.profile pose)
                default_pose_policy = Axol.Motion.DefaultPose.policy
+               surface_recovery_policy =
+                match plan.Kind with
+                | LiftClearance -> Axol.Motion.SurfaceRecovery.policy
+                | SplayClearance -> Axol.Motion.ElbowSplay.policy
+                | _ -> ""
                duration = plan.Duration
                stages = plan.Stages
                start = ArmPose.values plan.Start

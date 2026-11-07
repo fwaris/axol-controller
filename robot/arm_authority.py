@@ -101,7 +101,10 @@ async def serve_authority(socket,controller,token,is_owner,report=None):
     writer=None
     claimed=False
     try:
-        hello=json.loads(await asyncio.wait_for(socket.recv(),3))
+        raw=await asyncio.wait_for(socket.recv(),3)
+        if not isinstance(raw,str) or len(raw.encode('utf-8'))>65536:
+            raise ValueError("Bounded authority handshake required")
+        hello=json.loads(raw)
         if (not isinstance(hello,dict) or hello.get('version')!=AUTHORITY_VERSION or hello.get('kind')!='authority_hello'
             or not isinstance(hello.get('token'),str) or not hmac.compare_digest(hello['token'],token)
             or generation is None or hello.get('generation')!=generation or not is_owner()):
@@ -115,6 +118,8 @@ async def serve_authority(socket,controller,token,is_owner,report=None):
         writer=asyncio.create_task(publish())
         sequence=0
         async for raw in socket:
+            if not isinstance(raw,str) or len(raw.encode('utf-8'))>65536:
+                raise ValueError("Bounded authority message required")
             if not isinstance(raw,str) or len(raw)>2048:raise ValueError('Bounded text authority required')
             message=json.loads(raw,parse_constant=lambda value:(_ for _ in ()).throw(ValueError(value)))
             if (not isinstance(message,dict) or message.get('version')!=1 or message.get('kind')!='authority'

@@ -169,8 +169,9 @@ module TaskPlanner =
         | Ok() -> ()
         | Error(_, error) -> raise error
 
-    let private repairMetadata model rows token =
-        let repaired, count = SurfaceClearance.repair model rows token
+    let private legacyRepairMetadata model start rows token =
+        let repaired, count, approachScale =
+            SurfaceClearance.repairWithApproach model start rows token
 
         let metadata =
             if model.MinimumTipHeight.IsSome then
@@ -178,11 +179,40 @@ module TaskPlanner =
                   MotionResult.value
                       {| version = SurfacePolicy.Version
                          rows = repaired
-                         accepted_steps = count |} ]
+                         accepted_steps = count
+                         approach_scale = approachScale |} ]
             else
                 []
 
         repaired, metadata
+
+    let private repairMetadata model (action: JsonElement) start rows token =
+        match MotionJson.optional "surface_retarget_policy" action with
+        | None -> legacyRepairMetadata model start rows token
+        | Some marker when
+            MotionJson.text marker = TaskSurfaceRetarget.policy
+            && MotionJson.text (action.GetProperty "kind") = "task_policy"
+            && (MotionJson.optional "operator_direct" action |> Option.map _.ValueKind) = Some JsonValueKind.True
+            ->
+            let anchor =
+                MotionJson.optional "splice" action
+                |> Option.map (fun splice -> MotionJson.numbers 16 (splice.GetProperty "q"))
+                |> Option.defaultWith (fun () -> MotionJson.numbers 16 (action.GetProperty "state"))
+
+            let repaired = TaskSurfaceRetarget.repair model anchor rows token
+
+            repaired.Rows,
+            [ "surface_repair",
+              MotionResult.value
+                  {| version = SurfacePolicy.Version
+                     policy = TaskSurfaceRetarget.policy
+                     maximum_lift = TaskSurfaceRetarget.maximumLift
+                     rows = repaired.Rows
+                     accepted_steps = repaired.AcceptedSteps
+                     approach_scale = repaired.ApproachScale
+                     approach_lifts = repaired.ApproachLifts
+                     limited_by = repaired.LimitedBy |} ]
+        | Some _ -> invalidOp "Matching elbows-up task retargeting support required"
 
     let private legacyPlan (model: MotionModel) request (input: JsonElement) (token: CancellationToken) =
         let began = Stopwatch.GetTimestamp()
@@ -335,7 +365,15 @@ module TaskPlanner =
             if returning then
                 rows, []
             else
-                let repaired, metadata = repairMetadata model rows.Tail token
+                let stationary = (MotionJson.optional "splice" action).IsNone
+
+                let approach =
+                    if boundedExecution && stationary && (jointViolation model rows.Tail.Head).IsNone then
+                        Some start
+                    else
+                        None
+
+                let repaired, metadata = repairMetadata model action approach rows.Tail token
                 rows.Head :: repaired, metadata
 
         let rec retime duration =
@@ -619,7 +657,13 @@ module TaskPlanner =
             && (jointViolation model after).IsNone
             && tipDistance before after <= 0.005 + 1e-12
 
-        let repaired, surfaceMetadata = repairMetadata model projected token
+        let approach =
+            if (MotionJson.optional "splice" action).IsNone then
+                Some start
+            else
+                None
+
+        let repaired, surfaceMetadata = repairMetadata model action approach projected token
         let smoothed, smoothingWeight = TaskTrajectory.smooth acceptable repaired
         let rows = start :: smoothed
 

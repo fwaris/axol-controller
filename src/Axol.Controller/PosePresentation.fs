@@ -30,6 +30,7 @@ module PosePresentation =
         | RaiseToCarry -> "Folded arms for driving"
         | UnfoldToReady -> "Table ready"
         | LiftClearance -> "Lift clear"
+        | SplayClearance -> "Splay elbows"
 
     let startLabel (kind: PreparationKind) : string =
         match kind with

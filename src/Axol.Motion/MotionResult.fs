@@ -84,21 +84,34 @@ module MotionResult =
 
         let start, target = List.head path, List.last path
 
-        if model.MinimumTipHeight.IsSome then
+        if extras |> List.exists (fun (name, _) -> name = "raised_ready_policy") then
+            use document = JsonDocument.Parse(request: string)
+
+            RaisedReady.checkPath
+                model
+                (document.RootElement.GetProperty "action")
+                path
+                System.Threading.CancellationToken.None
+        elif model.MinimumTipHeight.IsSome then
             match extras |> List.tryFind (fun (name, _) -> name = "surface_recovery_policy") with
             | Some(_, policy) ->
                 use document = JsonDocument.Parse(request: string)
                 let action = document.RootElement.GetProperty "action"
 
+                let requested = MotionJson.text (action.GetProperty "surface_recovery_policy")
+
                 if
                     MotionJson.text (action.GetProperty "kind") <> "surface_recovery"
-                    || MotionJson.text (action.GetProperty "surface_recovery_policy")
-                       <> SurfaceRecovery.policy
-                    || policy.GetValue<string>() <> SurfaceRecovery.policy
+                    || policy.GetValue<string>() <> requested
                 then
                     invalidArg "request" "Recovery cannot override an ordinary plan's surface guard"
 
-                SurfaceRecovery.checkPath model path System.Threading.CancellationToken.None
+                if requested = ElbowSplay.policy then
+                    ElbowSplay.checkPath model path System.Threading.CancellationToken.None
+                elif requested = SurfaceRecovery.policy then
+                    SurfaceRecovery.checkPath model path System.Threading.CancellationToken.None
+                else
+                    invalidArg "request" "Unknown surface recovery policy"
             | None ->
                 match extras |> List.tryFind (fun (name, _) -> name = "pose_retraction") with
                 | Some(_, metadata) ->

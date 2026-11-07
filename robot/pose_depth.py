@@ -76,15 +76,19 @@ def stereo_depth(images, cal):
     return z
 
 
+class PoseExposureUnavailable(ValueError):
+    """A camera exposure could not be matched to fresh arm samples."""
+
+
 def pose_at(history, exposure):
     """Interpolate only between real feedback samples bracketing this exposure."""
     before = [s for s in history if s[0] <= exposure]
     after = [s for s in history if s[0] >= exposure]
     if not before or not after:
-        raise ValueError("No measured arm pose bracketing head exposure")
+        raise PoseExposureUnavailable("No measured arm pose bracketing head exposure")
     a, b = max(before, key=lambda s:s[0]), min(after, key=lambda s:s[0])
     if not 0 <= b[0] - a[0] <= .1:
-        raise ValueError("Arm feedback gap at head exposure")
+        raise PoseExposureUnavailable("Arm feedback gap at head exposure")
     native = a[1] if b[0] == a[0] else a[1] + (b[1]-a[1])*((exposure-a[0])/(b[0]-a[0]))
     q = np.asarray(native)[[0,1,2,3,4,5,6,8,9,10,11,12,13,14]]
     if not np.isfinite(q).all():

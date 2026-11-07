@@ -462,7 +462,11 @@ module PosePanelTests =
 
     [<Fact>]
     let ``stereo exception requires the identical visible current held review and is single use`` () =
-        let initial, plan = PreparationFixtures.review ()
+        let initial, original = PreparationFixtures.review ()
+
+        let plan =
+            { original with
+                Kind = MoveToDefault Axol.Motion.TableReadySplayed }
 
         let arm =
             { initial.Arms.Telemetry.Value with
@@ -491,8 +495,10 @@ module PosePanelTests =
               Generation = arm.Generation
               Epoch = arm.Epoch
               Held = true
+              ReducedMargin = true
+              RaisedReady = false
               ExpiresAt = Stopwatch.GetTimestamp() + 30L * Stopwatch.Frequency
-              Conflicts = [ grid.ObservedCell 0 ] }
+              Conflicts = [] }
 
         let withReview value =
             { TrainingReadyPose.visualization arm.Generation with
@@ -501,6 +507,7 @@ module PosePanelTests =
                         { Grid = grid
                           Blocked = None
                           PostureOnly = false
+                          HeightOverrideAvailable = false
                           Review = Some value } }
             |> VisualizationReady
 
@@ -513,16 +520,56 @@ module PosePanelTests =
                         Supported = true
                         DepthSupported = true
                         StereoReviewSupported = true
+                        SplayedTableReadySupported = true
+                        PreviewDestination = Some Axol.Motion.TableReadySplayed
+                        DepthRequest = Some capture
                         Token = Some(Guid.NewGuid()) }
                 PosePanel =
                     { initial.PosePanel with
                         IsOpen = true
-                        Selected = Some Axol.Motion.TableReady }
+                        Selected = Some Axol.Motion.TableReadySplayed
+                        SplayTableReady = true }
                 Workspace =
                     { initial.Workspace with
+                        Preparation =
+                            { initial.Workspace.Preparation with
+                                Plan = Some plan
+                                Stage = PreparationIdle }
                         ShowVisualization = true
                         ShowSimulation = true
                         Visualization = withReview review } }
+
+        let heightBlock =
+            System.Text.Json.JsonSerializer.Serialize
+                {| stage = "failed"
+                   token = model.Operator.Token.Value
+                   request_id = capture
+                   reason = "Scene height clearance: left elbow is within the tabletop margin"
+                   height_override_available = true
+                   depth_grid =
+                    {| version = 1
+                       request = capture
+                       occupied = bits |}
+                   depth_pose = List.replicate 18 [ 0.; 0.; 0. ] |}
+
+        let blocked, _ =
+            OperatorControls.update
+                (OperatorWire heightBlock)
+                { model with
+                    Operator =
+                        { model.Operator with
+                            Request = Some capture } }
+
+        Assert.True((OperatorControls.stereoDepth blocked).Value.HeightOverrideAvailable)
+
+        let _, previewEffects =
+            OperatorControls.update (RequestOperator(ReviewStereoRoute true)) blocked
+
+        match Assert.Single previewEffects with
+        | SendTaskCommand(_, "task_operator_stereo_review", raw) ->
+            use doc = System.Text.Json.JsonDocument.Parse raw
+            Assert.True(doc.RootElement.GetProperty("reduced_margin").GetBoolean())
+        | other -> failwithf "Unexpected effect %A" other
 
         let move id =
             OperatorControls.update (RequestOperator(MoveReviewedStereo id))
@@ -535,11 +582,67 @@ module PosePanelTests =
             Assert.Equal(plan.Id, doc.RootElement.GetProperty("review_id").GetGuid())
             Assert.Equal(capture, doc.RootElement.GetProperty("capture_id").GetGuid())
             Assert.Equal(plan.Digest, doc.RootElement.GetProperty("review_digest").GetString())
+            Assert.Equal("table_ready_splayed", doc.RootElement.GetProperty("destination").GetString())
+            Assert.True(doc.RootElement.GetProperty("reduced_margin").GetBoolean())
         | other -> failwithf "Unexpected effect %A" other
+
+        let request = pending.Operator.Request.Value
+
+        let started =
+            System.Text.Json.JsonSerializer.Serialize
+                {| stage = "stereo_started"
+                   token = pending.Operator.Token.Value
+                   request_id = request |}
+
+        let raisedStarted =
+            System.Text.Json.JsonSerializer.Serialize
+                {| stage = "stereo_started"
+                   token = pending.Operator.Token.Value
+                   request_id = request
+                   raised_ready = true
+                   reduced_margin = true |}
+
+        let raising, raisingEffects =
+            OperatorControls.update (OperatorWire raisedStarted) pending
+
+        Assert.Contains("Raising to Table ready", raising.Operator.Notice)
+        Assert.Contains("normal clearance", raising.Operator.Notice)
+        Assert.Equal(Some request, raising.Operator.Request)
+        Assert.Empty raisingEffects
+
+        let moving, effects = OperatorControls.update (OperatorWire started) pending
+        Assert.Equal(Some request, moving.Operator.Request)
+        Assert.False(OperatorControls.poseActionsAvailable moving)
+        Assert.Empty effects
+
+        let reason = "Motion paused: Remote movement authority expired; 500 ms budget"
+
+        let stale, _ =
+            OperatorControls.update (OperatorMotionStopped(capture, arm.Generation, reason)) moving
+
+        Assert.Equal(moving, stale)
+
+        let stopped, effects =
+            OperatorControls.update (OperatorMotionStopped(request, arm.Generation, reason)) moving
+
+        Assert.Equal(OperatorProblem reason, stopped.Operator.Stage)
+        Assert.Equal(reason, stopped.Operator.Notice)
+        Assert.Equal(None, stopped.Operator.Request)
+        Assert.Equal(None, stopped.Operator.Token)
+        Assert.True(OperatorControls.poseActionsAvailable stopped)
+        Assert.Empty effects
 
         let rejected id state = move id state |> snd |> Assert.Empty
         rejected plan.Id pending
         rejected (Guid.NewGuid()) model
+
+        let changed, changeEffects =
+            ControllerState.updateCore (PoseControls(SetTableReadySplay false)) model
+
+        Assert.Empty changeEffects
+        Assert.False(changed.PosePanel.SplayTableReady)
+        Assert.Equal(NoVisualization, changed.Workspace.Visualization)
+        rejected plan.Id changed
 
         rejected
             plan.Id
@@ -579,3 +682,28 @@ module PosePanelTests =
                                 Stage = ExecutingPreparation RaiseToCarry } } }
 
         Assert.Contains("base stays parked", (PosePresentation.derive folding).Status)
+
+
+module TablePlaneTests =
+    [<Fact>]
+    let ``Preview height reference follows the configured tabletop without fabricating a footprint`` () =
+        Assert.Equal(Some 0.57, TablePlane.height "0.570")
+
+        for invalid in [ "NaN"; "Infinity"; ""; "2"; "-1" ] do
+            Assert.Equal(None, TablePlane.height invalid)
+
+        let corners = TablePlane.corners (Some 0.57) None
+        Assert.Equal(5, corners.Length)
+        Assert.All(corners, fun point -> Assert.Equal(0.57, point[2]))
+        Assert.Equal<float list>(corners.Head, List.last corners)
+        Assert.Empty(TablePlane.corners None None)
+
+        let table: Axol.Client.PolicyWorkspace =
+            { Height = 0.62
+              Near = 0.12
+              Far = 0.9
+              Right = -0.4
+              Left = 0.5 }
+
+        let measured = TablePlane.corners (Some 0.57) (Some table)
+        Assert.Equal<float list>([ 0.12; -0.4; 0.62 ], measured.Head)

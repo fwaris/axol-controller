@@ -16,6 +16,7 @@ type PreparationKind =
     | RaiseToCarry
     | UnfoldToReady
     | LiftClearance
+    | SplayClearance
     | MoveToDefault of Axol.Motion.DefaultPose
 
 type PreparationBounds =
@@ -259,6 +260,8 @@ module Preparation =
                         (match text "profile" item with
                          | "preparation_raise" -> RaiseToCarry
                          | "preparation_unfold" -> UnfoldToReady
+                         | "surface_recovery" when text "surface_recovery_policy" item = Axol.Motion.ElbowSplay.policy ->
+                             SplayClearance
                          | "surface_recovery" -> LiftClearance
                          | value when (Axol.Motion.DefaultPose.parse value).IsSome ->
                              MoveToDefault(Axol.Motion.DefaultPose.parse value |> Option.get)

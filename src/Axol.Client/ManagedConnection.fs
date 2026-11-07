@@ -298,6 +298,7 @@ type ManagedConnection
                                         else
                                             Some
                                                 { Endpoint = Uri $"ws://127.0.0.1:{uri.Port + 2}/arms"
+                                                  TaskEndpoint = Uri $"ws://127.0.0.1:{uri.Port + 2}/task-plan"
                                                   Token = "simulation" }))
 
                             reply.Reply access

@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 from app_planner_fixture import plan
 from arm_model import Model
-from preparation_geometry import DEFAULT_POSE_POLICY,default_pose_target,Envelope
+from preparation_geometry import DEFAULT_POSE_POLICY,SDK_0237_MODEL_ID,default_pose_target,Envelope,asset
 
 class DefaultPoseTests(unittest.TestCase):
     @classmethod
@@ -22,6 +22,56 @@ class DefaultPoseTests(unittest.TestCase):
             bounds=Envelope(self.model)
             self.assertLessEqual(result['preparation_preview']['bounds']['forward'],max(bounds.bounds(start)[3],bounds.bounds(np.array(result['target']))[3])+.0200001)
             if profile.endswith('_vr'):self.assertEqual(6.,result['rest_contact_threshold'])
+    def test_table_target_raises_gripper_geometry_for_each_model(self):
+        state = asset('training_ready_pose.json')['native_state']
+        recorded = np.asarray(state[:7] + state[8:15])
+        before = self.model.transforms(recorded)
+        for model_id, rise in ((self.model.id, .0254), (SDK_0237_MODEL_ID, .1016)):
+            with self.subTest(model_id=model_id):
+                raised = default_pose_target('preparation_default_table', model_id)
+                after = self.model.transforms(raised)
+                for side in ('left', 'right'):
+                    link = f'{side}_gripper'
+                    np.testing.assert_allclose(after[link][:3, 3] - before[link][:3, 3],
+                                               [0., 0., rise], atol=1e-6, rtol=0)
+                    np.testing.assert_allclose(after[link][:3, :3], before[link][:3, :3], atol=1e-5, rtol=0)
+
+    def test_sdk_0237_uses_its_own_bound_elbow_calibration(self):
+        profile = 'preparation_default_table'
+        legacy = default_pose_target(profile, self.model.id)
+        raised = default_pose_target(profile, SDK_0237_MODEL_ID)
+        self.assertGreater(np.linalg.norm(raised[7:] - legacy[7:]), .1)
+        self.assertEqual(SDK_0237_MODEL_ID, asset('preparation_geometry.json', SDK_0237_MODEL_ID)['model_id'])
+        with self.assertRaisesRegex(ValueError, 'different arm model'):
+            default_pose_target(profile, 'unknown-model')
+
+    def test_splayed_preset_preserves_wrist_targets_and_raises_both_elbows(self):
+        from tip_height import elbow_lows
+        standard = 'preparation_default_table'
+        splayed = 'preparation_default_table_splayed'
+        for model_id in (self.model.id, SDK_0237_MODEL_ID):
+            with self.subTest(model_id=model_id):
+                start = default_pose_target(standard, model_id)
+                goal = default_pose_target(splayed, model_id)
+                before = self.model.transforms(start)
+                after = self.model.transforms(goal)
+                for side, sign in (('left', 1), ('right', -1)):
+                    for link in (f'{side}_w2', f'{side}_gripper'):
+                        np.testing.assert_allclose(after[link][:3, 3], before[link][:3, 3], atol=3e-6, rtol=0)
+                        np.testing.assert_allclose(after[link][:3, :3], before[link][:3, :3], atol=2e-5, rtol=0)
+                    outward = sign * (after[f'{side}_e2'][1, 3] - before[f'{side}_e2'][1, 3])
+                    self.assertGreater(outward, .055)
+                before_lows = dict(elbow_lows(self.model, before))
+                after_lows = dict(elbow_lows(self.model, after))
+                self.assertTrue(all(after_lows[name] > value for name, value in before_lows.items()))
+        request = dict(start=default_pose_target(standard).tolist(), action=dict(
+            kind=splayed, model_id=self.model.id, default_pose_policy=DEFAULT_POSE_POLICY,
+            preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY, location='away_from_table')))
+        result = plan(request, True)
+        np.testing.assert_allclose(result['path'][-1], default_pose_target(splayed), atol=1e-12, rtol=0)
+        self.assertEqual(splayed, result['preparation_profile'])
+        self.assertNotIn('path16', result)
+
     def test_missing_policy_or_unconfirmed_location_has_no_fallback(self):
         for binding in ({'location':'away_from_table'}, {'default_pose_policy':DEFAULT_POSE_POLICY,'location':'unknown'}):
             with self.assertRaises(ValueError):plan(dict(start=[0.]*14,action=dict(kind='preparation_default_vr',model_id=self.model.id,default_pose_policy=DEFAULT_POSE_POLICY,preparation_binding=binding)),True)
@@ -42,7 +92,8 @@ class DefaultPoseTests(unittest.TestCase):
         self.assertEqual(req,accepted['depth_request'])
         np.testing.assert_allclose(accepted['target'],default_pose_target(profile),atol=1e-12,rtol=0)
         # A mid-sweep obstruction can be avoided without changing either endpoint.
-        cells[11,28,15]=True
+        obstacle = (11, 31, 15)
+        cells[obstacle]=True
         goal=default_pose_target(profile)
         with self.assertRaisesRegex(ValueError,'Depth return within clearance'):
             check_path(self.model,Envelope(self.model),np.linspace(start,goal,12001),scene(),req)
@@ -52,8 +103,8 @@ class DefaultPoseTests(unittest.TestCase):
         check_path(self.model,Envelope(self.model),detour['path'],scene(),req)
         from pose_obstacles import review_cells
         marked=review_cells(self.model,start,np.linspace(start,goal,12001),scene(),req)
-        self.assertEqual([np.ravel_multi_index((11,28,15),SHAPE)],marked)
-        cells[11,28,15]=False
+        self.assertEqual([np.ravel_multi_index(obstacle,SHAPE)],marked)
+        cells[obstacle]=False
         cell=tuple(np.floor((self.model.tips(start)[0]-ORIGIN)/CELL).astype(int))
         cells[cell]=True
         self.assertTrue(grid(scene(),req)[cell])

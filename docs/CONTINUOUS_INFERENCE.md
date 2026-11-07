@@ -26,6 +26,34 @@ Regression tests exercise latest-slot replacement without validation cancellatio
 
 `temp/continuous-replay.json` records an offline comparison using eight stored real predictions and their logged measured inputs. These replays use the simulation collision profile, not physical commissioning or the live SDK. The old six-second single-target routes and new ordered prefixes execute different motion, so their total jerk values are not directly comparable. Smoothness of actual handoffs is verified separately by boundary position/velocity/acceleration regressions. Hardware throughput and task success require an operator-supervised run.
 
+## Desktop task submission
+
+For One Chunk and Continuous, a matching desktop and adapter negotiate
+`desktop_plan_version: 1`. After inference, the desktop opens an authenticated
+task connection and gets the robot-issued planning context. The robot sets
+the observation budget and, when moving, chooses the handoff against its
+acknowledged parent. The desktop caches the fingerprinted collision profile,
+plans locally, and uploads the compressed candidate once. Real Axol uploads
+use the planner SSH connection, separate from arm commands and movement
+authority. A trajectory-sized upload on the shared SSH connection produced a
+650 ms gap between synthetic heartbeats on the remote link, beyond the 500 ms
+default authority budget. With separate connections the largest gap in the same
+test was 94 ms. The desktop log records the stage and reason when
+context exchange, planning or submission fails.
+
+The isolated robot worker validates the exact candidate against its original
+request. Task submission grants no authority. The same acceptance and
+commitment checks still apply to the observation, trajectory, current parent,
+tracking, and stop reserve. Uploads that arrive after Stop, observation
+replacement, or a changed handoff are discarded. A waiting continuation
+requests a fresh prediction if its planning window expires. Pose and legacy
+planning requests still use the reverse planner service.
+
+The `validated` trace has `desktop_submission: true` for this path and
+`app_roundtrip_seconds: 0` for the removed reverse callback. Its total time
+includes the context exchange, desktop computation and upload, and
+`robot_validation_seconds` reports the independent check separately.
+
 ## Planner startup and transfer timings
 
 The reported validation duration spans robot worker startup/model preparation,
@@ -105,3 +133,63 @@ accepted the offline prefix without enabling hardware. Matching task-executor
 source was verified after reconnecting read-only. Reports:
 `temp/collision-prefix-fsharp-serial-suite.log`,
 `temp/collision-prefix-python-suite.log`, `temp/collision-prefix-deployment.log`.
+
+
+## Cartesian table retargeting with elbows up
+
+When scene height clearance is enabled, explicitly started tasks use
+`cartesian_table_retarget_v2`. The operator-approved maximum upward hand
+correction is 200 mm. The order is:
+
+1. Convert the unchanged native joint prediction to Cartesian hand poses.
+2. Raise each hand only by the smallest amount required for its complete SDK
+   gripper/finger surfaces to clear the scene floor, plus a 2 mm numerical reserve.
+   Preserve horizontal position within 1 mm and orientation within 1 degree.
+3. Hold those corrected hand targets fixed while solving the redundant arm joints
+   for elbow clearance. Search native robot joint branches, including elbow-plane
+   and wrist-roll alternatives; no human anatomy limits are added.
+4. Retime and check the entire route, handoff and stopping reserve independently
+   on the app and robot before accepting execution.
+
+The floor is still the operator's tabletop estimate + 10 mm. The 2 mm numerical
+reserve replaces the previous retargeter's extra 8 mm settling target; it does
+not change the configured floor, the local measured/next-target guards, tracking
+limits, or authority budget. Raising the hands farther just to simplify elbow IK
+is not permitted. Safe native predictions remain unchanged, including jaw order.
+The independent Python verifier reconstructs the minimum Cartesian correction;
+it does no IK search and rejects arbitrary additional lifting or incompatible
+policy versions.
+
+If only an ordered prefix passes, execute that validated prefix and use fresh
+observations. A partial Cartesian approach blends the current measured (or
+acknowledged handoff) pose toward the first prediction, then projects that actual
+partial target above the floor. It no longer rejects a short approach because an
+unexecuted full endpoint needs too much lift. Such partial approaches retain the
+committed jaws. The first infeasible target is never skipped. Retargeting remains
+bounded to four seconds outside UI and servo loops; completed prefixes are retained
+when that budget is reached. `surface_repair.limited_by` records the limiting
+stage. Unreachable hand targets and failed elbow posture searches have distinct
+failure messages. Requests without this policy retain their original 30 mm repair.
+
+The retained November 7 follow-up prediction placed a right finger at 0.4150 m
+against the 0.580 m minimum. The old 150 mm policy rejected it immediately. The
+sequential policy uses approximately 167 mm at that hand and produces a validated
+8.6-second route with protected surfaces above 0.5812 m. This is a replay of guarded
+progress, not evidence of completed manipulation. The earlier 32-step fixture and
+continuous handoff tests remain in the regression suite.
+
+This adapts Cartesian height and elbow posture to a scene. It does not infer a
+camera/table coordinate transform, object contact height or horizontal calibration
+from the training data. Raw predictions remain available for inspection. If three
+consecutive desktop plans fail while holding, the actual reason stays visible and
+a fresh explicit Start is required.
+
+Preview includes a translucent tabletop plane at the configured height. With a
+measured footprint it uses those edges. Otherwise its edges are display reference
+extents labeled as a height reference, not an independently measured collision
+footprint. Preview is read-only and Start replans from fresh observations.
+
+The installed Jetson SDK also accepted the follow-up replay in an isolated,
+motor-free audit: 11.51 s cold validation and 0.267–0.268 s for three warm repeats.
+Model construction took 5.20 s. These are checker timings, separate from the
+approximately 0.8 s desktop replay and 8.6 s planned movement.

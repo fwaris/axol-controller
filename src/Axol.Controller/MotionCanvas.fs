@@ -10,6 +10,29 @@ open Avalonia.Input
 open Avalonia.Media
 open Axol.Client
 
+/// Display geometry only; reference edges never become collision measurements.
+module TablePlane =
+    let height (text: string) : float option =
+        match Double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture) with
+        | true, value when Double.IsFinite value && value > -1. && value < 2. -> Some value
+        | _ -> None
+
+    let corners (height: float option) (workspace: PolicyWorkspace option) : float list list =
+        let bounds =
+            match workspace, height with
+            | Some table, _ -> Some(table.Height, table.Near, table.Far, table.Right, table.Left)
+            | None, Some z -> Some(z, -0.35, 0.85, -0.65, 0.65)
+            | None, None -> None
+
+        match bounds with
+        | None -> []
+        | Some(z, near, far, right, left) ->
+            [ [ near; right; z ]
+              [ far; right; z ]
+              [ far; left; z ]
+              [ near; left; z ]
+              [ near; right; z ] ]
+
 type private MotionScene =
     | ValidatedScene of MotionPreview
     | VisualizationScene of VisualizationPreview
@@ -22,6 +45,7 @@ type MotionCanvas() as this =
     let mutable depth: PoseDepthOverlay option = None
     let mutable depthPoints: float list list = []
     let mutable depthBounds: float list list = []
+    let mutable tabletop: float option = None
     let mutable position = 0.
     let mutable yaw = 0.8
     let mutable measured: float list list = []
@@ -119,6 +143,13 @@ type MotionCanvas() as this =
     member _.Update(value: MotionPreview option, progress, actual) =
         update (value |> Option.map ValidatedScene) progress actual
 
+    member _.SetTabletop(text: string) =
+        let value = TablePlane.height text
+
+        if value <> tabletop then
+            tabletop <- value
+            this.InvalidateVisual()
+
     member _.SetDepth(value: PoseDepthOverlay option) =
         if not (obj.ReferenceEquals(depth, value)) then
             depth <- value
@@ -168,15 +199,7 @@ type MotionCanvas() as this =
                          None)
                 | PreparationScene plan -> plan.Links, plan.Workspace
 
-            let corners =
-                match workspace with
-                | None -> []
-                | Some table ->
-                    [ [ table.Near; table.Right; table.Height ]
-                      [ table.Far; table.Right; table.Height ]
-                      [ table.Far; table.Left; table.Height ]
-                      [ table.Near; table.Left; table.Height ]
-                      [ table.Near; table.Right; table.Height ] ]
+            let corners = TablePlane.corners tabletop workspace
 
             // Named shoulders define the robot reference independently of hand pose.
             let leftShoulder, rightShoulder = links.Head[0], links.Head[9]
@@ -251,6 +274,28 @@ type MotionCanvas() as this =
                     )
 
                 context.DrawText(text, origin)
+
+            if not corners.IsEmpty then
+                let surface =
+                    let geometry = StreamGeometry()
+                    use outline = geometry.Open()
+                    outline.BeginFigure(project corners.Head, true)
+
+                    for point in List.tail corners do
+                        outline.LineTo(project point)
+
+                    outline.EndFigure(true)
+                    geometry
+
+                context.DrawGeometry(brush "#306AA5B5", Pen(brush "#888ECAD9", 1.), surface)
+
+                let description =
+                    if workspace.IsSome then
+                        $"Tabletop {corners.Head[2]:F3} m"
+                    else
+                        $"Tabletop {corners.Head[2]:F3} m (height reference)"
+
+                caption description "#B8D9E4" (project corners[3])
 
             let dot = brush "#8367A8EA"
             let radius = max 1. (0.012 * scale)

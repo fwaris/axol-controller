@@ -23,7 +23,7 @@ type GripperSurface =
 
 module SurfacePolicy =
     [<Literal>]
-    let Version = 2
+    let Version = 3
 
     [<Literal>]
     let Margin = 0.010
@@ -42,6 +42,8 @@ type MotionModel =
       Shapes: LinkShape list
       ShapeNames: string list
       PairRules: CollisionPairRule list
+      BoxShapes: SdkBodyBox list
+      BoxRules: CollisionPairRule list
       Left: Chain
       Right: Chain
       Envelope: LinkEnvelope list
@@ -50,6 +52,9 @@ type MotionModel =
       SurfaceRadius: float
       FingerTips: FingerTipReference list
       MinimumTipHeight: float option
+      TableReady: float list option
+      TableReadySplayed: float list option
+      TableReadySplayedLevels: float list list
       TrainingReady: float list
       TrainingBaseline: float list
       FrameProvider: (float list -> Map<string, Pose>) option }
@@ -124,6 +129,118 @@ module MotionModel =
         | Ok value -> value
         | Error error -> invalidOp error
 
+    let private measureCollisions allowBroadPhase (model: MotionModel) (frames: Map<string, Pose>) =
+        let capsules =
+            model.Shapes
+            |> List.map (fun shape -> Model.transformShape frames[shape.Link] shape.Shape)
+            |> List.toArray
+
+        let labels = List.toArray model.ShapeNames
+        let broadPhase = allowBroadPhase && CollisionBounds.enabled
+
+        let bounds =
+            if broadPhase then
+                capsules
+                |> Array.map (fun capsule -> CollisionBounds.segment capsule.A capsule.B)
+            else
+                [||]
+
+        let capsulePairs =
+            [ for rule in model.PairRules do
+                  let first = capsules[rule.First]
+                  let second = capsules[rule.Second]
+
+                  let clear =
+                      broadPhase
+                      && abs first.Radius <= 16.
+                      && abs second.Radius <= 16.
+                      && CollisionBounds.separated
+                          bounds[rule.First]
+                          bounds[rule.Second]
+                          (first.Radius + second.Radius + rule.MinimumDistance)
+
+                  if not clear then
+                      struct (labels[rule.First],
+                              labels[rule.Second],
+                              Collision.distance first second,
+                              rule.MinimumDistance) ]
+
+        let boxes =
+            model.BoxShapes
+            |> List.map (fun box -> box, Geometry.compose frames[box.Link] box.Pose)
+            |> List.toArray
+
+        let boxPairs =
+            [ for rule in model.BoxRules do
+                  let box, pose = boxes[rule.Second]
+                  let capsule = capsules[rule.First]
+
+                  let distance =
+                      if broadPhase then
+                          SdkBodyCollision.distanceIfNear capsule pose box.HalfExtent rule.MinimumDistance
+                      else
+                          ValueSome(SdkBodyCollision.distance capsule pose box.HalfExtent)
+
+                  match distance with
+                  | ValueSome separation -> struct (labels[rule.First], box.Name, separation, rule.MinimumDistance)
+                  | ValueNone -> () ]
+
+        capsulePairs @ boxPairs
+
+    let collisionMeasurements model frames = measureCollisions false model frames
+
+    let internal collisionCandidates model frames = measureCollisions true model frames
+
+    let withCollisionRules (model: MotionModel) rules boxRules =
+        let capsuleChecker =
+            CalibratedCollision.create model.Robot model.ProfileId rules 20 |> require
+
+        let configured =
+            { model with
+                PairRules = rules
+                BoxRules = boxRules
+                Collision = capsuleChecker }
+
+        if List.isEmpty boxRules then
+            configured
+        else
+            let report q =
+                let measurements = Model.frames model.Robot q |> collisionMeasurements configured
+
+                if measurements |> List.exists (fun struct (_, _, d, _) -> not (Double.IsFinite d)) then
+                    Error "Invalid SDK collision distance"
+                else
+                    let struct (first, second, distance, floor) =
+                        measurements |> List.minBy (fun struct (_, _, d, f) -> d - f)
+
+                    let margin = distance - floor
+
+                    Ok
+                        { MinimumClearance = margin
+                          Closest =
+                            Some
+                                { First = first
+                                  Second = second
+                                  Clearance = margin } }
+
+            let boxReach =
+                model.BoxShapes
+                |> List.map (fun box -> Geometry.norm box.Pose.Position + Geometry.norm box.HalfExtent)
+                |> List.max
+
+            let reach = 2. * (Model.reach model.Robot + boxReach)
+
+            let searchError =
+                model.Shapes
+                |> List.map (fun shape -> SdkBodyCollision.searchError shape.Shape)
+                |> List.max
+
+            { configured with
+                Collision =
+                    { capsuleChecker with
+                        Configuration = report
+                        Edge = SdkBodyCollision.edge reach searchError model.NativeJoints report } }
+
     /// Authenticate the immutable model definition by its exact serialized bytes;
     /// all geometry and per-pair rules participate in this fingerprint.
     let load (cacheRoot: string) (envelope: JsonElement) : MotionModel =
@@ -142,7 +259,9 @@ module MotionModel =
         use document = JsonDocument.Parse definition
         let data = document.RootElement
 
-        if data.GetProperty("version").GetInt32() <> 1 then
+        let version = data.GetProperty("version").GetInt32()
+
+        if version <> 1 && version <> 2 then
             invalidArg "model" "Unsupported app collision model"
 
         let id = MotionJson.text (data.GetProperty "model_id")
@@ -168,17 +287,61 @@ module MotionModel =
                       Radius = MotionJson.number (shape.GetProperty "radius") } })
             |> Seq.toList
 
-        let rules =
-            data.GetProperty("pairs").EnumerateArray()
+        let pairRules (name: string) =
+            data.GetProperty(name).EnumerateArray()
             |> Seq.map (fun pair ->
                 { First = pair.GetProperty("first").GetInt32()
                   Second = pair.GetProperty("second").GetInt32()
                   MinimumDistance = MotionJson.number (pair.GetProperty "minimum_distance") + 0.000002 })
             |> Seq.toList
 
+        let rules = pairRules "pairs"
+
+        let boxShapes, boxRules =
+            if version = 1 then
+                [], []
+            else
+                let boxes =
+                    data.GetProperty("boxes").EnumerateArray()
+                    |> Seq.map (fun box ->
+                        let orientation =
+                            match MotionJson.numbers 4 (box.GetProperty "orientation") with
+                            | [ w; x; y; z ] when abs (w * w + x * x + y * y + z * z - 1.) < 1e-6 ->
+                                { W = w; X = x; Y = y; Z = z }
+                            | _ -> invalidArg "model" "Invalid SDK box orientation"
+
+                        let half = MotionJson.vector (box.GetProperty "half_extent")
+
+                        if min half.X (min half.Y half.Z) <= 0. then
+                            invalidArg "model" "Invalid SDK box size"
+
+                        { Name = MotionJson.text (box.GetProperty "name")
+                          Link = MotionJson.text (box.GetProperty "link")
+                          Pose =
+                            { Position = MotionJson.vector (box.GetProperty "position")
+                              Orientation = orientation }
+                          HalfExtent = half })
+                    |> Seq.toList
+
+                let rules = pairRules "box_pairs"
+
+                if
+                    boxes.IsEmpty
+                    || rules.IsEmpty
+                    || rules
+                       |> List.exists (fun rule ->
+                           rule.First < 0
+                           || rule.First >= shapes.Length
+                           || rule.Second < 0
+                           || rule.Second >= boxes.Length)
+                then
+                    invalidArg "model" "Invalid SDK capsule-to-box policy"
+
+                boxes, rules
+
         let simulation = data.GetProperty("simulation").GetBoolean()
 
-        if not simulation && (rules.IsEmpty || shapes.IsEmpty) then
+        if not simulation && ((rules.IsEmpty && boxRules.IsEmpty) || shapes.IsEmpty) then
             invalidArg "model" "Hardware collision profile is empty"
 
         let robot = Model.loadWithShapes path fingerprint shapes |> require
@@ -215,12 +378,22 @@ module MotionModel =
                 if lo.X > hi.X || lo.Y > hi.Y || lo.Z > hi.Z then
                     invalidArg "model" "Invalid link envelope"
 
-                { Link = link.Name
-                  Corners =
+                let corners =
                     [ for x in [ lo.X; hi.X ] do
                           for y in [ lo.Y; hi.Y ] do
                               for z in [ lo.Z; hi.Z ] do
-                                  yield Geometry.v x y z ] })
+                                  yield Geometry.v x y z ]
+
+                if
+                    (link.Name = "left_e2" || link.Name = "right_e2")
+                    && (lo.X = hi.X
+                        || lo.Y = hi.Y
+                        || lo.Z = hi.Z
+                        || List.exists (fun v -> Geometry.norm v > 0.5) corners)
+                then
+                    invalidArg "model" "Invalid elbow envelope"
+
+                { Link = link.Name; Corners = corners })
             |> Seq.toList
 
         let training = data.GetProperty "training"
@@ -244,6 +417,8 @@ module MotionModel =
             |> Seq.map (fun shape -> MotionJson.text (shape.GetProperty "name"))
             |> Seq.toList
           PairRules = rules
+          BoxShapes = boxShapes
+          BoxRules = boxRules
           Left = Model.chain robot "left_gripper" |> require
           Right = Model.chain robot "right_gripper" |> require
           Envelope = boxes
@@ -333,6 +508,43 @@ module MotionModel =
                 tips
           DepthScene = None
           MinimumTipHeight = None
+          TableReady =
+            MotionJson.optional "table_ready_joints" training
+            |> Option.map (MotionJson.numbers 14)
+          TableReadySplayed =
+            MotionJson.optional "table_ready_splayed_joints" training
+            |> Option.map (MotionJson.numbers 14)
+          TableReadySplayedLevels =
+            MotionJson.optional "table_ready_splayed_levels" training
+            |> Option.map (fun value ->
+                if value.GetArrayLength() > 12 then
+                    invalidArg "model" "Too many splayed Table ready calibrations"
+
+                value.EnumerateArray() |> Seq.map (MotionJson.numbers 14) |> Seq.toList)
+            |> Option.defaultValue []
           TrainingReady = arms (training.GetProperty "native_state")
           TrainingBaseline = arms (training.GetProperty "baseline_state")
           FrameProvider = None }
+        |> fun model ->
+            if version = 2 then
+                let samples = data.GetProperty("fixtures").EnumerateArray() |> Seq.toList
+
+                if samples.Length <> 21 then
+                    invalidArg "model" "SDK box collision fixtures required"
+
+                for sample in samples do
+                    let q = MotionJson.numbers 14 (sample.GetProperty "q")
+
+                    let expected =
+                        MotionJson.numbers (rules.Length + boxRules.Length) (sample.GetProperty "distances")
+
+                    let actual =
+                        collisionMeasurements model (frames model q)
+                        |> List.map (fun struct (_, _, distance, _) -> distance)
+
+                    if List.exists2 (fun a b -> not (Double.IsFinite a) || abs (a - b) > 0.000002) actual expected then
+                        invalidArg "model" "App collision distances differ from the SDK fixtures"
+
+                withCollisionRules model rules boxRules
+            else
+                model

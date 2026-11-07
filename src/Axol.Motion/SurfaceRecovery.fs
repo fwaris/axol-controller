@@ -44,8 +44,9 @@ module SurfaceRecovery =
     let entryFor mode (model: MotionModel) q =
         let table =
             model.MinimumTipHeight
-            |> Option.defaultWith (fun () -> invalidOp "Enable gripper surface clearance before recovery")
+            |> Option.defaultWith (fun () -> invalidOp "Enable scene height clearance before recovery")
 
+        SurfaceClearance.checkElbows model (MotionModel.frames model q)
         let lows = heights model q
 
         if List.min lows < table + entryForMode mode then
@@ -121,6 +122,7 @@ module SurfaceRecovery =
         if rows.Length < 2 || rows.Length > 1201 then
             invalidArg "rows" "Recovery must contain a complete route of at most 10 seconds"
 
+        SurfaceClearance.checkElbowPath model rows token
         let start = rows.Head
         let affected = entryFor mode model start
         let first = MotionModel.frames model start

@@ -42,6 +42,8 @@
     <EmbeddedResource Include="../../robot/preparation_geometry.py" LogicalName="Axol.Robot.preparation_geometry.py" />
     <EmbeddedResource Include="../../robot/tip_height.py" LogicalName="Axol.Robot.tip_height.py" />
     <EmbeddedResource Include="../../robot/surface_recovery.py" LogicalName="Axol.Robot.surface_recovery.py" />
+    <EmbeddedResource Include="../../robot/raised_ready.py" LogicalName="Axol.Robot.raised_ready.py" />
+    <EmbeddedResource Include="../../robot/task_surface_retarget.py" LogicalName="Axol.Robot.task_surface_retarget.py" />
     <EmbeddedResource Include="../../robot/center_lift.py" LogicalName="Axol.Robot.center_lift.py" />
     <EmbeddedResource Include="../../robot/pose_obstacles.py" LogicalName="Axol.Robot.pose_obstacles.py" />
     <EmbeddedResource Include="../../robot/pose_depth.py" LogicalName="Axol.Robot.pose_depth.py" />

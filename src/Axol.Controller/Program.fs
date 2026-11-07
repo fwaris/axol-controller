@@ -68,15 +68,35 @@ type MainWindow
     let planningHost =
         planningService |> Option.defaultWith (fun () -> new AppPlanningHost())
 
+    let taskStorage = defaultArg taskWorkspacePath (TaskWorkspaceStore.path ())
+
+    let logDirectory =
+        diagnosticDirectory
+        |> Option.defaultWith (fun () ->
+            IO.Path.GetDirectoryName taskStorage |> Option.ofObj |> Option.defaultValue ".")
+
+    let logs = DesktopLog(IO.Path.Combine(logDirectory, "diagnostics"))
+    let recordRobotPolicy = DesktopDiagnostics.robotPolicy logs
     let video = VideoRuntime()
-    let arms = ArmRuntime()
+
+    let arms =
+        ArmRuntime(
+            acknowledged =
+                fun sample ->
+                    logs.Write(
+                        (if sample.Rejected then LogDebug else LogTrace),
+                        "arm.transport",
+                        "acknowledged",
+                        box sample
+                    )
+        )
+
     let workspace = defaultArg armWorkspace (ArmWorkspace.Default())
     let http = new Net.Http.HttpClient()
     let chat = defaultArg armChat (CosmosArmChat(http) :> IArmChat)
     let cameras = CameraPanel(video)
     let motionCanvas = MotionCanvas()
     let taskServices = new TaskServices()
-    let taskStorage = defaultArg taskWorkspacePath (TaskWorkspaceStore.path ())
     let mutable taskWorkspace = TaskWorkspace.empty
     let mutable posePanel = PosePanelState.empty
     let mutable operatorState = OperatorStateDefaults.empty
@@ -178,6 +198,7 @@ type MainWindow
           EditingText = editing }
 
     let stop cause =
+        logs.Write(LogInformation, "operator", "control_stop", box {| cause = string cause |})
         pressed <- Set.empty
 
         match cause with
@@ -383,6 +404,12 @@ type MainWindow
                         do! video.StopAsync() |> Async.AwaitTask
                         do! connection.DisconnectAsync() |> Async.AwaitTask
                         do! planningHost.StopAsync() |> Async.AwaitTask
+                        logs.Write(LogInformation, "desktop", "closed", null)
+
+                        do!
+                            Threading.Tasks.Task.WhenAny(logs.CloseAsync(), Threading.Tasks.Task.Delay(1000))
+                            |> Async.AwaitTask
+                            |> Async.Ignore
 
                         Dispatcher.UIThread.Post(
                             Action(fun () ->
@@ -405,19 +432,62 @@ type MainWindow
             (taskServices :> IDisposable).Dispose())
 
         connection.Changed.Add(fun value ->
+            let progress =
+                if
+                    value.Error.IsSome
+                    || value.Progress.StartsWith("Camera tunnel unavailable", StringComparison.Ordinal)
+                then
+                    "See Axol connection status."
+                else
+                    value.Progress
+
+            logs.Write(
+                (if value.Error.IsSome then LogError else LogInformation),
+                "session",
+                "state",
+                box
+                    {| stage = string value.Stage
+                       progress = progress
+                       has_error = value.Error.IsSome |}
+            )
+
             Dispatcher.UIThread.Post(
                 Action(fun () -> dispatch |> Option.iter (fun send -> send (SessionChanged value)))
             ))
 
         video.Changed.Add(fun value ->
+            let state, live, failed =
+                match value with
+                | VideoStopped -> "stopped", 0, false
+                | VideoConnecting -> "connecting", 0, false
+                | VideoStreaming feeds ->
+                    "streaming",
+                    (feeds
+                     |> Map.toSeq
+                     |> Seq.filter (fun (_, feed) -> feed.Condition = LiveCamera)
+                     |> Seq.length),
+                    false
+                | VideoFailed _ -> "failed", 0, true
+
+            logs.Write(
+                (if failed then LogWarning else LogDebug),
+                "camera",
+                "state",
+                box {| state = state; live_views = live |}
+            )
+
             Dispatcher.UIThread.Post(Action(fun () -> dispatch |> Option.iter (fun send -> send (VideoChanged value)))))
 
         planningHost.Progress.Add(fun update ->
+            logs.Write(LogDebug, "planner", "progress", box update)
+
             Dispatcher.UIThread.Post(
                 Action(fun () -> dispatch |> Option.iter (fun send -> send (AppPlanningProgressChanged update)))
             ))
 
         arms.PolicyReceived.Add(fun (status, raw) ->
+            recordRobotPolicy status raw
+
             Dispatcher.UIThread.Post(
                 Action(fun () ->
                     dispatch
@@ -482,6 +552,8 @@ type MainWindow
             taskWorkspace <- model.Workspace
             posePanel <- model.PosePanel
             operatorState <- model.Operator
+
+            motionCanvas.SetTabletop(model.Policy.TableHeight)
 
             motionCanvas.SetDepth(
                 match model.Workspace.Visualization with
@@ -573,9 +645,125 @@ type MainWindow
         Program.mkProgram
             (fun () ->
                 let model, commands = initialize ()
+                logs.Level <- model.Workspace.DiagnosticVerbosity
+
+                logs.Write(
+                    LogInformation,
+                    "desktop",
+                    "started",
+                    box
+                        {| stopwatch_frequency = Stopwatch.Frequency
+                           simulation = simulationMode |}
+                )
+
                 model, Cmd.batch [ commands; notify false (ControllerNotifications.initial model) ])
             (fun message before ->
                 let after, commands = update message before
+
+                match message with
+                | Work(DiagnosticVerbosityChanged level) ->
+                    logs.Level <- level
+
+                    logs.Write(
+                        LogInformation,
+                        "desktop",
+                        "verbosity_changed",
+                        box {| level = DiagnosticVerbosity.name level |}
+                    )
+                | Work(TaskInferenceReady(run, observation, elapsed, result))
+                | Work(DesktopTaskInferenceReady(run, observation, elapsed, result)) ->
+                    logs.Write(
+                        (if Result.isError result then LogWarning else LogDebug),
+                        "task.inference",
+                        "completed",
+                        box
+                            {| run_id = run
+                               observation_id = observation
+                               seconds = elapsed
+                               success = Result.isOk result |}
+                    )
+                | Work(DesktopTaskSubmissionFinished(run, observation, result)) ->
+                    let reason =
+                        match result with
+                        | Error value -> DesktopDiagnostics.robotReason value
+                        | Ok() -> null
+
+                    logs.Write(
+                        (if Result.isError result then LogWarning else LogDebug),
+                        "task.submission",
+                        "completed",
+                        box
+                            {| run_id = run
+                               observation_id = observation
+                               success = Result.isOk result
+                               reason = reason |}
+                    )
+                | _ -> ()
+
+                match before.Arms.Telemetry, after.Arms.Telemetry with
+                | previous, Some arm when
+                    previous
+                    |> Option.forall (fun p ->
+                        p.Generation <> arm.Generation
+                        || p.Epoch <> arm.Epoch
+                        || p.Phase <> arm.Phase
+                        || p.Reason <> arm.Reason
+                        || p.Fault.IsSome <> arm.Fault.IsSome)
+                    ->
+                    logs.Write(
+                        (if arm.Fault.IsSome then LogError else LogInformation),
+                        "arm",
+                        "state",
+                        box
+                            {| generation = arm.Generation
+                               epoch = arm.Epoch
+                               phase = string arm.Phase
+                               plan_id = arm.Plan |> Option.map _.Id |> Option.toNullable
+                               reason = DesktopDiagnostics.robotReason arm.Reason
+                               tracking_error_deg = arm.MaxErrorRadians * 180. / Math.PI
+                               feedback_age_ms = Stopwatch.GetElapsedTime(arm.CapturedAt).TotalMilliseconds
+                               fault = arm.Fault.IsSome |}
+                    )
+                | Some previous, None ->
+                    let reason =
+                        match after.Arms with
+                        | ArmsOffline reason -> DesktopDiagnostics.robotReason reason
+                        | _ -> ""
+
+                    logs.Write(
+                        LogWarning,
+                        "arm",
+                        "offline",
+                        box
+                            {| generation = previous.Generation
+                               epoch = previous.Epoch
+                               reason = reason |}
+                    )
+                | _ -> ()
+
+                match before.Runtime.Robot, after.Runtime.Robot with
+                | previous, Some robot when
+                    previous
+                    |> Option.forall (fun p ->
+                        p.Generation <> robot.Generation
+                        || p.Epoch <> robot.Epoch
+                        || p.Armed <> robot.Armed
+                        || p.Parked <> robot.Parked
+                        || p.Fault.IsSome <> robot.Fault.IsSome)
+                    ->
+                    logs.Write(
+                        (if robot.Fault.IsSome then LogError else LogInformation),
+                        "base",
+                        "state",
+                        box
+                            {| generation = robot.Generation
+                               epoch = robot.Epoch
+                               armed = robot.Armed
+                               parked = robot.Parked
+                               enabled = robot.Enabled
+                               fault = robot.Fault.IsSome |}
+                    )
+                | _ -> ()
 
                 let clear =
                     after.Session.Stage <> before.Session.Stage

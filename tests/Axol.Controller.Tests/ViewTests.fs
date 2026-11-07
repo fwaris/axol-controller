@@ -250,6 +250,100 @@ module ViewTests =
             window.Close()
             Dispatcher.UIThread.RunJobs()
 
+    let private assertGripperClearanceSurvivesRestart () =
+        let directory =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", System.Guid.NewGuid().ToString())
+
+        let path = Path.Combine(directory, "tasks.json")
+
+        let vault =
+            { new ICredentialStore with
+                member _.Read _ = None
+                member _.Write(_, _, _) = ()
+                member _.Delete _ = () }
+
+        let repository = SettingsRepository(Path.Combine(directory, "settings.json"), vault)
+
+        TaskWorkspaceStore.saveTo
+            path
+            TaskWorkspace.empty
+            { PolicyTrial.empty with
+                TableHeight = "0.59" }
+
+        let find name (window: MainWindow) =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Control as control when control.Name = name -> Some control
+                | _ -> None)
+
+        let click name window =
+            (find name window :?> Button).RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+            Dispatcher.UIThread.RunJobs()
+
+        let openSetup () =
+            let window = MainWindow(repository, taskWorkspacePath = path)
+            window.Show()
+            Dispatcher.UIThread.RunJobs()
+            click "SetupTab" window
+            (find "SetupAdvanced" window :?> Expander).IsExpanded <- true
+            Dispatcher.UIThread.RunJobs()
+            window
+
+        let close (window: MainWindow) =
+            window.Close()
+            let deadline = System.DateTime.UtcNow.AddSeconds 5.
+
+            while window.IsVisible && System.DateTime.UtcNow < deadline do
+                Dispatcher.UIThread.RunJobs()
+                System.Threading.Thread.Sleep 10
+
+            Assert.False window.IsVisible
+
+        let window = openSetup ()
+
+        try
+            click "TipHeightOn" window
+
+            for height in [ "0.625"; "0.59" ] do
+                let input = find "WorkspaceTableHeight" window :?> TextBox
+                input.Focus() |> ignore
+                input.SelectAll()
+
+                for character in height do
+                    window.KeyTextInput(string character)
+                    Dispatcher.UIThread.RunJobs()
+
+                let workspace, policy = TaskWorkspaceStore.loadFrom path
+                Assert.Equal(height, input.Text)
+                Assert.Equal(height, policy.TableHeight)
+                Assert.True workspace.TipHeightEnabled
+        finally
+            close window
+
+        let restarted = openSetup ()
+
+        try
+            Assert.Equal("0.59", (find "WorkspaceTableHeight" restarted :?> TextBox).Text)
+
+            let minimum = 0.59 + Axol.Motion.SurfacePolicy.Margin
+
+            Assert.Contains(
+                restarted.GetVisualDescendants(),
+                fun visual ->
+                    match visual with
+                    | :? TextBlock as label ->
+                        label.Text = $"Tabletop {0.59:F3} m + 10 mm = {minimum:F3} m minimum for elbows and grippers in the current lift frame."
+                    | _ -> false
+            )
+
+            click "TipHeightOff" restarted
+        finally
+            close restarted
+
+        let workspace, policy = TaskWorkspaceStore.loadFrom path
+        Assert.False workspace.TipHeightEnabled
+        Assert.Equal("0.59", policy.TableHeight)
+
     let private assertConnectionCredentialsSurviveRetyping () =
         let pending = System.Collections.Generic.Queue<Msg>()
         let host = ContentControl()
@@ -1047,6 +1141,14 @@ module ViewTests =
                 for file in logs.EnumerateFiles() do
                     file.Delete()
 
+                let desktopLogs = DirectoryInfo(Path.Combine(logs.FullName, "diagnostics"))
+
+                if desktopLogs.Exists then
+                    for file in desktopLogs.EnumerateFiles() do
+                        file.Delete()
+
+                    desktopLogs.Delete()
+
                 logs.Delete()
         finally
             if not armsServer.HasExited then
@@ -1228,6 +1330,7 @@ module ViewTests =
             .SetupWithoutStarting()
         |> ignore
 
+        assertGripperClearanceSurvivesRestart ()
         assertTaskCardsKeepTheirIdentityAfterEditing ()
         PreparationUiTests.verifyFixedSizes ()
         ReadyPoseUiTests.captureComparison ()

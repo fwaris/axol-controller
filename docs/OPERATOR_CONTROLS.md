@@ -20,7 +20,7 @@ Cold gripper initialization is explicit in **Initialize grippers & Start**;
 calibration can open the jaws. Switching modes or setting a pose never initializes
 grippers. Initialized SDK resources remain available across mode switches.
 
-**Set pose** offers VR ready and Table ready, with **Preview** and **Move**.
+**Set pose** has **Preview Table ready** and **Move to Table ready**, with an optional **Splay elbows** checkbox. The checkbox brings the elbows outward and higher while keeping the same wrist targets. With scene height enabled, Splay elbows chooses a calibrated posture that leaves 8 mm of settling reserve above the normal clearance floor. A one-use entry review still targets that normal floor. Preview plans and checks the full route from the measured posture. The stereo override applies to either posture and requires a fresh review after changing the checkbox. VR ready has its own Preview and Move buttons.
 Selection alone commands nothing. Before starting a returned pose plan, the adapter waits up to 100 ms for a sensor packet captured after planning and rechecks the session, authority, posture and environment. The execution watchdog starts when movement is committed. An immediate stop clears Planning and displays its reason even when the UI never sampled a Moving state. Local feedback must still be no older than 100 ms. When a pose fails, Copy diagnostics includes the feedback ages around a refresh attempt and the exact age at rejection. Both destinations and minimum-forward-clearance
 planning are unchanged. Advanced saved/joint/hand plans use the same selected
 environment model and a separate explicit Move action. **Fold arms** remains an
@@ -33,12 +33,23 @@ Copy diagnostics includes the last lift attempt. The desktop also keeps a rotati
 **Set pose → Table settings** opens the two independent checks. **Measured** uses the
 table height and four edges saved in the current parked robot frame. After moving
 the base or reconnecting, verify and save the table in the new frame. The
-separate **Gripper surface clearance** setting applies the height plus 10 mm
+**Scene height clearance** setting applies the height plus 10 mm
 everywhere, including beside the table. On this model the exact VR ready pose
 puts the lowest finger at 0.0031 m in robot coordinates. A global minimum of
 0.461 m excludes that destination. For a table beside the hands, the footprint
 models where the obstacle actually is. With both settings Off, Preview still
 checks robot geometry but cannot establish clearance to the table.
+
+**Set pose → Recovery for an elbow below the height limit** is a separate recovery for an elbow up to 15 mm
+below the scene floor, with both grippers above it. Park and enable arm hold,
+preview the route, and verify locally that the elbow is free of contact and
+that the outward sweep is clear. **Sweep clear · Move** authorizes only that
+preview. The receipt expires after 45 seconds or a change in robot posture,
+session, table settings or parked frame. The planner holds gripper poses and
+moves affected elbows outward and upward. The adapter independently validates
+the trajectory and checks live clearance, contact and tracking. Once the measured
+and commanded elbow heights both clear the floor by 1 mm, the ordinary floor
+applies for the rest of the move.
 
 ## Wheels
 
@@ -279,6 +290,20 @@ No mechanical joint limit or sensor allowance is widened by prefix selection.
 Continuous now generates fresh predictions during motion and joins independently validated prefixes without a required stop between them. A missed continuation ends in hold within the validated path. See [continuous inference and stitching](CONTINUOUS_INFERENCE.md) for timing, unchanged limits, diagnostics and verification.
 
 
+## Desktop diagnostic logs
+
+Use **Setup → Advanced → Diagnostics → Desktop log verbosity** to change the
+level immediately. Information is the default. Debug adds inference and
+planning progress, and Trace includes individual arm command round-trip
+timings. Off stops collecting new desktop records.
+
+Axol writes JSON lines to `%LOCALAPPDATA%\Axol.Controller\diagnostics\desktop.jsonl`.
+Older files use numbered suffixes, with eight 4 MiB files and a 32 MiB total
+cap. Records use UTC and desktop monotonic timestamps and include robot
+generation, epoch, and request or plan IDs where available. The logger collects
+operational metadata and selected robot timing fields. Writes run in a bounded
+background queue, with a count recorded if events are dropped during a burst.
+
 ## Pose request handling
 
 Move to VR ready / Table ready sends one pose request after parking and arm-hold preparation are acknowledged. UI refreshes and repeated preparation receipts do not resend the request. Preview remains a display-only request, including after a failed Move. A cancelled or failed move requires a fresh operator action.
@@ -321,18 +346,19 @@ the separate arm channel is offline. Neither acknowledgement deadlines nor the
 configured remote-authority budget are increased by this UI recovery handling.
 
 
-## Gripper surface clearance
+## Scene height clearance
 
-Setup → Advanced → **Gripper surface clearance: On** uses the estimated tabletop
-height plus **10 mm** as the minimum surface height. The agreed estimate is
-**0.451 m**, so all gripper surfaces must remain at or above **0.461 m** in the
-current robot-root/lift frame. The UI shows all three numbers together. This
-works with **Table model Off** and requires no footprint. Existing saved enabled
+Setup → Advanced → **Scene height clearance: On** uses one measured tabletop
+height plus **10 mm** as the minimum surface height for both grippers and both
+elbows in the current robot-root/lift frame. For example, a 0.580 m tabletop
+sets a 0.590 m minimum. The optional measured table footprint uses the same
+height and remains available for modeling table edges. Existing saved enabled
 states and tabletop estimates are retained; older files still default the guard
 to Off. Reconnect restores no movement authority.
 
 The guard uses six convex hulls extracted from the SDK collision meshes: both
-gripper bodies and all four fingers. Finger hulls include both ends of sliding
+gripper bodies and all four fingers. It also checks both elbow-link envelopes.
+Finger hulls include both ends of sliding
 jaw travel, conservatively bounding every opening without moving or initializing
 the jaws. The profile includes the mesh hashes and a versioned geometry identity.
 Reproduce the fragment with `scripts/Export-GripperSurfaces.py` under the SDK
@@ -341,7 +367,15 @@ a new identity, matching app/adapter policy, fixtures and commissioning.
 
 For One chunk and Continuous, F# IK may lift an affected hand by at most **30 mm**,
 keeping its horizontal position within **1 mm** and orientation within **1°**.
-Gripper commands and their ordering are retained. The original prediction stays
+When a predicted elbow is up to **15 mm** below the limit and its gripper already
+clears it, planning can instead bring that elbow outward while keeping its hand
+within **1 mm** and **1°** of the prediction. The repaired elbow needs 2 mm of
+reserve above the normal floor at the waypoint. A vertical gripper correction
+can be combined with elbow splay when both surfaces need it. If the first gripper
+target needs more than 30 mm of lift, a stationary task can instead take a validated
+partial approach to that first target while holding its measured jaws. The
+approach still uses the full configured floor and stops for a fresh observation.
+Other repairs preserve gripper commands and their ordering. The original prediction stays
 available under Raw actions. The robot independently verifies each repaired row
 against that prediction before accepting the smoothed/retimed trajectory. If a
 row cannot be repaired, only the ordered safe prefix remains; discarded future
@@ -420,17 +454,19 @@ Use `scripts/Audit-HeadCameraPose.py --capture <archive.npz> --jelly-urdf <insta
 
 **Table ready** on real hardware takes a new stereo exposure for each Preview and each Move. The adapter projects valid returns into 40 mm cubes in the arm model’s root frame. In Actions, blue dots mark occupied cell centres and the arm animation uses the same coordinate frame. When a requested VR ready or Table ready preview is rejected by geometry checks, the app illustrates a direct transition from the measured starting joints to the selected pose. The four-second animation is for inspection. Use the scrubber or Play / replay to examine it; there is no executable route or approved duration. The depth map stays visible and a red ring identifies the planner’s reported blocking cell when available. A failed Move does not start an illustration. Gaps have unknown depth.
 
-When the direct sweep is obstructed, the app also tries sideways shoulder detours for either or both arms, returning to the exact recorded destination. It searches pose routes with the observed cells as obstacles. Both the planner and the robot check the swept arm and open-gripper envelopes with an additional 10 mm margin. The observation is bound to this request, stationary base frame and measured arm posture. Move takes its own exposure. The archived image pair is diagnostic only and cannot be replayed to authorize movement. A missing or expired capture blocks Table ready. The map supplements the selected table footprint and gripper height settings.
+When the direct sweep is obstructed, the app also tries sideways shoulder detours for either or both arms, returning to the calibrated Table ready destination. It searches pose routes with the observed cells as obstacles. Both the planner and the robot check the swept arm and open-gripper envelopes with an additional 10 mm margin. The observation is bound to this request, stationary base frame and measured arm posture. Stereo override review refreshes the capture after route validation and marks the new observation’s exact conflicts. Move takes its own exposure. The archived image pair is diagnostic only and cannot be replayed to authorize movement. A missing or expired capture blocks Table ready. The map supplements the selected table footprint and gripper height settings.
 
 **Review stereo override route** appears after a stereo conflict on Table ready. It shows the actual candidate route and marks all intersecting occupied cells in red. The route must independently pass the other motion checks, including the selected table and gripper-surface settings. Inspect the camera views and scrub the four-second review. From read-only mode, **Enable arm hold & refresh review** binds a new review to the held posture. **Override marked cells & move once** starts that exact route. The review is single-use and the capture must still be within its 30-second lifetime. A change of arm session, posture, parked base frame or table settings requires another review. Ordinary Move continues to check stereo. A return overlapping the starting posture blocks the route before any detour can begin. Returns can include Axol itself. The nominal camera mount has not been verified to 10 mm at this location, so this map cannot certify tabletop clearance. VR ready Preview remains diagnostic and ordinary tasks do not request depth.
 
+A Table ready height rejection can offer **Review clearance override**. This reviews a one-use route with 2 mm of modeled clearance above the configured tabletop, including at the measured start. The approved route remains bound to the original tabletop estimate and parked frame. Any intersecting stereo cells are shown for the same explicit review. The measured footprint, SDK self-collision checks and joint tracking checks still apply. Subsequent requests use the normal 10 mm margin.
+
 ### Table ready: one lift-first move
 
-**Set pose** contains the two preset cards and **Preview / Move**. Select
+**Set pose** contains the preset cards and **Preview / Move**. Select
 **Table ready** and use either action. If the current gripper surface starts
 inside the clearance margin, the same planned route first lifts only the low
-hand, stops and verifies measured clearance, then moves to the exact recorded
-Table ready pose. A separate Lift clear action is no longer part of the main UI.
+hand, stops and verifies measured clearance, then moves to the calibrated
+Table ready pose with both grippers 101.6 mm above the recorded reference on SDK 0.2.37. A separate Lift clear action is no longer part of the main UI.
 Preview shows the complete route and never enables motors. Move replans from
 fresh feedback and explicitly authorizes both stages; it never initializes or
 commands the jaws, starts a task, or automatically resumes after a stop.

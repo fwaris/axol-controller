@@ -67,7 +67,7 @@ class Preparation:
             require_carry_policy(plan.get("carry_policy"))
             if plan["preparation_profile"].startswith("preparation_default_"):
                 from preparation_geometry import DEFAULT_POSE_POLICY,default_pose_target
-                if plan.get("default_pose_policy")!=DEFAULT_POSE_POLICY or not np.allclose(plan["target"],default_pose_target(plan["preparation_profile"]),atol=1e-10,rtol=0):
+                if plan.get("default_pose_policy")!=DEFAULT_POSE_POLICY or not np.allclose(plan["target"],default_pose_target(plan["preparation_profile"], self.c.backend.model.id),atol=1e-10,rtol=0):
                     raise ValueError("Default pose identity changed; hold retained")
             if self.c.state.fault or self.c.clock()-self.c.state.seen>.100 or np.max(np.abs(np.asarray(self.c.state.measured)-plan["target"]))>math.radians(2):
                 raise ValueError("Fresh verified preparation arrival required; hold retained")

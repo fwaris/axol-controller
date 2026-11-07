@@ -282,7 +282,7 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(34, first)
+            Assert.Equal(36, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 
@@ -292,6 +292,8 @@ module SshTests =
             Assert.True(File.Exists(Path.Combine(directory, "remote_link.py")))
             Assert.True(File.Exists(Path.Combine(directory, "tip_height.py")))
             Assert.True(File.Exists(Path.Combine(directory, "surface_recovery.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "raised_ready.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "task_surface_retarget.py")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_retraction.py")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_depth.py")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_obstacles.py")))

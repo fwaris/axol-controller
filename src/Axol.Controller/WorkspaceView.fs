@@ -66,9 +66,12 @@ module WorkspaceView =
                         [ TextBox.name name
                           TextBox.text value
                           TextBox.isEnabled enabled
-                          TextBox.onTextChanged (fun text ->
-                              if text <> value then
-                                  dispatch (changed text)) ] ] ]
+                          TextBox.onTextChanged (
+                              (fun text ->
+                                  if text <> value then
+                                      dispatch (changed text)),
+                              subPatchOptions = SubPatchOptions.OnChangeOf value
+                          ) ] ] ]
         |> View.withKey name
         :> IView
 
@@ -113,7 +116,7 @@ module WorkspaceView =
                   if work.TipHeightEnabled then
                       label
                           (match PolicyTrial.minimumTipHeight model.Policy with
-                           | Ok height -> $"Gripper surfaces ≥ {height + Axol.Motion.SurfacePolicy.Margin:F3} m"
+                           | Ok height -> $"Elbows and grippers ≥ {height + Axol.Motion.SurfacePolicy.Margin:F3} m"
                            | Error _ -> "Set tabletop estimate in Setup")
                           12.
                           true
@@ -268,33 +271,7 @@ module WorkspaceView =
                   details
                       "SetupAdvanced"
                       "Advanced"
-                      [ label "Table model" 16. false
-                        row
-                            [ button
-                                  "TableModelOff"
-                                  "Off"
-                                  editable
-                                  (if work.TableMode = ModelLed then "#285C57" else "#24364D")
-                                  (Work(TaskTableModeChanged ModelLed))
-                                  dispatch
-                              button
-                                  "TableModelMeasured"
-                                  "Measured"
-                                  editable
-                                  (if work.TableMode = MeasuredTable then
-                                       "#285C57"
-                                   else
-                                       "#24364D")
-                                  (Work(TaskTableModeChanged MeasuredTable))
-                                  dispatch ]
-                        label
-                            (if work.TableMode = ModelLed then
-                                 "Table footprint off. The separate gripper height limit applies only when enabled."
-                             else
-                                 "Checks the measured table rectangle. Save its height and edges again after moving or reconnecting.")
-                            12.
-                            true
-                        label "Gripper surface clearance" 16. false
+                      [ label "Scene height clearance" 16. false
                         row
                             [ button
                                   "TipHeightOff"
@@ -310,46 +287,66 @@ module WorkspaceView =
                                   (if work.TipHeightEnabled then "#285C57" else "#24364D")
                                   (Work(TipHeightEnabledChanged true))
                                   dispatch ]
-                        label
-                            "Sets a minimum height everywhere, even beside the table. VR ready hangs the hands low beside the body."
-                            12.
-                            true
+                        label "One height applies to both elbows and both grippers everywhere in the scene." 12. true
                         field
                             "WorkspaceTableHeight"
-                            "Estimated tabletop height (robot m)"
+                            "Scene tabletop height (robot m)"
                             model.Policy.TableHeight
                             editable
                             PolicyTableHeightChanged
                             dispatch
                         label
                             (match work.TipHeightEnabled, PolicyTrial.minimumTipHeight model.Policy with
-                             | false, _ -> "Global gripper height limit off."
+                             | false, _ -> "Scene height clearance off."
                              | true, Ok height ->
-                                 $"Tabletop {height:F3} m + 10 mm = {height + Axol.Motion.SurfacePolicy.Margin:F3} m minimum everywhere in the current lift frame."
+                                 $"Tabletop {height:F3} m + 10 mm = {height + Axol.Motion.SurfacePolicy.Margin:F3} m minimum for elbows and grippers in the current lift frame."
                              | true, Error error -> error)
                             12.
                             true
-                        field
-                            "WorkspaceTableFootprint"
-                            "Near, far, right, left (m)"
-                            model.Policy.TableFootprint
-                            editable
-                            PolicyTableFootprintChanged
-                            dispatch
-                        if work.TableMode = MeasuredTable then
-                            match PolicyTrial.workspace model.Policy with
-                            | Error reason -> label reason 12. true
-                            | Ok _ -> ()
+                        details
+                            "SetupMeasuredTable"
+                            "Optional table footprint"
+                            [ row
+                                  [ button
+                                        "TableModelOff"
+                                        "Off"
+                                        editable
+                                        (if work.TableMode = ModelLed then "#285C57" else "#24364D")
+                                        (Work(TaskTableModeChanged ModelLed))
+                                        dispatch
+                                    button
+                                        "TableModelMeasured"
+                                        "Measured"
+                                        editable
+                                        (if work.TableMode = MeasuredTable then
+                                             "#285C57"
+                                         else
+                                             "#24364D")
+                                        (Work(TaskTableModeChanged MeasuredTable))
+                                        dispatch ]
+                              if work.TableMode = MeasuredTable then
+                                  field
+                                      "WorkspaceTableFootprint"
+                                      "Near, far, right, left (m)"
+                                      model.Policy.TableFootprint
+                                      editable
+                                      PolicyTableFootprintChanged
+                                      dispatch
 
-                        button
-                            "SaveOperatorTable"
-                            "Save table measurements"
-                            (editable
-                             && model.Session.Stage = Ready
-                             && work.TableMode = MeasuredTable
-                             && Result.isOk (PolicyTrial.workspace model.Policy))
-                            "#24364D"
-                            (Operator SaveOperatorTable)
+                                  match PolicyTrial.workspace model.Policy with
+                                  | Error reason -> label reason 12. true
+                                  | Ok _ -> ()
+
+                                  button
+                                      "SaveOperatorTable"
+                                      "Save table measurements"
+                                      (editable
+                                       && model.Session.Stage = Ready
+                                       && Result.isOk (PolicyTrial.workspace model.Policy))
+                                      "#24364D"
+                                      (Operator SaveOperatorTable)
+                                      dispatch ]
+                            model
                             dispatch
                         details
                             "SetupModels"
@@ -440,7 +437,23 @@ module WorkspaceView =
                         details
                             "OperatorDiagnostics"
                             "Diagnostics"
-                            [ button "CopyArmDiagnostics" "Copy diagnostics" true "#24364D" CopyArmDiagnostics dispatch
+                            [ label "Desktop log verbosity" 14. false
+                              ComboBox.create
+                                  [ ComboBox.name "DiagnosticVerbosity"
+                                    ComboBox.dataItems (DiagnosticVerbosity.choices |> List.map snd)
+                                    ComboBox.selectedIndex (
+                                        DiagnosticVerbosity.choices
+                                        |> List.findIndex (fst >> (=) work.DiagnosticVerbosity)
+                                    )
+                                    ComboBox.onSelectedIndexChanged (fun index ->
+                                        DiagnosticVerbosity.choices
+                                        |> List.tryItem index
+                                        |> Option.iter (fst >> DiagnosticVerbosityChanged >> Work >> dispatch)) ]
+                              label
+                                  "Rolling JSON logs in the Axol.Controller diagnostics folder under Local AppData. Maximum 32 MiB."
+                                  12.
+                                  true
+                              button "CopyArmDiagnostics" "Copy diagnostics" true "#24364D" CopyArmDiagnostics dispatch
                               label (ControllerState.armDiagnostics model) 12. true ]
                             model
                             dispatch ]

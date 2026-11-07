@@ -4,18 +4,31 @@ import json
 import time
 from pathlib import Path
 import numpy as np
-from arm_model import RATE
+from arm_model import RATE, vector
 MAX_TOTAL_SECONDS = 600.
 
-def asset(name):
+# SDK 0.2.37 adds IK primitives to this exact URDF revision. Its joints,
+# visual and physical collision meshes match the original calibrated model.
+SDK_0237_MODEL_ID = "9372aebf549b8b54e6bdc24646a9b972f0b09507fcde9be1dc86be4dd26e1a0a"
+_BASE_MODEL_ID = "9451ddfb18721f2027b77430fcbc8935d4928d989e2faba21741cf7fed792664"
+
+
+def asset(name, model_id=None):
     path = Path(__file__).with_name(name)
     if not path.exists() and name == "training_ready_pose.json":
         path = Path(__file__).parents[1] / "src/Axol.Client/Assets/training-ready-pose.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if model_id == SDK_0237_MODEL_ID and data["model_id"] == _BASE_MODEL_ID:
+        data["model_id"] = model_id
+        if name == "training_ready_pose.json":
+            data["table_ready_joints"] = data.get("table_ready_by_model", {}).get(model_id)
+            data["table_ready_splayed_joints"] = data.get("table_ready_splayed_by_model", {}).get(model_id)
+            data["table_ready_splayed_levels"] = data.get("table_ready_splayed_levels_by_model", {}).get(model_id, [])
+    return data
 
 class Envelope:
     def __init__(self, model):
-        data = asset("preparation_geometry.json")
+        data = asset("preparation_geometry.json", model.id)
         if data["model_id"] != model.id:
             raise ValueError("Preparation geometry/model mismatch; calibrate this robot profile")
         self.model = model
@@ -129,13 +142,49 @@ def validate_forward_carry(model, q):
 
 
 DEFAULT_POSE_POLICY = "compact_defaults_v1"
-DEFAULT_PROFILES = ("preparation_default_vr", "preparation_default_table")
+TABLE_PROFILES = ("preparation_default_table", "preparation_default_table_splayed")
+DEFAULT_DESTINATIONS = {
+    "vr_ready": "preparation_default_vr",
+    "table_ready": TABLE_PROFILES[0],
+    "table_ready_splayed": TABLE_PROFILES[1],
+}
+DEFAULT_PROFILES = tuple(DEFAULT_DESTINATIONS.values())
+TABLE_DESTINATIONS = ("table_ready", "table_ready_splayed")
 
-def default_pose_target(profile):
+def default_pose_target(profile, model_id=None):
     if profile == "preparation_default_vr":
         left = np.deg2rad([-9., -5., 0., 18., 0., 0., -9.])
         return np.r_[left, -left]
-    if profile == "preparation_default_table":
-        state = asset("training_ready_pose.json")["native_state"]
-        return np.asarray(state[:7] + state[8:15])
+    if profile in TABLE_PROFILES:
+        reference = asset("training_ready_pose.json", model_id)
+        if model_id is not None and reference["model_id"] != model_id:
+            raise ValueError("Table ready calibration belongs to a different arm model")
+        key = "table_ready_splayed_joints" if profile == "preparation_default_table_splayed" else "table_ready_joints"
+        calibration = reference.get(key)
+        if calibration is None:
+            raise ValueError(f"Table ready calibration missing for {profile}. Update the robot adapter and reconnect.")
+        return vector(calibration, 14)
     raise ValueError("Unknown default pose")
+
+
+def scene_default_pose_target(profile, model, action):
+    baseline = default_pose_target(profile, model.id)
+    if "table_ready_goal_height" not in action:
+        return baseline
+    from tip_height import MARGIN, height_floor, lows
+
+    tabletop = action["table_ready_goal_height"]
+    effective = height_floor(action)
+    if (profile != DEFAULT_DESTINATIONS["table_ready_splayed"] or action.get("operator_direct") is not True
+            or type(tabletop) not in (int, float) or not np.isfinite(tabletop) or effective is None
+            or (abs(tabletop - effective) > 1e-9 and abs(tabletop - effective - .008) > 1e-9)):
+        raise ValueError("Invalid tabletop binding for splayed Table ready")
+
+    levels = asset("training_ready_pose.json", model.id).get("table_ready_splayed_levels", [])
+    if not isinstance(levels, list) or len(levels) > 12:
+        raise ValueError("Invalid splayed Table ready calibrations")
+    minimum = tabletop + MARGIN + .008
+    for candidate in [baseline] + [vector(level, 14) for level in levels]:
+        if min(z for _, z in lows(model, model.transforms(candidate))) >= minimum:
+            return candidate
+    raise ValueError(f"No calibrated splayed Table ready posture clears {minimum:.3f} m with settling reserve.")

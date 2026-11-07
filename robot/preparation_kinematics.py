@@ -32,12 +32,12 @@ def transforms(model,rows):
 def tips(frames):
     return np.stack([frames[side+"_gripper"][:,:3,3]-.145*frames[side+"_gripper"][:,:3,2] for side in ("left","right")],axis=1)
 
-def direct_pose_illustration(model, start, destination):
+def direct_pose_illustration(model, start, destination, action=None):
     """Display-space link points only. Never returns joint targets or an executable plan."""
     from native_actions import LINKS
-    from preparation_geometry import default_pose_target
-    profile = {"table_ready":"preparation_default_table", "vr_ready":"preparation_default_vr"}[destination]
-    goal = default_pose_target(profile)
+    from preparation_geometry import DEFAULT_DESTINATIONS, scene_default_pose_target
+    profile = DEFAULT_DESTINATIONS[destination]
+    goal = scene_default_pose_target(profile, model, action or {})
     q = np.asarray(start, dtype=float)
     model.validate_vector(q)
     t = np.linspace(0., 1., 33)[:,None]
@@ -52,10 +52,36 @@ def direct_pose_illustration(model, start, destination):
 def all_tips(model,path):
     return np.concatenate([tips(transforms(model,path[i:i+512])) for i in range(0,len(path),512)])
 
+def arm_centerlines(frames, hand_tips):
+    links = ("s2", "s3", "e1", "e2", "w0", "w1", "w2", "gripper")
+    return tuple(
+        np.stack([frames[f"{side}_{name}"][:, :3, 3] for name in links] + [hand_tips[:, index]], axis=1)
+        for index, side in enumerate(("left", "right"))
+    )
+
+
+def check_sampled_cross_arm_path(model, path):
+    """Certify clearly separated rows in batches, and check every ambiguous row as before."""
+    for offset in range(0, len(path), 512):
+        rows = path[offset:offset + 512]
+        frames = transforms(model, rows)
+        left, right = arm_centerlines(frames, tips(frames))
+        left_low = np.minimum(left[:, :-1], left[:, 1:])[:, :, None]
+        left_high = np.maximum(left[:, :-1], left[:, 1:])[:, :, None]
+        right_low = np.minimum(right[:, :-1], right[:, 1:])[:, None, :]
+        right_high = np.maximum(right[:, :-1], right[:, 1:])[:, None, :]
+        gap = np.maximum(np.maximum(left_low - right_high, right_low - left_high), 0.)
+        lower_bound_squared = np.sum(gap * gap, axis=-1).min(axis=(1, 2))
+        # Every old sample lies inside its segment's box. Keep a 1 µm
+        # rounding reserve here and use the original 100 mm check at the boundary.
+        for row in rows[~(lower_bound_squared > .100001 ** 2)]:
+            model.cross_arm_clearance(row)
+
+
 def cross_arm_distances(frames,hand_tips):
     # Exact distances between all pairs of continuous centerline segments.
     # This is at least as conservative as the existing sampled 100 mm check.
-    chains=[np.stack([frames[side+"_"+name][:,:3,3] for name in ("s2","s3","e1","e2","w0","w1","w2","gripper")]+[hand_tips[:,index]],axis=1) for index,side in enumerate(("left","right"))]
+    chains = arm_centerlines(frames, hand_tips)
     a=chains[0][:,:-1,None,:];b=chains[1][:,None,:-1,:]
     u=chains[0][:,1:,None,:]-a;v=chains[1][:,None,1:,:]-b;w=a-b
     dot=lambda x,y:np.sum(x*y,axis=-1)

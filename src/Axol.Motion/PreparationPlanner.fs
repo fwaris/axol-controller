@@ -322,7 +322,7 @@ module PreparationPlanner =
                     |> CarryPolicy.rank (MotionGeometry.bounds model) (fun _ -> 0.)
                 else
                     [ destination
-                      |> Option.map (DefaultPose.target model)
+                      |> Option.map (DefaultPose.targetForAction model action)
                       |> Option.defaultValue model.TrainingReady ]
 
             if goals.IsEmpty then
@@ -500,17 +500,25 @@ module PreparationPlanner =
 
                                 try
                                     let retime =
-                                        if destination = Some TableReady then
+                                        if destination |> Option.exists DefaultPose.isTable then
                                             BasicPlanner.tableReadyTiming
                                         else
                                             BasicPlanner.timing
 
+                                    let schedule points =
+                                        retime model points (600. - 0.2 * float (max 0 (List.length points - 2))) token
+
                                     let trajectory =
-                                        retime
-                                            model
-                                            candidate.Points
-                                            (600. - 0.2 * float (max 0 (candidate.Points.Length - 2)))
-                                            token
+                                        try
+                                            schedule candidate.Points
+                                        with :? InvalidOperationException when destination = Some TableReadySplayed ->
+                                            // Keep the same joint-space path and add stops to fit the per-stage time bound.
+                                            let subdivided =
+                                                candidate.Points.Head
+                                                :: (List.pairwise candidate.Points
+                                                    |> List.collect (fun (a, b) -> [ interpolate a b 0.5; b ]))
+
+                                            schedule subdivided
 
                                     let bounds =
                                         MotionGeometry.checkPath
@@ -564,7 +572,25 @@ module PreparationPlanner =
 
             try
                 emit "Checking direct preparation routes" 0 goals.Length
-                let! _ = evaluate (tails [ [ start ] ])
+                let direct = tails [ [ start ] ]
+
+                let routes =
+                    match destination, model.TableReady with
+                    | Some TableReadySplayed, Some standard ->
+                        let goal = List.exactlyOne goals
+                        let limits = limitsFor goal
+
+                        let staged =
+                            [ if start <> standard then
+                                  yield [ start; standard; goal ], limits
+
+                                  for order in permutations [ 0; 1; 2; 3 ] do
+                                      yield (jointStages start standard order) @ [ goal ], limits ]
+
+                        direct @ staged
+                    | _ -> direct
+
+                let! _ = evaluate routes
 
                 // Give a hand room to pass a local return mid-sweep. Both endpoints
                 // stay exact. The ordinary shortlist, retiming and swept checks apply.
@@ -794,6 +820,12 @@ module PreparationPlanner =
                         {| version = SurfacePolicy.Version
                            corrected_waypoints = count
                            maximum_lift_m = maximumLift |})
+
+            if (MotionJson.optional "table_ready_goal_height" action).IsSome then
+                let _, lowest =
+                    SurfaceClearance.lowest model (MotionModel.frames model (List.last trajectory.Positions))
+
+                preview["table_ready_surface"] <- MotionResult.value lowest
 
             if table.IsSome then
                 preview["workspace"] <- MotionResult.raw (action.GetProperty "workspace")

@@ -13,6 +13,7 @@ type private ArmJob =
     { Id: Guid
       Cancellation: CancellationTokenSource
       Socket: ClientWebSocket
+      Access: ArmAccess
       Remote: ArmRemoteAuthority }
 
 type private ArmSession =
@@ -28,6 +29,7 @@ type private ArmMessage =
     | QueueArmCommand of ArmCommand
     | TryQueueArmCommand of ArmCommand * AsyncReplyChannel<Result<unit, string>>
     | RevokeArmMovementAuthority
+    | ReadTaskArmAccess of Guid * AsyncReplyChannel<ArmAccess option>
     | NextArmCommand of
         Guid *
         AsyncReplyChannel<(ArmTelemetry * ArmCommand * ArmAuthority * ArmRemoteGrant option) option>
@@ -46,7 +48,8 @@ module private ArmWire =
                   "task_return"
                   "task_execute"
                   "task_operator_pose"
-                  "task_operator_stereo_move" ]
+                  "task_operator_stereo_move"
+                  "task_operator_splay_move" ]
         | _ -> false
 
     // As with the base handshake, validate outside the resumable continuation
@@ -91,8 +94,19 @@ type private ArmLiveFeed =
       Input: ArmAuthority
       Remote: ArmRemoteAuthority option }
 
+/// Command transport timing with no wire payload.
+[<Struct>]
+type ArmAcknowledgement =
+    { Generation: Guid
+      Epoch: int64
+      Sequence: int64
+      Command: string
+      RoundtripMilliseconds: float
+      BudgetMilliseconds: float
+      Rejected: bool }
+
 /// Serialized DU lifecycle; mutable sockets remain entirely at this IO boundary.
-type ArmRuntime() =
+type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
     let changed = Event<ArmSnapshot>()
     let statusChanged = Event<ArmTelemetry>()
     let policyReceived = Event<ArmTelemetry * string>()
@@ -214,6 +228,7 @@ type ArmRuntime() =
                                             | _ -> TimeSpan.FromSeconds 3.0
 
                                         budget.CancelAfter timeout
+                                        let sentAt = Stopwatch.GetTimestamp()
 
                                         let! reply =
                                             task {
@@ -242,6 +257,27 @@ type ArmRuntime() =
                                             || reply.Status.Generation <> generation
                                         then
                                             raise (IOException "Stale or reordered arm acknowledgement.")
+
+                                        acknowledged
+                                        |> Option.iter (fun record ->
+                                            let name =
+                                                match command with
+                                                | TaskCommand(kind, _) -> kind
+                                                | ArmStatus -> "status"
+                                                | ArmPulse -> "pulse"
+                                                | StopArmMovement -> "stop"
+                                                | StartArmPlan _ -> "start"
+                                                | _ -> "arm_command"
+
+                                            record
+                                                { Generation = generation
+                                                  Epoch = reply.Status.Epoch
+                                                  Sequence = sequence
+                                                  Command = name
+                                                  RoundtripMilliseconds =
+                                                    Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds
+                                                  BudgetMilliseconds = timeout.TotalMilliseconds
+                                                  Rejected = reply.Error.IsSome })
 
                                         inbox.Post(ArmFeedback(job.Id, reply.Status, reply.Error))
 
@@ -287,6 +323,7 @@ type ArmRuntime() =
                                 { Id = Guid.NewGuid()
                                   Cancellation = new CancellationTokenSource()
                                   Socket = new ClientWebSocket()
+                                  Access = access
                                   Remote =
                                     new ArmRemoteAuthority(
                                         access,
@@ -307,6 +344,14 @@ type ArmRuntime() =
                                 | None -> value
 
                             ArmOnline(job, value, pending)
+                        | ArmOnline(job, value, _), ReadTaskArmAccess(generation, reply) when
+                            value.Generation = generation
+                            ->
+                            reply.Reply(Some job.Access)
+                            state
+                        | _, ReadTaskArmAccess(_, reply) ->
+                            reply.Reply None
+                            state
                         | ArmOnline(job, value, _), TryQueueArmCommand(StopArmMovement, reply) ->
                             job.Remote.Revoke()
                             reply.Reply(Ok())
@@ -453,6 +498,9 @@ type ArmRuntime() =
 
             return! agent.PostAndAsyncReply(fun reply -> TryQueueArmCommand(command, reply))
         }
+
+    member _.TaskAccessAsync generation =
+        agent.PostAndAsyncReply(fun reply -> ReadTaskArmAccess(generation, reply))
 
     member _.CaptureAuthority authority =
         lock feedGate (fun () ->

@@ -71,6 +71,25 @@ class PreparationGeometryTests(unittest.TestCase):
         for index,row in enumerate(q):
             if distances[index]>=.100:self.model.cross_arm_clearance(row)
 
+    def test_batched_task_clearance_matches_original_and_checks_later_blocks(self):
+        from preparation_kinematics import check_sampled_cross_arm_path
+        rng = np.random.default_rng(23)
+        rows = rng.uniform(self.model.limits[:, 0], self.model.limits[:, 1], (192, 14))
+        safe, rejected = [], []
+        for row in rows:
+            try:
+                self.model.cross_arm_clearance(row)
+                safe.append(row)
+            except ValueError:
+                rejected.append(row)
+        self.assertTrue(safe and rejected)
+        check_sampled_cross_arm_path(self.model, np.resize(safe, (513, 14)))
+        for row in rejected:
+            with self.assertRaisesRegex(ValueError, "Conservative cross-arm clearance violated"):
+                check_sampled_cross_arm_path(self.model, row[None, :])
+        with self.assertRaisesRegex(ValueError, "Conservative cross-arm clearance violated"):
+            check_sampled_cross_arm_path(self.model, np.vstack([np.tile(safe[0], (512, 1)), rejected[0]]))
+
     def test_unfold_is_fresh_table_aware_and_preserves_recorded_target(self):
         source=self.routes[0][2]["target"]
         table=dict(height=.4,near=.4,far=1.5,right=-.5,left=.5)

@@ -158,26 +158,22 @@ module BasicPlanner =
 
                 let frames = MotionModel.frames model start
 
-                let shapes =
-                    model.Shapes
-                    |> List.map (fun shape -> Model.transformShape frames[shape.Link] shape.Shape)
-                    |> List.toArray
+                let distances = MotionModel.collisionMeasurements model frames
+                let capsules, boxes = List.splitAt model.PairRules.Length distances
 
-                let rules =
-                    model.PairRules
-                    |> List.map (fun rule ->
-                        let initial = Collision.distance shapes[rule.First] shapes[rule.Second]
-
-                        { rule with
-                            MinimumDistance = min rule.MinimumDistance (initial - 1e-6) })
-
-                let checker =
-                    CalibratedCollision.create model.Robot model.ProfileId rules 20 |> require
+                let allowEntry rules initial =
+                    List.map2
+                        (fun rule struct (_, _, distance, _) ->
+                            { rule with
+                                MinimumDistance = min rule.MinimumDistance (distance - 1e-6) })
+                        rules
+                        initial
 
                 let recovery =
-                    { model with
-                        PairRules = rules
-                        Collision = checker }
+                    MotionModel.withCollisionRules
+                        model
+                        (allowEntry model.PairRules capsules)
+                        (allowEntry model.BoxRules boxes)
 
                 let result = route recovery start target cancellation
                 MotionGeometry.collisionAtFrames model (MotionModel.frames model target)

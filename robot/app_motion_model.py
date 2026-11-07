@@ -4,7 +4,6 @@ import importlib.metadata
 import json
 import math
 import os
-from pathlib import Path
 import types
 import xml.etree.ElementTree as ET
 import numpy as np
@@ -50,6 +49,118 @@ def collision_context(simulate):
     return result
 
 
+def export_collision(model, solver, sdk_xml):
+    import jax.numpy as jnp
+    import jaxlie
+    from almond_axol.kinematics.model import collision_cost_params
+
+    collision = solver.robot_coll
+    sdk_names = list(collision.link_names)
+    parents = {j.find('child').get('link'): j.find('parent').get('link')
+               for j in ET.fromstring(sdk_xml).findall('joint')}
+    home_frames = model.transforms(np.zeros(14))
+    zero = jnp.zeros(14)
+
+    if hasattr(collision, 'capsule_link'):
+        capsule_links = collision.capsule_link
+        box_links = collision.box_link
+        capsule_pairs = collision.capsule_pairs
+        box_pairs = collision.box_pairs
+
+        def placed(q):
+            return collision.shapes_at(solver.robot.forward_kinematics(q))
+    else:
+        capsule_links = collision._geom_to_link_idx
+        box_links = ()
+        capsule_pairs = list(zip(collision.active_idx_i, collision.active_idx_j))
+        box_pairs = ()
+
+        def placed(q):
+            return collision.at_config(solver.robot, q), None
+
+    def anchor(name):
+        link = name
+        visited = set()
+        while link not in home_frames and link in parents:
+            if link in visited:
+                raise ValueError('Cyclic SDK collision model')
+            visited.add(link)
+            link = parents[link]
+        return link if link in home_frames else 'root'
+
+    def local_shapes(geometry, links):
+        matrices = np.asarray(geometry.pose.as_matrix(), dtype=float)
+        if matrices.shape != (len(links), 4, 4) or not np.isfinite(matrices).all():
+            raise ValueError('Unsupported SDK shape pose layout')
+        for matrix, index in zip(matrices, links):
+            name = sdk_names[int(index)]
+            link = anchor(name)
+            yield name, link, np.linalg.inv(home_frames[link]) @ matrix
+
+    home_capsules, home_boxes = placed(zero)
+    sizes = np.asarray(home_capsules.size, dtype=float)
+    if sizes.shape != (len(capsule_links), 2) or not np.isfinite(sizes).all() or (sizes < 0).any():
+        raise ValueError('Unsupported SDK capsule geometry layout')
+    shapes = []
+    for (name, link, local), (radius, height) in zip(local_shapes(home_capsules, capsule_links), sizes):
+        a = (local @ [0., 0., -height/2., 1.])[:3]
+        b = (local @ [0., 0., height/2., 1.])[:3]
+        shapes.append(dict(name=name, link=link, a=a.tolist(), b=b.tolist(), radius=float(radius)))
+
+    boxes, local_boxes = [], []
+    if home_boxes is not None:
+        extents = np.asarray(home_boxes.half_extent, dtype=float)
+        if extents.shape != (len(box_links), 3) or not np.isfinite(extents).all() or (extents <= 0).any():
+            raise ValueError('Unsupported SDK box geometry layout')
+        for (name, link, local), extent in zip(local_shapes(home_boxes, box_links), extents):
+            rotation = jaxlie.SO3.from_matrix(jnp.asarray(local[:3, :3])).wxyz
+            local_boxes.append(local)
+            boxes.append(dict(name=name, link=link, position=local[:3, 3].tolist(),
+                              orientation=np.asarray(rotation).tolist(), half_extent=extent.tolist()))
+    elif box_links or box_pairs:
+        raise ValueError('SDK collision policy references missing boxes')
+
+    home_distances = np.asarray(collision.compute_self_collision_distance(solver.robot, zero))
+    floors, _ = collision_cost_params(solver.robot, collision, .025)
+    floors = np.minimum(np.asarray(floors), home_distances)-.001
+    if floors.shape != (len(capsule_pairs)+len(box_pairs),) or not np.isfinite(floors).all():
+        raise ValueError('SDK collision pair policy mismatch')
+
+    def rules(indices, minima):
+        return [dict(first=int(i), second=int(j), minimum_distance=float(floor))
+                for (i, j), floor in zip(indices, minima)]
+
+    # Each fixture verifies the exported anchors and carries the SDK distances.
+    rng = np.random.default_rng(120314)
+    samples = [np.zeros(14)] + list(rng.uniform(model.limits[:, 0], model.limits[:, 1], (20, 14)))
+    fixtures = []
+    for q in samples:
+        native = jnp.asarray(solver.to_pyroki_order(q))
+        caps, world_boxes = placed(native)
+        matrices = np.asarray(caps.pose.as_matrix(), dtype=float)
+        frames = model.transforms(q)
+        for index, shape in enumerate(shapes):
+            half = sizes[index, 1]/2.
+            expected = [(matrices[index] @ [0., 0., z, 1.])[:3] for z in (-half, half)]
+            actual = [(frames[shape['link']] @ [*shape[key], 1.])[:3] for key in ('a', 'b')]
+            if not np.allclose(actual, expected, atol=2e-6, rtol=0.):
+                raise ValueError(f"SDK geometry frame mismatch: {shape['name']}")
+        if boxes:
+            actual = [frames[box['link']] @ local for box, local in zip(boxes, local_boxes)]
+            if not np.allclose(actual, np.asarray(world_boxes.pose.as_matrix()), atol=2e-6, rtol=0.):
+                raise ValueError('SDK box frame mismatch')
+        distances = np.asarray(collision.compute_self_collision_distance(solver.robot, native))
+        if distances.shape != floors.shape or not np.isfinite(distances).all():
+            raise ValueError('Invalid SDK fixture distances')
+        fixtures.append(dict(q=q.tolist(), distances=distances.tolist()))
+
+    result = dict(shapes=shapes, pairs=rules(capsule_pairs, floors[:len(capsule_pairs)]),
+                  fixtures=fixtures)
+    if boxes:
+        result.update(boxes=boxes, box_pairs=rules(box_pairs, floors[len(capsule_pairs):]))
+    return result
+
+
 _bundles = {}
 
 
@@ -58,75 +169,20 @@ def model_bundle(simulate):
         return _bundles[simulate]
     from preparation_geometry import asset
     model, solver, sdk_xml, names = collision_context(simulate)
-    shapes = []
-    pairs = []
-    fixtures = []
-    sdk_version = 'simulation'
-    if solver is not None:
-        import jax.numpy as jnp
-        from almond_axol.kinematics.model import collision_cost_params
+    if solver is None:
+        collision = dict(shapes=[dict(name='root', link='root', a=[0., 0., 0.], b=[0., 0., 0.], radius=0.)],
+                         pairs=[], fixtures=[])
+        sdk_version = 'simulation'
+    else:
+        collision = export_collision(model, solver, sdk_xml)
         sdk_version = importlib.metadata.version('almond-axol')
-        collision = solver.robot_coll
-        mapping = np.asarray(collision._geom_to_link_idx, dtype=int)
-        sdk_names = list(collision.link_names)
-        parents = {j.find('child').get('link'): j.find('parent').get('link')
-                   for j in ET.fromstring(sdk_xml).findall('joint')}
-        home_frames = model.transforms(np.zeros(14))
-        home = collision.at_config(solver.robot, jnp.zeros(14))
-        matrices = np.asarray(home.pose.as_matrix(), dtype=float)
-        sizes = np.asarray(home.size, dtype=float)
-        if len(matrices) != len(mapping) or matrices.shape[1:] != (4, 4) or sizes.shape != (len(mapping), 2):
-            raise ValueError('Unsupported SDK capsule geometry layout')
-        for index, (matrix, size) in enumerate(zip(matrices, sizes)):
-            name = sdk_names[mapping[index]]
-            anchor = name
-            visited = set()
-            while anchor not in home_frames and anchor in parents:
-                if anchor in visited:
-                    raise ValueError('Cyclic SDK collision model')
-                visited.add(anchor)
-                anchor = parents[anchor]
-            if anchor not in home_frames:
-                anchor = 'root'  # SDK world/floor/locked virtual-base frames.
-            radius, height = map(float, size)
-            if not all(math.isfinite(x) and x >= 0 for x in (radius, height)):
-                raise ValueError('Invalid SDK capsule size')
-            local = np.linalg.inv(home_frames[anchor]) @ matrix
-            a = (local @ [0., 0., -height/2., 1.])[:3]
-            b = (local @ [0., 0., height/2., 1.])[:3]
-            shapes.append(dict(name=name, link=anchor, a=a.tolist(), b=b.tolist(), radius=radius))
-        home_distances = np.asarray(collision.compute_self_collision_distance(solver.robot, jnp.zeros(14)))
-        floors, _ = collision_cost_params(solver.robot, collision, .025)
-        floors = np.minimum(np.asarray(floors), home_distances)-.001
-        for first, second, floor in zip(collision.active_idx_i, collision.active_idx_j, floors):
-            pairs.append(dict(first=int(first), second=int(second), minimum_distance=float(floor)))
-        # Verify all SDK additions follow the exported URDF anchors. Random
-        # configurations are numerical fixtures, never commands or enabled poses.
-        rng = np.random.default_rng(120314)
-        samples = [np.zeros(14)] + list(rng.uniform(model.limits[:, 0], model.limits[:, 1], (20, 14)))
-        for q in samples:
-            world = collision.at_config(solver.robot, jnp.asarray(solver.to_pyroki_order(q)))
-            world_frames = np.asarray(world.pose.as_matrix(), dtype=float)
-            frames = model.transforms(q)
-            for index, shape in enumerate(shapes):
-                half = sizes[index, 1]/2.
-                expected = [(world_frames[index] @ [0., 0., z, 1.])[:3] for z in (-half, half)]
-                actual = [(frames[shape['link']] @ [*shape[key], 1.])[:3] for key in ('a', 'b')]
-                if not np.allclose(actual, expected, atol=2e-6, rtol=0.):
-                    raise ValueError(f"SDK geometry frame mismatch: {shape['name']}")
-            distances = np.asarray(collision.compute_self_collision_distance(
-                solver.robot, jnp.asarray(solver.to_pyroki_order(q))), dtype=float)
-            fixtures.append(dict(q=q.tolist(), distances=distances.tolist()))
-    if not shapes:
-        shapes = [dict(name='root', link='root', a=[0., 0., 0.], b=[0., 0., 0.], radius=0.)]
-    bundle = dict(version=1, simulation=simulate, model_id=model.id,
+    bundle = dict(version=2 if 'boxes' in collision else 1, simulation=simulate, model_id=model.id,
                   urdf=model.path.read_text(encoding='utf-8'), native_joints=names,
-                  shapes=shapes, pairs=pairs, sdk_version=sdk_version,
-                  envelope=asset('preparation_geometry.json'), training=asset('training_ready_pose.json'),
-                  fixtures=fixtures)
+                  sdk_version=sdk_version, envelope=asset('preparation_geometry.json', model.id),
+                  training=asset('training_ready_pose.json', model.id), **collision)
     canonical = json.dumps(bundle, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     if len(canonical) > 1024*1024:
         raise ValueError('App collision model bundle exceeds its bounded size')
-    envelope=dict(version=1,profile_id=hashlib.sha256(canonical).hexdigest(),definition=canonical.decode('utf-8'))
+    envelope = dict(version=1, profile_id=hashlib.sha256(canonical).hexdigest(), definition=canonical.decode('utf-8'))
     _bundles[simulate] = envelope
     return envelope

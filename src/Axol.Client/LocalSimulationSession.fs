@@ -155,6 +155,7 @@ type LocalSimulationSession(?planningHost: AppPlanningHost, ?remoteTimeoutMillis
                 arms <-
                     Some
                         { Endpoint = Uri $"ws://127.0.0.1:{port + 2}/arms"
+                          TaskEndpoint = Uri $"ws://127.0.0.1:{port + 2}/task-plan"
                           Token = "simulation" }
 
                 return Uri $"ws://127.0.0.1:{port}/control"

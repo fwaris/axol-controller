@@ -4,6 +4,7 @@
     <FsIKPackageVersion>0.1.0-local.7</FsIKPackageVersion>
   </PropertyGroup>
   <ItemGroup>
+    <PackageVersion Include="MathNet.Numerics" Version="5.0.0" />
     <PackageVersion Include="FsIK" Version="$(FsIKPackageVersion)" />
     <PackageVersion Include="FsMotion" Version="0.1.0-local.4" />
     <PackageVersion Include="FSharp.Control.AsyncSeq" Version="4.15.0" />

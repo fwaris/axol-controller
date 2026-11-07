@@ -434,12 +434,14 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                 warning.IsVisible <- true
 
                 warning.Text <-
-                    if depth.Review.IsSome then
-                        $"Override review · {depth.Review.Value.Conflicts.Length} intersecting stereo cells in red"
-                    elif depth.PostureOnly then
-                        "Measured at capture · no accepted route"
-                    else
-                        "Table ready route checked against this depth capture"
+                    match depth.Review with
+                    | Some review when review.RaisedReady ->
+                        "Upward recovery review · grippers above tabletop · elbows rising to normal clearance"
+                    | Some review when review.Conflicts.IsEmpty ->
+                        "Clearance review · 2 mm above the configured tabletop"
+                    | Some review -> $"Override review · {review.Conflicts.Length} intersecting stereo cells in red"
+                    | None when depth.PostureOnly -> "Measured at capture · no accepted route"
+                    | None -> "Table ready route checked against this depth capture"
 
                 legend.Text <-
                     "Left · teal     Right · gold     Stereo returns · blue (4 cm cells)     Gaps · unknown"

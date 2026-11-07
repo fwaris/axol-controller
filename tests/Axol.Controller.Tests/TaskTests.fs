@@ -2177,6 +2177,37 @@ module ContinuousInferenceTests =
         Assert.Contains(FreezeTaskTransports, effects)
 
     [<Fact>]
+    let ``Negotiated desktop predictions submit locally instead of sending task_predict`` () =
+        let initial = running ()
+        let run = initial.Workspace.Run.Value
+        let observation = Guid.NewGuid()
+        let state = List.replicate 16 0.
+        let actions = List.replicate 32 state
+
+        let model =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        Run =
+                            Some
+                                { run with
+                                    Pipeline = PredictingTask(observation, "{}", Stopwatch.GetTimestamp()) } } }
+
+        let updated, effects =
+            TaskState.update (DesktopTaskInferenceReady(run.Id, observation, 1., Ok(state, actions))) model
+
+        Assert.Equal(SubmittingPrediction observation, updated.Workspace.Run.Value.Pipeline)
+
+        match effects with
+        | [ SubmitDesktopTask(id, observed, generation, rows, _, seconds) ] ->
+            Assert.Equal(run.Id, id)
+            Assert.Equal(observation, observed)
+            Assert.Equal(run.Generation, generation)
+            Assert.Equal<float list list>(actions, rows)
+            Assert.Equal(1., seconds)
+        | _ -> failwithf "Expected only a desktop submission, got %A" effects
+
+    [<Fact>]
     let ``Prediction acknowledgement starts another capture while validation and motion survive`` () =
         let initial = running ()
         let run = initial.Workspace.Run.Value
@@ -2478,6 +2509,46 @@ module PoseAuthorityDiagnosticsTests =
         Assert.Single failed.Workspace.TaskDiagnostics |> ignore
         Assert.Contains("ui_age_ms", ControllerState.armDiagnostics failed)
 
+    [<Fact>]
+    let ``A rejected arm preparation reports clearance with a null request ID`` () =
+        let token = Guid.NewGuid()
+        let initial = TaskFixtures.ready ReviewInference
+
+        let preparing =
+            { initial with
+                Operator =
+                    { OperatorStateDefaults.empty with
+                        Token = Some token
+                        Stage = OperatorPreparing ArmsMode
+                        Intent = Some(StartOperatorTask(Guid.NewGuid())) } }
+
+        let reason =
+            "Gripper surface clearance: left_finger_1 reaches 0.5726 m; requires 0.5900 m"
+
+        let wire =
+            JsonSerializer.Serialize
+                {| kind = "task_operator"
+                   token = token
+                   stage = "failed"
+                   reason = reason
+                   request_id = (null: string | null) |}
+
+        let stopped, effects = OperatorControls.update (OperatorWire wire) preparing
+        Assert.Equal(OperatorProblem reason, stopped.Operator.Stage)
+        Assert.Equal(Some reason, stopped.Error)
+        Assert.Equal(None, stopped.Operator.Intent)
+        Assert.Empty effects
+
+        let pending =
+            { preparing with
+                Operator =
+                    { preparing.Operator with
+                        Request = Some(Guid.NewGuid()) } }
+
+        let stale, effects = OperatorControls.update (OperatorWire wire) pending
+        Assert.Equal(pending, stale)
+        Assert.Empty effects
+
 module OperatorArmDisconnectTests =
     [<Theory>]
     [<InlineData(false)>]
@@ -2700,7 +2771,7 @@ module FingertipFloorUiTests =
 
         use parsed = JsonDocument.Parse payload
         Assert.Equal(0.51, parsed.RootElement.GetProperty("minimum_tip_height").GetDouble())
-        Assert.Equal(2, parsed.RootElement.GetProperty("tip_height_version").GetInt32())
+        Assert.Equal(Axol.Motion.SurfacePolicy.Version, parsed.RootElement.GetProperty("tip_height_version").GetInt32())
 
     [<Fact>]
     let startingATaskBindsTheFloorAndSettingsChangesDiscardItsIntent () =
@@ -3114,3 +3185,47 @@ module SetPoseDepthUiTests =
 
         Assert.Empty effects
         Assert.Contains("depth-aware Table ready", blocked.Error.Value)
+
+
+module TaskLoopRejectionTests =
+    [<Fact>]
+    let ``Repeated stationary planning failures retain their cause and require a fresh Start`` () =
+        let initial = TaskFixtures.started ContinuousTask
+
+        let reason =
+            "Desktop task planning failed. No elbows-up task approach fits the scene clearance"
+
+        let rec reject count model =
+            let run = model.Workspace.Run.Value
+            let observation = Guid.NewGuid()
+
+            let waiting =
+                { model with
+                    Workspace =
+                        { model.Workspace with
+                            Run =
+                                Some
+                                    { run with
+                                        Stitching = true
+                                        Motion = NoTaskMotion
+                                        Pipeline = SubmittingPrediction observation } } }
+
+            let next, effects =
+                TaskState.update (DesktopTaskSubmissionFinished(run.Id, observation, Error reason)) waiting
+
+            if count < 3 then
+                Assert.Equal(count, next.Workspace.Run.Value.PlanningRejections)
+                Assert.Empty effects
+                reject (count + 1) next
+            else
+                Assert.Equal(None, next.Workspace.Run)
+
+                match next.Workspace.Status with
+                | WorkspaceAttention text ->
+                    Assert.Contains("three planning attempts", text)
+                    Assert.Contains(reason, text)
+                | other -> failwithf "Unexpected status %A" other
+
+                Assert.Contains(FreezeTaskTransports, effects)
+
+        reject 1 initial

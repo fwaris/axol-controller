@@ -275,7 +275,9 @@ class PlanningSession:
                     pass
         await process.wait()
 
-    async def request(self, request):
+    async def request(self, request, upload=None):
+        if upload is not None:
+            request = dict(request, desktop_bytes=len(upload))
         if self.binding is not None:
             request = dict(request, execution_binding=self.binding())
         async with self.lock:
@@ -295,6 +297,8 @@ class PlanningSession:
                         raise
                 identity = str(uuid.uuid4())
                 self.process.stdin.write(json.dumps(dict(request, request_id=identity), allow_nan=False).encode()+b"\n")
+                if upload is not None:
+                    self.process.stdin.write(upload)
                 await asyncio.wait_for(self.process.stdin.drain(), 3)
                 from planner_wire import read_response
                 result = await read_response(self.process.stdout,
@@ -381,6 +385,7 @@ class ArmController:
             result = await self.planning_session.request(dict(warmup=True))
             if not result.get('ok'):
                 raise ValueError(result.get('error', 'Planner warmup failed'))
+            self.desktop_profile = result.get('profile')
             self.tasks.diagnostic('planner_warmed', seconds=self.clock()-began,
                                   worker_seconds=result.get('worker_seconds'),stages=result.get('timings'))
             self.interlock.publish_snapshot('.planner',dict(phase='ready',generation=self.state.generation,
@@ -401,7 +406,10 @@ class ArmController:
         self.tasks.cancel()
         state = self.state
         self.policy_observation = None
-        self.policy_delivery = None
+        # A watchdog stop may be followed by an in-flight Stop command before
+        # the next acknowledgement. Keep the first pose stop receipt until sent.
+        if self.policy_delivery is None or self.policy_delivery.get("kind") != "task_motion_diagnostics":
+            self.policy_delivery = None
         if getattr(self.backend,"policy_enabled",False):
             self.backend.gripper_target = self.backend.grippers.copy()
         self.navigation_pose = None
@@ -499,12 +507,19 @@ class ArmController:
             self.state = replace(self.state, fault=self.backend.fault)
             self.stop("SDK fault/limp; operator intervention required")
         if self.state.phase == "moving":
+            authority_expired = self.remote_authority.expired(self.state.last_authority)
             paused = ("Native SDK reset exceeded its 30-second playback limit" if self.state.plan.get("native_reset") and now-self.state.started >= 30 else
                       f"Control-loop gap {gap*1000:.1f} ms exceeds 50 ms" if gap > .05 else
-                      f"Remote movement authority expired; {self.remote_authority.timeout_ms} ms budget" if self.remote_authority.expired(self.state.last_authority) else
+                      self.remote_authority.failure_reason() if authority_expired else
                       f"Arm telemetry age {(now-self.state.seen)*1000:.1f} ms exceeds 100 ms" if now-self.state.seen > .100 else
                       self.interlock.stationary_error())
             if paused is not None:
+                if authority_expired:
+                    self.tasks.diagnostic("authority_deadline_missed",
+                        plan_id=self.state.plan["id"], budget_ms=self.remote_authority.timeout_ms,
+                        last_renewal_age_ms=(now-self.state.last_authority)*1000,
+                        feedback_age_ms=(now-self.state.seen)*1000, loop_gap_ms=gap*1000,
+                        channel_connected=self.remote_authority.connected)
                 self.stop("Motion paused: " + paused)
             else:
                 plan = self.state.plan
@@ -578,7 +593,10 @@ class ArmController:
                 if finished:
                     error = float(np.max(np.abs(np.asarray(self.state.measured)-plan["target"])))
                     recovery_ready = True
-                    if plan.get('surface_recovery_policy') is not None:
+                    if plan.get('raised_ready_policy') is not None:
+                        from raised_ready import complete
+                        recovery_ready = complete(self.backend.model,self.state.measured,plan)
+                    elif plan.get('surface_recovery_policy') is not None:
                         from surface_recovery import complete
                         recovery_ready = complete(self.backend.model,self.state.measured,plan)
                     if error <= math.radians(2) and recovery_ready:
@@ -590,7 +608,11 @@ class ArmController:
                             self.operator.event('pose_complete',plan_id=plan['id'])
                         elif plan.get("preparation_profile"): self.preparation.completed(plan)
                     elif now-self.state.started > plan["duration"]+5:
-                        self.stop("Recovery did not achieve measured clearance and 8 mm lift; hold retained; inspect locally"
+                        self.stop("Raised Table ready did not achieve measured clearance; hold retained; inspect locally"
+                                  if plan.get('raised_ready_policy') is not None else
+                                  "Elbow splay did not achieve measured clearance; hold retained; inspect locally"
+                                  if plan.get('surface_recovery_policy') == 'elbow_splay_v1' else
+                                  "Recovery did not achieve measured clearance and 8 mm lift; hold retained; inspect locally"
                                   if plan.get('surface_recovery_policy') is not None else
                                   "Target not reached within 2° tolerance; inspect measured error")
         if self.state.phase == 'navigation':
@@ -604,7 +626,10 @@ class ArmController:
             if self.state.phase == "moving":
                 self.backend.model.validate(self.target)
                 try:
-                    if (self.state.plan or {}).get('surface_recovery_policy') is not None:
+                    if (self.state.plan or {}).get('raised_ready_policy') is not None:
+                        from raised_ready import check_live
+                        check_live(self,self.state.plan,self.target)
+                    elif (self.state.plan or {}).get('surface_recovery_policy') is not None:
                         from surface_recovery import check_live
                         check_live(self,self.state.plan,self.target)
                     elif (self.state.plan or {}).get('pose_retraction') is not None:
@@ -969,6 +994,14 @@ async def serve(backend, interlock, port, token, stopped):
     owner_released = asyncio.Event()
     owner_released.set()
 
+    from app_motion_bridge import MAX_TASK_UPLOAD
+
+    async def read_control(socket):
+        raw = await socket.recv()
+        if not isinstance(raw, str) or len(raw.encode('utf-8')) > 65536:
+            raise ValueError("Bounded text JSON required")
+        return raw
+
     async def peer(socket):
         nonlocal owner
         claimed = False
@@ -977,9 +1010,12 @@ async def serve(backend, interlock, port, token, stopped):
                 from arm_authority import serve_authority
                 await serve_authority(socket,controller,token,lambda:owner is not None and owner.state==SocketState.OPEN,controller.tasks.diagnostic)
                 return
+            if socket.request.path == "/task-plan":
+                await controller.tasks.serve_desktop(socket, token, lambda: owner is not None and owner.state==SocketState.OPEN)
+                return
             if socket.request.path != "/arms":
                 raise ValueError("Use /arms")
-            hello = json.loads(await asyncio.wait_for(socket.recv(), 3))
+            hello = json.loads(await asyncio.wait_for(read_control(socket), 3))
             import hmac
             if hello.get("version") != 1 or hello.get("kind") != "hello" or not isinstance(hello.get("token"), str) or not hmac.compare_digest(hello["token"], token):
                 raise ValueError("Invalid arm session token")
@@ -994,8 +1030,8 @@ async def serve(backend, interlock, port, token, stopped):
             await socket.send(json.dumps({"version": 1, "kind": "hello", "sequence": 0, "ok": controller.state.fault is None,
                                           "error": controller.state.fault, "status": controller.status(), "remote_authority":{"version":1,"budget_ms":controller.remote_authority.timeout_ms}}, allow_nan=False))
             async for raw in socket:
-                if not isinstance(raw, str):
-                    raise ValueError("Text JSON required")
+                if not isinstance(raw, str) or len(raw.encode('utf-8')) > 65536:
+                    raise ValueError("Bounded text JSON required")
                 message = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
                 if not isinstance(message, dict):
                     raise ValueError("Object required")
@@ -1030,7 +1066,7 @@ async def serve(backend, interlock, port, token, stopped):
                 controller.stop("Arm telemetry unavailable")
             await asyncio.sleep(.04)
 
-    async with websocket_server(peer, "127.0.0.1", port, max_size=65536, max_queue=1,
+    async with websocket_server(peer, "127.0.0.1", port, max_size=MAX_TASK_UPLOAD, max_queue=1,
                                 ping_interval=5, ping_timeout=5, close_timeout=1) as server:
         print(f"ARM_READY {server.sockets[0].getsockname()[1]}", flush=True)
         tasks = [asyncio.create_task(ticker()), asyncio.create_task(reader())]

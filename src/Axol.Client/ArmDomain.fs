@@ -3,7 +3,10 @@ namespace Axol.Client
 open System
 open System.Diagnostics
 
-type ArmAccess = { Endpoint: Uri; Token: string }
+type ArmAccess =
+    { Endpoint: Uri
+      TaskEndpoint: Uri
+      Token: string }
 
 type ArmSide =
     | LeftArm
