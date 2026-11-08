@@ -637,8 +637,24 @@ class ArmController:
                         check_live(self,self.state.plan,self.target)
                     else:check_rows(self.backend.model,[self.state.measured,self.target],height_floor(self.state.plan or {}))
                 except ValueError as error:
-                    self.tasks.diagnostic('tip_height_violation',reason=str(error))
+                    from tip_height import lows
+                    measured=np.asarray(self.state.measured)
+                    target=np.asarray(self.target).copy()
+                    plan_id=(self.state.plan or {}).get("id")
+                    feedback_age_ms=(self.clock()-self.state.seen)*1000
                     self.stop(str(error))
+                    measured_heights={name:float(value) for name,value in lows(self.backend.model,self.backend.model.transforms(measured))}
+                    target_heights={name:float(value) for name,value in lows(self.backend.model,self.backend.model.transforms(target))}
+                    measured_part=min(measured_heights,key=measured_heights.get)
+                    target_part=min(target_heights,key=target_heights.get)
+                    self.tasks.diagnostic('tip_height_violation',reason=str(error),
+                        measured_part=measured_part,measured_height_m=measured_heights[measured_part],
+                        target_part=target_part,target_height_m=target_heights[target_part],
+                        plan_id=plan_id,
+                        measured=measured.tolist(),target=target.tolist(),
+                        measured_heights=measured_heights,
+                        target_heights=target_heights,
+                        feedback_age_ms=feedback_age_ms)
             else:
                 self.backend.model.validate_measured(self.target)
             await self.backend.command(self.target)

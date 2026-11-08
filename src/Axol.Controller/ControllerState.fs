@@ -49,12 +49,17 @@ type PosePanelTab =
     | PositionRobotTab
     | AdvancedPosesTab
 
+type PoseSceneChecks =
+    | CheckPoseScene
+    | OverridePoseScene
+
 type PosePanelMessage =
     | OpenPosePanel of PosePanelTab option
     | ClosePosePanel
     | SelectPosePanelTab of PosePanelTab
     | SelectDefaultPose of Axol.Motion.DefaultPose
     | SetTableReadySplay of bool
+    | SetPoseSceneChecks of PoseSceneChecks
     | ExpandPoseSection of string * bool
     | EditPoseTable
     | ReturnToPosePanel
@@ -67,6 +72,7 @@ type PosePanelState =
       PreparationPlanId: Guid option
       Selected: Axol.Motion.DefaultPose option
       SplayTableReady: bool
+      SceneChecks: PoseSceneChecks
       Expanded: Set<string> }
 
 module PosePanelState =
@@ -78,6 +84,7 @@ module PosePanelState =
           PreparationPlanId = None
           Selected = None
           SplayTableReady = false
+          SceneChecks = CheckPoseScene
           Expanded = Set.empty }
 
     let tableReady (panel: PosePanelState) =
@@ -176,6 +183,7 @@ type OperatorState =
       RecoverySupported: bool
       ElbowSplaySupported: bool
       SplayedTableReadySupported: bool
+      SceneOverrideSupported: bool
       StereoReviewSupported: bool
       DepthSupported: bool
       RetractionSupported: bool
@@ -194,6 +202,7 @@ module OperatorStateDefaults =
           RecoverySupported = false
           ElbowSplaySupported = false
           SplayedTableReadySupported = false
+          SceneOverrideSupported = false
           StereoReviewSupported = false
           DepthSupported = false
           RetractionSupported = false
@@ -896,6 +905,13 @@ module ControllerState =
                             else
                                 ui.Selected },
                     model.Workspace.Page
+                | SetPoseSceneChecks checks when
+                    model.Operator.Request.IsNone
+                    && model.Operator.Intent.IsNone
+                    && model.Workspace.Run.IsNone
+                    && not (PosePanelState.locked prep model.Arms)
+                    ->
+                    { ui with SceneChecks = checks }, model.Workspace.Page
                 | ExpandPoseSection(name, expanded) ->
                     { ui with
                         Expanded =
@@ -918,7 +934,9 @@ module ControllerState =
                 | _ -> ui, model.Workspace.Page
 
             let changedPose =
-                next.Selected <> ui.Selected || next.SplayTableReady <> ui.SplayTableReady
+                next.Selected <> ui.Selected
+                || next.SplayTableReady <> ui.SplayTableReady
+                || next.SceneChecks <> ui.SceneChecks
 
             let oldPosePreview =
                 changedPose

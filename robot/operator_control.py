@@ -51,6 +51,8 @@ class OperatorControl:
 
     async def handle(self,message):
         c=self.c;kind=message['kind']
+        from pose_scene_override import source
+        message=source(message)
         review, self.stereo_review = self.stereo_review, None
         splay, self.splay_review = self.splay_review, None
         if kind=='task_operator_prepare':
@@ -106,7 +108,7 @@ class OperatorControl:
                 raise ValueError('Unknown pose destination')
             depth_preview=(not execute and target in DEFAULT_DESTINATIONS and not c.backend.simulation
                            and message.get('pose_depth_observation') is True)
-            needs_depth = target in TABLE_DESTINATIONS and not c.backend.simulation
+            needs_depth = target in TABLE_DESTINATIONS and not c.backend.simulation and message.get('pose_scene_override_policy') is None
             if kind=='task_operator_stereo_review' and (not needs_depth or type(message.get('stereo_review_version')) is not int or message['stereo_review_version']!=1):
                 raise ValueError('Stereo exceptions require a matching real Table ready preview')
             if needs_depth and (type(message.get('pose_depth_version')) is not int or message['pose_depth_version'] != 1):
@@ -302,6 +304,8 @@ class OperatorControl:
     def start_pose_plan(self,message,target,table,plan,request):
         c=self.c
         self.require(message)
+        if plan.get('pose_scene_override_policy') != message.get('pose_scene_override_policy'):
+            raise ValueError('Set pose scene override changed during planning')
         if plan.get('raised_ready_policy') is not None:
             from raised_ready import check_live
             check_live(c,plan,plan['start'])
@@ -331,7 +335,7 @@ class OperatorControl:
         illustration_start = None
         default_preview = not execute and target in DEFAULT_DESTINATIONS
         overlay = {}
-        needs_depth = target in TABLE_DESTINATIONS and not c.backend.simulation
+        needs_depth = target in TABLE_DESTINATIONS and not c.backend.simulation and message.get('pose_scene_override_policy') is None
         reviewing = message.get('kind') == 'task_operator_stereo_review'
         reduced_margin = reviewing and message.get('reduced_margin') is True
         raised_ready = False
@@ -413,8 +417,11 @@ class OperatorControl:
             if raised_ready:
                 from raised_ready import POLICY
                 action['raised_ready_policy'] = POLICY
-            if target == 'table_ready_splayed' and height_floor(message) is not None:
-                action['table_ready_goal_height'] = height_floor(message)
+            if target == 'table_ready_splayed':
+                goal_height = message.get('table_ready_goal_height',height_floor(message))
+                if goal_height is not None:action['table_ready_goal_height'] = goal_height
+            if message.get('pose_scene_override_policy') is not None:
+                action['pose_scene_override_policy'] = message['pose_scene_override_policy']
             if observed is not None:action['pose_depth_grid']=observed[0]
             if table is not None:action['workspace']=table
             if execute:c.state=replace(c.state,phase='planning',plan=None,reason='Planning requested pose')
@@ -495,6 +502,8 @@ class OperatorControl:
                     frame=(base['generation'],base['frame_epoch'],base['epoch']))
             preview=dict(plan['preparation_preview'],id=plan['id'],epoch=epoch,request_id=request,digest=plan['digest'],model_id=plan['model_id'])
             self.event('pose_preview',request_id=request,preview=preview,execute=execute,**overlay)
+            if message.get('pose_scene_override_policy') is not None:
+                c.tasks.diagnostic('set_pose_scene_override',request_id=request,destination=target,execute=execute,plan_id=plan['id'])
             if execute:
                 self.start_pose_plan(message,target,table,plan,request)
         except asyncio.CancelledError:raise

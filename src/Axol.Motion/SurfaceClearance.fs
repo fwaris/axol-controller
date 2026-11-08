@@ -10,6 +10,7 @@ type SurfaceViolation =
       Minimum: float }
 
 exception SurfaceRejected of SurfaceViolation
+exception SurfaceReserveRejected of SurfaceViolation * reserve: float
 
 /// SDK mesh hulls include both ends of jaw travel. Their minimum bounds every opening.
 module SurfaceClearance =
@@ -57,6 +58,9 @@ module SurfaceClearance =
 
     let describe (failure: SurfaceViolation) =
         $"Scene height clearance: {failure.Part} reaches {failure.Height:F4} m; requires {failure.Minimum:F4} m including 10 mm clearance. Hold retained; supervised recovery required if already below the floor."
+
+    let describeReserve (failure: SurfaceViolation) reserve =
+        $"Task planning clearance: {failure.Part} reaches {failure.Height:F6} m; needs {failure.Minimum:F4} m ({failure.Minimum - reserve:F4} m live limit + {reserve * 1000.:F0} mm execution reserve); short by {(failure.Minimum - failure.Height) * 1000.:F3} mm."
 
     let private checkFramesWith lowest (model: MotionModel) frames =
         match minimum model with
@@ -126,6 +130,25 @@ module SurfaceClearance =
                 |> ignore
 
     let checkPath model rows token = checkPathWith lowest model rows token
+
+    let private reserved reserve (model: MotionModel) check =
+        if not (Double.IsFinite reserve) || reserve < 0. then
+            invalidArg "reserve" "A finite nonnegative planning reserve is required"
+
+        let planning =
+            { model with
+                MinimumTipHeight = model.MinimumTipHeight |> Option.map ((+) reserve) }
+
+        try
+            check planning
+        with SurfaceRejected failure when reserve > 0. ->
+            raise (SurfaceReserveRejected(failure, reserve))
+
+    let checkPoseWithReserve reserve model q =
+        reserved reserve model (fun planning -> checkPose planning q)
+
+    let checkPathWithReserve reserve model rows token =
+        reserved reserve model (fun planning -> checkPath planning rows token)
 
     let checkElbowPath model rows token =
         checkPathWith lowestElbow model rows token

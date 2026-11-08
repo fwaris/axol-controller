@@ -9,6 +9,7 @@
     <Compile Include="SurfaceRecovery.fs" />
     <Compile Include="ElbowSplay.fs" />
     <Compile Include="DefaultPose.fs" />
+    <Compile Include="PoseSceneOverride.fs" />
     <Compile Include="RaisedReady.fs" />
     <Compile Include="PoseRetraction.fs" />
     <Compile Include="CarryPolicy.fs" />

@@ -72,6 +72,7 @@ module MotionGeometry =
         match error with
         | MotionGeometryRejected failure -> describe failure
         | SurfaceRejected failure -> SurfaceClearance.describe failure
+        | SurfaceReserveRejected(failure, reserve) -> SurfaceClearance.describeReserve failure reserve
         | :? AggregateException as aggregate ->
             aggregate.Flatten().InnerExceptions
             |> Seq.map errorText

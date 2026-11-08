@@ -7,13 +7,15 @@ from tip_height import MARGIN, RETARGET_POLICY, gripper_lows, elbow_lows, check_
 SLOTS = [0,1,2,3,4,5,6,8,9,10,11,12,13,14]
 GRIPS = [7,15]
 MAXIMUM_LIFT = .200
-RESERVE = .002
+PATH_RESERVE = .005
+RESERVE = PATH_RESERVE + .002
 
 
 def verify(model, predictions, plan, minimum, action):
     repair = plan["surface_repair"]
     if (not isinstance(action,dict) or action.get("surface_retarget_policy") != RETARGET_POLICY
             or repair.get("policy") != RETARGET_POLICY or repair.get("maximum_lift") != MAXIMUM_LIFT
+            or repair.get("trajectory_reserve") != PATH_RESERVE
             or action.get("kind") != "task_policy" or action.get("operator_direct") is not True):
         raise ValueError("Matching explicit elbows-up task repair required")
     rows = np.asarray(repair.get("rows"),dtype=float)
@@ -22,9 +24,14 @@ def verify(model, predictions, plan, minimum, action):
         raise ValueError("Invalid elbows-up repaired chunk")
     if np.any(rows[:,SLOTS]<model.limits[:,0]) or np.any(rows[:,SLOTS]>model.limits[:,1]):
         raise ValueError("Elbows-up repair exceeds native joint limits")
+    hand_lifts=np.asarray(repair.get("hand_lifts"),dtype=float)
+    if hand_lifts.shape!=(32,2) or not np.isfinite(hand_lifts).all() or np.any(hand_lifts<0) or np.any(hand_lifts>MAXIMUM_LIFT):
+        raise ValueError("Invalid coordinated hand lift bounds")
+    if count<32 and not np.array_equal(hand_lifts[count:],np.broadcast_to(hand_lifts[count-1],(32-count,2))):
+        raise ValueError("Coordinated hand lifts changed the discarded tail")
     fraction = repair.get("approach_scale")
     if fraction is not None:
-        if type(fraction) not in (int,float) or fraction not in (.75,.5,.25,.125,.0625) or count!=1:
+        if type(fraction) not in (int,float) or fraction not in (.75,.5,.25,.125,.0625,.03125,.015625) or count!=1:
             raise ValueError("Invalid elbows-up approach fraction")
         anchor = np.asarray(action.get("splice",{}).get("q",action["state"]),dtype=float)
         if anchor.shape!=(16,) or not np.isfinite(anchor).all():
@@ -48,9 +55,9 @@ def verify(model, predictions, plan, minimum, action):
             target[:3,:3]=_rotation(quaternion/np.linalg.norm(quaternion))
             # Project the actual partial Cartesian target, not its unexecuted endpoint.
             required=_minimum_lift(model,side,target,minimum)
-            if abs(lifts[index]-required)>1e-8:
-                raise ValueError("Partial hand retargeting is not the minimum required lift")
-            target[2,3]+=required
+            if lifts[index]<required-1e-8 or not np.all(hand_lifts[:,index]==lifts[index]):
+                raise ValueError("Partial hand retargeting has inconsistent coordinated lift")
+            target[2,3]+=lifts[index]
             _pose_check(after[name][0],target)
     else:
         if repair.get("approach_lifts") is not None:
@@ -61,23 +68,39 @@ def verify(model, predictions, plan, minimum, action):
             raise ValueError("Elbows-up repair changed the discarded tail")
         before=transforms(model,predictions[:count,SLOTS])
         after=transforms(model,rows[:count,SLOTS])
-        for side in ("left","right"):
+        for index,side in enumerate(("left","right")):
             name=side+"_gripper"
-            for original,repaired in zip(before[name],after[name]):
+            for step,(original,repaired) in enumerate(zip(before[name],after[name])):
                 delta=repaired[:3,3]-original[:3,3]
                 if np.linalg.norm(delta[:2])>.001+1e-9 or not -1e-9<=delta[2]<=MAXIMUM_LIFT+1e-9:
                     raise ValueError("Elbows-up repair exceeds its Cartesian bounds")
                 target=original.copy()
                 required=_minimum_lift(model,side,original,minimum)
-                if abs(delta[2]-required)>.001+1e-9:
-                    raise ValueError("Hand retargeting is not the minimum required lift")
-                target[2,3]+=required
+                lift=hand_lifts[step,index]
+                if lift<required-1e-8 or abs(delta[2]-lift)>.001+1e-9:
+                    raise ValueError("Hand retargeting has inconsistent coordinated lift")
+                target[2,3]+=lift
                 _pose_check(repaired,target)
     frame=transforms(model,rows[:,SLOTS])
     if any(float(h.min())<minimum+MARGIN+RESERVE-1e-8 for _,h in elbow_lows(model,frame)):
         raise ValueError("Elbows-up repair lacks elbow settling clearance")
-    check_rows(model,rows[:,SLOTS],minimum)
+    check_rows(model,rows[:,SLOTS],minimum+RESERVE-.0002)
     return rows
+
+
+def check_task_path(model, rows, minimum, action, plan):
+    """Independent complete-path reserve, including joins and stopped prefixes."""
+    from tip_height import check_path
+    repair = plan.get('surface_repair')
+    if (action.get('surface_retarget_policy') != RETARGET_POLICY
+            or not isinstance(repair, dict) or repair.get('policy') != RETARGET_POLICY
+            or repair.get('trajectory_reserve') != PATH_RESERVE):
+        raise ValueError('Matching task execution clearance reserve required')
+    try:
+        check_path(model, rows, minimum + PATH_RESERVE)
+    except ValueError as error:
+        raise ValueError(f'Task planning clearance needs {minimum + .010 + PATH_RESERVE:.4f} m '
+                         f'({minimum + .010:.4f} m live limit + 5 mm execution reserve): {error}') from error
 
 
 def _minimum_lift(model,side,frame,minimum):

@@ -68,4 +68,31 @@ class ObservationBudgetTests(unittest.TestCase):
         request=copy.deepcopy(self.request);request['action'].pop('observation_budget')
         with self.assertRaises(ValueError):self.accept(self.full,request)
 
+    def test_continuous_delivery_reserve_shortens_the_validated_stopping_path(self):
+        request=copy.deepcopy(self.request)
+        request["action"]["continuity_version"]=1
+        budget=request["action"]["observation_budget"]
+        budget.update(age_seconds=20.,delivery_reserve_seconds=.75)
+        result=self.accept(plan(request,True),request)
+        self.assertLessEqual(result["duration"],8.25)
+        self.assertGreaterEqual(result["duration"],2.)
+        self.assertTrue(np.max(np.abs(result["velocity16"][-1]))<1e-8)
+        for reserve in (-1.,4.,float("nan"),True):
+            bad=copy.deepcopy(request);bad["action"]["observation_budget"]["delivery_reserve_seconds"]=reserve
+            with self.subTest(reserve=reserve),self.assertRaises(ValueError):plan(bad,True)
+
+    def test_long_continuous_prediction_rebuilds_a_shorter_checked_stop(self):
+        request=copy.deepcopy(self.request)
+        action=request["action"]
+        action["continuity_version"]=1
+        action["observation_budget"].update(age_seconds=22.,delivery_reserve_seconds=.75)
+        for step,row in enumerate(action["actions"]):
+            row[6]=action["state"][6]+.04*(step+1)
+        result=self.accept(plan(request,True),request)
+        self.assertGreaterEqual(result["duration"],2.)
+        self.assertLessEqual(result["duration"],6.25)
+        self.assertTrue(np.max(np.abs(result["velocity16"][-1]))<1e-8)
+        self.assertTrue(np.max(np.abs(result["acceleration16"][-1]))<1e-8)
+        self.assertGreater(abs(result["path16"][-1][6]-result["path16"][0][6]),.001)
+
 if __name__=='__main__':unittest.main()

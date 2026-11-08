@@ -12,6 +12,28 @@ module TaskPlanner =
         | FullPrediction
         | Prefix of step: int * scale: float
 
+    /// Remaining execution time, including transfer/independent-validation reserve.
+    /// This changes the planned duration, never the observation expiry.
+    let continuousWindow
+        (age: float)
+        (delay: float)
+        (elapsed: float)
+        (deliveryReserve: float)
+        (horizon: float)
+        : float =
+        min horizon (29. - age - max delay elapsed - deliveryReserve)
+
+    let private deliveryReserve (budget: JsonElement) =
+        let value =
+            MotionJson.optional "delivery_reserve_seconds" budget
+            |> Option.map MotionJson.number
+            |> Option.defaultValue 0.
+
+        if not (Double.IsFinite value) || value < 0. || value > 3. then
+            invalidArg "observation_budget" "Invalid delivery and validation reserve"
+
+        value
+
     let private executionPolicy = "bounded_prefix_v1"
 
     let arms (native: float list) =
@@ -134,6 +156,7 @@ module TaskPlanner =
     /// Report the first unsafe sample so a complete stopping prefix can be
     /// rebuilt before it. An invalid start or join is never bypassed.
     let private geometryResult
+        reserve
         (model: MotionModel)
         (positions: float list list)
         (table: TableBounds option)
@@ -151,23 +174,43 @@ module TaskPlanner =
 
                 try
                     MotionGeometry.check model (arms row) None None table |> ignore
+
+                    if reserve > 0. then
+                        SurfaceClearance.checkPoseWithReserve reserve model (arms row)
+
                     None
-                with (SurfaceRejected _ | MotionGeometryRejected _) as error ->
+                with (SurfaceRejected _ | SurfaceReserveRejected _ | MotionGeometryRejected _) as error ->
                     Some(Some index, error))
 
         match failure with
         | Some error -> Error error
         | None ->
             try
-                SurfaceClearance.checkPath model (positions |> List.map arms) token
+                SurfaceClearance.checkPathWithReserve reserve model (positions |> List.map arms) token
                 Ok()
-            with SurfaceRejected _ as error ->
+            with (SurfaceRejected _ | SurfaceReserveRejected _) as error ->
                 Error(None, error)
 
-    let private geometry model positions table token =
-        match geometryResult model positions table token with
+    let private geometry reserve model positions table token =
+        match geometryResult reserve model positions table token with
         | Ok() -> ()
         | Error(_, error) -> raise error
+
+    let private pathReserve (action: JsonElement) =
+        match MotionJson.optional "surface_retarget_policy" action with
+        | Some value when MotionJson.text value = TaskSurfaceRetarget.policy -> TaskSurfaceRetarget.pathReserve
+        | _ -> 0.
+
+    let private checkInitialReserve model (action: JsonElement) start =
+        let reserve = pathReserve action
+
+        if reserve > 0. then
+            let anchor =
+                MotionJson.optional "splice" action
+                |> Option.map (fun splice -> MotionJson.numbers 16 (splice.GetProperty "q"))
+                |> Option.defaultValue start
+
+            SurfaceClearance.checkPoseWithReserve reserve model (arms anchor)
 
     let private legacyRepairMetadata model start rows token =
         let repaired, count, approachScale =
@@ -207,7 +250,9 @@ module TaskPlanner =
                   {| version = SurfacePolicy.Version
                      policy = TaskSurfaceRetarget.policy
                      maximum_lift = TaskSurfaceRetarget.maximumLift
+                     trajectory_reserve = TaskSurfaceRetarget.pathReserve
                      rows = repaired.Rows
+                     hand_lifts = repaired.HandLifts
                      accepted_steps = repaired.AcceptedSteps
                      approach_scale = repaired.ApproachScale
                      approach_lifts = repaired.ApproachLifts
@@ -246,6 +291,7 @@ module TaskPlanner =
             | _ -> invalidArg "table_mode" "Measured table geometry or a supported task mode is required"
 
         let start = validateNative model (action.GetProperty "state")
+        checkInitialReserve model action start
         let returning = kind = "task_return"
 
         let operatorTask =
@@ -292,7 +338,13 @@ module TaskPlanner =
         let fullWindow () =
             match observationBudget with
             | None -> 24.
-            | Some(age, _) -> min 24. (29. - age - Stopwatch.GetElapsedTime(began).TotalSeconds)
+            | Some(age, _) ->
+                min
+                    24.
+                    (29.
+                     - age
+                     - Stopwatch.GetElapsedTime(began).TotalSeconds
+                     - deliveryReserve (action.GetProperty "observation_budget"))
 
         let rows, initialDuration, jointCorrections =
             if returning then
@@ -513,14 +565,15 @@ module TaskPlanner =
 
         let validate samples =
             let positions = samples |> List.map _.Position
-            geometry model positions table token
+            geometry (pathReserve action) model positions table token
             tipSpeed model positions 0.01 token
 
         let samples, duration, extent =
             try
                 validate samples
                 samples, duration, extent
-            with SurfaceRejected _ when boundedExecution && extent = FullPrediction && startAt.IsNone ->
+            with (SurfaceRejected _ | SurfaceReserveRejected _) when
+                boundedExecution && extent = FullPrediction && startAt.IsNone ->
                 let prefix, seconds, extent = shortPrefix ()
                 validate prefix
                 prefix, seconds, extent
@@ -615,6 +668,7 @@ module TaskPlanner =
 
         Guid.Parse(MotionJson.text (action.GetProperty "operator_token")) |> ignore
         let start = validateNative model (action.GetProperty "state")
+        checkInitialReserve model action start
 
         let original =
             action.GetProperty("actions").EnumerateArray()
@@ -656,6 +710,12 @@ module TaskPlanner =
             List.forall2 (fun a b -> abs (a - b) <= 2. * Math.PI / 180. + 1e-12) (arms before) (arms after)
             && (jointViolation model after).IsNone
             && tipDistance before after <= 0.005 + 1e-12
+            && (try
+                    SurfaceClearance.checkPoseWithReserve (pathReserve action) model (arms after)
+                    true
+                with
+                | SurfaceRejected _
+                | SurfaceReserveRejected _ -> false)
 
         let approach =
             if (MotionJson.optional "splice" action).IsNone then
@@ -720,8 +780,10 @@ module TaskPlanner =
 
         let horizon = min 24. (max 12. (2. * latency + 2.))
 
+        let delivery = deliveryReserve budget
+
         let window () =
-            min horizon (29. - age - max delay (Stopwatch.GetElapsedTime(began).TotalSeconds))
+            continuousWindow age delay (Stopwatch.GetElapsedTime(began).TotalSeconds) delivery horizon
 
         let baseDurations = TaskTrajectory.segmentDurations tipDistance rows
 
@@ -761,7 +823,7 @@ module TaskPlanner =
         let rec safeBuild limit rejected =
             let samples, duration, spans, blend = build 0 1. initialBlend limit
 
-            match geometryResult model (samples |> List.map _.Position) table token with
+            match geometryResult (pathReserve action) model (samples |> List.map _.Position) table token with
             | Ok() -> samples, duration, spans, blend, rejected
             | Error(index, error) ->
                 // The final second brakes on the same reference. Ending no
@@ -789,13 +851,22 @@ module TaskPlanner =
 
                 safeBuild nextLimit (Some reason)
 
-        let samples, duration, spans, blend, rejected = safeBuild (window ()) None
+        let rec fitWindow attempts validationReserve rejected =
+            let validationStarted = Stopwatch.GetTimestamp()
 
-        let samples, duration, spans, blend, rejected =
-            if duration > window () then
-                safeBuild (window ()) rejected
-            else
+            let samples, duration, spans, blend, rejected =
+                safeBuild (window () - validationReserve) rejected
+
+            if duration <= window () then
                 samples, duration, spans, blend, rejected
+            elif attempts > 0 then
+                // Rebuild the stopped trajectory and independently check it again.
+                let measured = Stopwatch.GetElapsedTime(validationStarted).TotalSeconds
+                fitWindow (attempts - 1) (max validationReserve (measured * 1.5 + 0.05)) rejected
+            else
+                invalidOp "Observation budget exhausted while validating a stopped continuation"
+
+        let samples, duration, spans, blend, rejected = fitWindow 3 0. None
 
         let positions = samples |> List.map _.Position
 
@@ -934,7 +1005,7 @@ module TaskPlanner =
                 build (attempt + 1) (scale * 0.8)
 
         let positions, scale = build 0 scale
-        geometry model positions (Some table) token
+        geometry 0. model positions (Some table) token
 
         let extras =
             [ "policy", MotionResult.value true

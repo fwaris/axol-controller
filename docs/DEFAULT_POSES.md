@@ -1,3 +1,29 @@
+# Mirrored Table ready
+
+Table ready now mirrors the calibrated right arm onto the left in robot coordinates
+(+X forward, +Y left, +Z up). The right-arm target is unchanged. Both hands have
+matching forward reach and height with opposite lateral offsets and mirrored
+finger directions. The same rule applies to Splay elbows and its height-selected
+calibrations. The SDK hand frames mirror local X; the local -Z finger direction
+is preserved under reflection across Y=0.
+
+For SDK 0.2.37, the ordinary wrist references are approximately
+(0.088783, ±0.208965, 0.692096) m and fingertip centres are
+(0.229582, ±0.183843, 0.715956) m. These are modeled robot-frame coordinates,
+not measured table clearances. Finger meshes are not identical between sides.
+
+The episode 0/frame 352 recording remains unchanged. Only the derived ready-pose
+calibrations changed. Planning uses fresh measured joints and validates the full
+route. Longer Table-ready routes can add intermediate stops to remain within the
+existing segment-duration limit. Gripper commands, limits, tracking and motion
+authority are unchanged.
+Use Set pose, optional Splay elbows, and Preview/Move. The shared Override
+table/depth checks checkbox remains available and scoped to Set pose.
+
+---
+
+The following sections describe the earlier calibration and retained legacy workflows.
+
 > Current UI: see [Arms / Wheels controls](OPERATOR_CONTROLS.md). The staged
 > Position robot wizard and mandatory review/clearance controls below are legacy
 > protocol reference. Ready-pose targets and geometric planning rules are retained;
@@ -8,8 +34,8 @@
 Set pose offers VR ready and Table ready. **Splay elbows** switches Table ready to the wider posture.
 
 - **VR ready**: left joints −9°, −5°, 0°, 18°, 0°, 0°, −9°; mirrored right arm. This keeps the SDK-style slight elbow bend with 5° outward shoulders. The stock configured/settled VR rest target failed the current SDK lift-plate clearance check; the outward adjustment passed independent installed-SDK screening. This preset is separate from the existing SDK reset recovery action.
-- **Table ready**: on SDK 0.2.37, both grippers sit 101.6 mm (4 inches) above the recorded operating pose from episode 0/frame 352. This adds 76.2 mm over the previous Table ready pose. Both calibrations preserve the recorded horizontal positions and orientations. The older arm model retains its validated 25.4 mm lift. Verify actual clearance before driving toward the table.
-- **Table ready (splayed elbows)**: keeps the standard preset’s wrist position and orientation, with higher, wider elbows. On SDK 0.2.37 the left elbow surface rises about 58 mm and the right about 11 mm. Preview the wider sweep before moving.
+- **Table ready**: the right gripper preserves its calibrated recorded position plus 101.6 mm of lift on SDK 0.2.37 (25.4 mm on the older model). The left arm mirrors that right-arm target, rather than preserving the asymmetric recording. Verify actual clearance before driving toward the table.
+- **Table ready (splayed elbows)**: keeps the standard preset’s wrist position and orientation, with higher, wider elbows. On SDK 0.2.37 both elbow surfaces rise about 11 mm. Preview the wider sweep before moving.
 
 Open **Set pose** from Tasks or Manual controls. The dedicated panel has **Poses**,
 **Position robot**, and **Advanced** tabs. **Back** restores the original page and task draft.

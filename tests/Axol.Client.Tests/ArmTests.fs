@@ -1161,6 +1161,175 @@ asyncio.run(main())
         }
 
 
+    [<Theory>]
+    [<InlineData("task_pulse", 1.1, true)>]
+    [<InlineData("task_pulse", 3.3, false)>]
+    [<InlineData("status", 1.1, true)>]
+    [<InlineData("status", 3.3, false)>]
+    [<InlineData("pulse", 1.1, false)>]
+    [<InlineData("task_execute", 1.1, false)>]
+    let ``task monitoring tolerates delayed replies without extending motion command budgets``
+        (kind: string)
+        (delay: float)
+        succeeds
+        =
+        task {
+            let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+            let info = ProcessStartInfo(Path.Combine(root, ".venv/Scripts/python.exe"))
+            info.UseShellExecute <- false
+            info.CreateNoWindow <- true
+            info.RedirectStandardOutput <- true
+            info.RedirectStandardError <- true
+            info.ArgumentList.Add "-c"
+
+            info.ArgumentList.Add
+                """
+import asyncio,json,os,base64,time
+from websockets.asyncio.server import serve
+template=json.loads(base64.b64decode(os.environ['AXOL_TEST_HELLO']))
+authority_packets=0
+async def peer(socket):
+    global authority_packets
+    if socket.request.path=='/authority':
+        await socket.recv()
+        common=dict(version=1,generation=template['status']['generation'])
+        await socket.send(json.dumps(dict(common,kind='authority_hello',budget_ms=500,server_time=time.monotonic())))
+        async for raw in socket:
+            request=json.loads(raw)
+            authority_packets+=1
+            await socket.send(json.dumps(dict(common,kind='authority_ack',sequence=request['sequence'],server_time=time.monotonic())))
+        return
+    await socket.recv()
+    await socket.send(json.dumps(template))
+    async for raw in socket:
+        request=json.loads(raw)
+        if request['kind']=='enable':template['status']['phase']='moving'
+        if template['status']['phase']=='moving' and request['kind']==os.environ['AXOL_TEST_KIND']:
+            before=authority_packets
+            await asyncio.sleep(float(os.environ['AXOL_TEST_DELAY']))
+            template['status']['reason']='Independent packets during reply wait: '+str(authority_packets-before)
+        await socket.send(json.dumps(dict(template,kind='ack',sequence=request['sequence'])))
+async def main():
+    async with serve(peer,'127.0.0.1',0) as server:
+        print(server.sockets[0].getsockname()[1],flush=True)
+        await asyncio.Future()
+asyncio.run(main())
+"""
+
+            info.Environment["AXOL_TEST_HELLO"] <- Convert.ToBase64String(ArmFixtures.reply 0.)
+            info.Environment["AXOL_TEST_KIND"] <- kind
+            info.Environment["AXOL_TEST_DELAY"] <- delay.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            use server = Process.Start info |> Option.ofObj |> Option.get
+            let! portText = server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 5.)
+            let port = int portText
+            let replies = System.Collections.Concurrent.ConcurrentQueue<ArmAcknowledgement>()
+            let runtime = ArmRuntime(acknowledged = replies.Enqueue)
+            use inputLifetime = new CancellationTokenSource()
+
+            let input =
+                task {
+                    try
+                        while not inputLifetime.IsCancellationRequested do
+                            runtime.CaptureAuthority
+                                { CanMove = true
+                                  CapturedAt = Stopwatch.GetTimestamp() }
+
+                            do! Task.Delay(10, inputLifetime.Token)
+                    with :? OperationCanceledException ->
+                        ()
+                }
+
+            let waitFor predicate =
+                task {
+                    let watch = Stopwatch.StartNew()
+
+                    while not (predicate ()) && watch.Elapsed.TotalSeconds < 7. do
+                        do! Task.Delay 10
+
+                    Assert.True(predicate (), sprintf "%A" runtime.Snapshot)
+                }
+
+            try
+                runtime.Connect(
+                    { Endpoint = Uri $"ws://127.0.0.1:{port}/arms"
+                      TaskEndpoint = Uri $"ws://127.0.0.1:{port}/task-plan"
+                      Token = "simulation" },
+                    true
+                )
+
+                do! waitFor (fun () -> runtime.Snapshot.Telemetry.IsSome)
+                let generation = runtime.Snapshot.Telemetry.Value.Generation
+                runtime.Submit EnableArmJoints
+                do! waitFor (fun () -> runtime.Snapshot.Telemetry |> Option.exists (fun s -> s.Phase = MovingArms))
+
+                let command =
+                    match kind with
+                    | "status" -> ArmStatus
+                    | "pulse" -> ArmPulse
+                    | name -> TaskCommand(name, "{}")
+
+                runtime.Submit command
+
+                if succeeds then
+                    do!
+                        waitFor (fun () ->
+                            replies.ToArray()
+                            |> Array.exists (fun r -> r.Command = kind && r.RoundtripMilliseconds >= 1000.))
+
+                    let delayed =
+                        replies.ToArray()
+                        |> Array.find (fun r -> r.Command = kind && r.RoundtripMilliseconds >= 1000.)
+
+                    Assert.Equal(3000., delayed.BudgetMilliseconds)
+
+                    do!
+                        waitFor (fun () ->
+                            runtime.Snapshot.Telemetry
+                            |> Option.exists (fun s -> s.Reason.StartsWith("Independent packets")))
+
+                    let status = runtime.Snapshot.Telemetry.Value
+                    Assert.Equal(generation, status.Generation)
+
+                    Assert.True(
+                        int (status.Reason.Split(':').[1]) >= 10,
+                        "Authority sender was blocked by the control reply"
+                    )
+                else
+                    do!
+                        waitFor (fun () ->
+                            match runtime.Snapshot with
+                            | ArmsOffline reason -> reason.Contains("timed out")
+                            | _ -> false)
+
+                    match runtime.Snapshot with
+                    | ArmsOffline reason ->
+                        Assert.Contains(
+                            (if kind = "task_pulse" || kind = "status" then
+                                 "3000 ms"
+                             else
+                                 "750 ms"),
+                            reason
+                        )
+                    | other -> failwithf "Expected bounded timeout: %A" other
+
+                    do! Task.Delay 150
+
+                    Assert.True(
+                        runtime.Snapshot.Telemetry.IsNone,
+                        "A late reply must not reconnect or restore authority"
+                    )
+            finally
+                inputLifetime.Cancel()
+                input.GetAwaiter().GetResult()
+                runtime.DisconnectAsync().GetAwaiter().GetResult()
+
+                if not server.HasExited then
+                    server.Kill true
+
+                server.WaitForExit()
+        }
+
+
 module PlanningFocusTests =
     [<Theory>]
     [<InlineData("planning")>]

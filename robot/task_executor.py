@@ -34,6 +34,7 @@ class TaskExecutor:
         # This is not an execution feedback deadline; local guards stay unchanged.
         self.pose_history=deque(maxlen=2400)
         self.planning_latency=1.
+        self.validation_latency=.35
         self.last_camera_check=0.
         self.braking=False
         self.visualization=None
@@ -114,7 +115,7 @@ class TaskExecutor:
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=1,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -423,11 +424,11 @@ class TaskExecutor:
                                     parent_plan_id=parent["id"], handoff_delay=delay, elapsed=handoff-obs["seen"])
         else:
             c.check_policy_pose(native(np.asarray(c.state.measured), c.backend.grippers), obs["state"])
-            # Leave room for the independent validation before a stationary start.
-            age += self.planning_latency + .25
+            # Desktop planning accounts for its own elapsed time; age is actual age.
         if age >= TASK_OBSERVATION_TIMEOUT - TASK_OBSERVATION_RESERVE - 2.:
             raise ValueError("Desktop prediction needs a fresh observation")
-        action["observation_budget"] = dict(version=1, age_seconds=age, force_prefix=False)
+        action["observation_budget"] = dict(version=1, age_seconds=age, force_prefix=False,
+            delivery_reserve_seconds=min(3.,max(.75,self.validation_latency*1.5+.25)))
         return dict(start=list(c.state.measured), action=action), parent
 
     async def serve_desktop(self, socket, token, is_owner):
@@ -485,7 +486,7 @@ class TaskExecutor:
             action = requested["action"]
             if self.continuous():
                 self.diagnostic("prediction_received", observation_id=obs["id"],
-                                inference_seconds=message.get("inference_seconds"), observation_age_ms=age*1000)
+                                inference_seconds=message.get("inference_seconds"), observation_age_ms=(c.clock()-obs["seen"])*1000)
                 self.event("prediction_received", observation_id=obs["id"])
                 c.operation = self.validation_task = asyncio.create_task(self.plan_continuous(action, obs, upload))
             else:
@@ -557,6 +558,9 @@ class TaskExecutor:
                 result=await c.planning_session.request(dict(desktop_request=request_text), payload)
             if not self.run or self.run['id']!=run_id or c.state.epoch!=epoch:return
             self.planning_latency=max(.05,c.clock()-began)
+            worker_seconds=result.get('worker_seconds')
+            if type(worker_seconds) in (int,float) and math.isfinite(worker_seconds) and worker_seconds>=0:
+                self.validation_latency=max(.05,float(worker_seconds))
             if not result['ok']:raise ValueError(result['error'])
             self.require_ready()
             if c.operator.mode!='arms' or c.operator.token!=self.run.get('operator_token'):raise ValueError('Continuous operator binding changed')

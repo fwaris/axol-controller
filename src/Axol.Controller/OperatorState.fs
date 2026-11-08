@@ -254,7 +254,13 @@ module OperatorControls =
         let request = Guid.NewGuid()
         let preset = Axol.Motion.DefaultPose.fromDestination destination
         let tablePreset = preset |> Option.exists Axol.Motion.DefaultPose.isTable
-        let needsDepth = tablePreset && not model.Simulation
+
+        let overrideScene =
+            preset.IsSome
+            && model.PosePanel.SceneChecks = OverridePoseScene
+            && (kind = "pose" || kind = "preview")
+
+        let needsDepth = tablePreset && not model.Simulation && not overrideScene
 
         { model with
             PosePanel =
@@ -287,15 +293,20 @@ module OperatorControls =
               {| operator_token = model.Operator.Token |> Option.map string |> Option.defaultValue ""
                  request_id = string request
                  destination = destination
+                 pose_scene_override_policy =
+                  if overrideScene then
+                      Some Axol.Motion.PoseSceneOverride.policy
+                  else
+                      None
                  stereo_review_version = 1
                  reduced_margin = reducedMargin
                  review_id = review |> Option.map _.PlanId
                  review_digest = review |> Option.map _.Digest
                  capture_id = review |> Option.map _.Capture
                  pose_depth_version = if needsDepth then 1 else 0
-                 pose_depth_observation = not execute && preset.IsSome
+                 pose_depth_observation = not execute && preset.IsSome && not overrideScene
                  pose_retraction_policy =
-                  if tablePreset && model.Operator.RetractionSupported then
+                  if tablePreset && model.Operator.RetractionSupported && not overrideScene then
                       Some Axol.Motion.SurfaceRecovery.retractionPolicy
                   else
                       None
@@ -307,8 +318,13 @@ module OperatorControls =
                   else
                       ""
                  minimum_tip_height =
-                  TaskWorkspace.minimumTipHeight model.Workspace model.Policy
-                  |> Result.defaultWith invalidOp
+                  if overrideScene then
+                      TaskWorkspace.minimumTipHeight model.Workspace model.Policy
+                      |> Result.toOption
+                      |> Option.flatten
+                  else
+                      TaskWorkspace.minimumTipHeight model.Workspace model.Policy
+                      |> Result.defaultWith invalidOp
                  tip_height_version = Axol.Motion.SurfacePolicy.Version
                  gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
                  gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId
@@ -400,13 +416,21 @@ module OperatorControls =
             model.Workspace.TipHeightEnabled
             && (match intent with
                 | SelectOperatorMode _ -> false
+                | MoveOperatorPose _
+                | PreviewOperatorPose _ when model.PosePanel.SceneChecks = OverridePoseScene -> false
                 | _ -> true)
             && not model.Workspace.TipHeightSupported
             ->
             fail
                 "Scene height clearance support requires the matching updated adapter. Reconnect before planning or starting."
                 model
-        | RequestOperator _ when (TaskWorkspace.minimumTipHeight model.Workspace model.Policy |> Result.isError) ->
+        | RequestOperator intent when
+            (TaskWorkspace.minimumTipHeight model.Workspace model.Policy |> Result.isError)
+            && (match intent with
+                | MoveOperatorPose _
+                | PreviewOperatorPose _ when model.PosePanel.SceneChecks = OverridePoseScene -> false
+                | _ -> true)
+            ->
             fail "Enter a valid tabletop estimate in Setup." model
         | RequestOperator _ when model.Session.Stage = Ready && model.Arms.Telemetry.IsNone ->
             let reason =
@@ -415,6 +439,11 @@ module OperatorControls =
                 | _ -> "Waiting for the arm connection. Reconnect if arm feedback does not return."
 
             lostArmConnection reason model
+        | RequestOperator(MoveOperatorPose _ | PreviewOperatorPose _) when
+            model.PosePanel.SceneChecks = OverridePoseScene
+            && not model.Operator.SceneOverrideSupported
+            ->
+            fail "Reconnect the matching adapter for the Set pose scene override." model
         | RequestOperator(MoveOperatorPose Axol.Motion.TableReadySplayed | PreviewOperatorPose Axol.Motion.TableReadySplayed) when
             not model.Operator.SplayedTableReadySupported
             ->
@@ -423,12 +452,14 @@ module OperatorControls =
             Axol.Motion.DefaultPose.isTable target
             && not model.Simulation
             && not model.Operator.DepthSupported
+            && model.PosePanel.SceneChecks <> OverridePoseScene
             ->
             fail "Reconnect the matching adapter for depth-aware Table ready." model
         | RequestOperator(MoveOperatorPose target | PreviewOperatorPose target) when
             Axol.Motion.DefaultPose.isTable target
             && model.Workspace.TipHeightEnabled
             && not model.Operator.RetractionSupported
+            && model.PosePanel.SceneChecks <> OverridePoseScene
             ->
             fail "Reconnect the matching adapter for lift-first Table ready movement." model
         | RequestOperator(PreviewElbowSplay | MoveReviewedElbowSplay _) when
@@ -563,8 +594,11 @@ module OperatorControls =
                            elif mode = ArmsMode then "arms"
                            else "wheels")
                          minimum_tip_height =
-                          TaskWorkspace.minimumTipHeight model.Workspace model.Policy
-                          |> Result.defaultWith invalidOp
+                          match intent with
+                          | MoveOperatorPose _ when model.PosePanel.SceneChecks = OverridePoseScene -> None
+                          | _ ->
+                              TaskWorkspace.minimumTipHeight model.Workspace model.Policy
+                              |> Result.defaultWith invalidOp
                          tip_height_version = Axol.Motion.SurfacePolicy.Version
                          gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
                          gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId
@@ -943,11 +977,17 @@ module OperatorControls =
 
         | SessionChanged session, _ when session.Stage <> Ready ->
             { model with
-                Operator = OperatorStateDefaults.empty },
+                Operator = OperatorStateDefaults.empty
+                PosePanel =
+                    { model.PosePanel with
+                        SceneChecks = CheckPoseScene } },
             []
         | (Disconnect | SelectRobotMode _ | ControlStopObserved WindowClosing), _ ->
             { model with
-                Operator = OperatorStateDefaults.empty },
+                Operator = OperatorStateDefaults.empty
+                PosePanel =
+                    { model.PosePanel with
+                        SceneChecks = CheckPoseScene } },
             []
         | (Stop | Work FreezeRobot | ControlStopObserved KeyboardStop), _ ->
             { model with

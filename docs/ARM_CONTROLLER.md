@@ -227,8 +227,10 @@ upstream reference.
 ## Arm-channel acknowledgement timeouts
 
 Stationary arm commands/status have a bounded 3 s acknowledgement deadline to
-tolerate SDK startup and planning-related delays. Start, movement pulses, and
-every command while the latest status is Moving retain the 750 ms deadline.
+tolerate SDK startup and planning-related delays. Read-only status and task-status
+pulses retain that 3 s reply wait during movement as well. Start, legacy movement
+pulses and other moving-phase commands retain the negotiated acknowledgement
+deadline (750 ms with the default 500 ms remote budget).
 Remote arm movement authority has a configured input-to-robot budget (default 500 ms), renewed on a
 separate authenticated channel; SDK watchdogs, telemetry limits and explicit
 Start requirements are unchanged. No timeout retries a command or
@@ -244,9 +246,11 @@ During movement these events still Stop; explicit Stop or Space also cancels
 planning. These
 Stop events do not themselves request a transport disconnect.
 
-Regression checks cover a 1 s stationary reply delay, a stationary delay beyond
-3 s, and the unchanged 750 ms deadline during movement. These use a fake server
-and never enable hardware.
+Regression checks cover 1.1 s status/task-pulse replies during movement, replies
+beyond 3 s, ongoing independent heartbeat delivery, and the unchanged 750 ms
+deadline for motion commands. Separate simulated-robot tests verify that stale
+input still stops movement and fresh input cannot restart it. These tests never
+enable hardware.
 
 
 ## Historical implementation and commissioning notes
@@ -431,10 +435,16 @@ continues to serialize commands and acknowledgements; `/authority` uses its own
 authenticated socket on the same forwarded port and cannot claim motor ownership.
 Its 20 ms sender and reply reader run independently. A slow Start acknowledgement,
 preview reply, or clock acknowledgement does not gate heartbeat delivery.
-Read-only arm status requests use a bounded 3-second reply wait in every phase,
+Read-only arm status requests and `task_pulse` use a bounded 3-second reply wait in every phase,
 so a delayed status packet does not tear down the independent authority channel.
 This wait never renews authority: input expiry and faults still stop the robot.
-Move/Start command reply deadlines retain their negotiated allowance.
+Move/Start command reply deadlines retain their negotiated allowance. Under the
+required independent-authority protocol, `task_pulse` only checks the current
+run/lease and retrieves feedback; it cannot renew movement authority. This fixes
+the task-only 750 ms disconnect seen after a successful continuous trajectory
+start. Replies taking at least 500 ms are logged at Warning level, without wire
+payloads, so delayed command traffic remains visible at normal logging verbosity.
+A reply exceeding 3 seconds still closes the arm channel without retry/rearming.
 
 Each explicit Start creates a unique authority ID bound to that request's motion
 epoch and arm-session generation. Ordinary plans, preparation raise/unfold,
@@ -486,3 +496,27 @@ publisher uses the same budget for ongoing UI snapshot age, grants and network
 sends. These consume one shared interval from input capture; repeated heartbeats
 cannot restart it. New Start still requires a 100 ms focused capture. Robot
 feedback, servo timing, tracking, collision and contact limits do not change.
+
+
+### Simple Set pose scene override
+
+Set pose has one **Override table/depth checks** checkbox shared by **VR ready**
+and **Table ready** (including **Splay elbows**). Preview remains optional and
+motor-free. Move parks the base, holds the measured joints without initializing
+jaws, plans a fresh route, and executes that route under the explicit Move intent.
+The separate stereo review/approval and elbow recovery controls are removed from
+this panel.
+
+The unchecked default retains normal scene validation. Checked, the exception
+omits estimated table footprint, height-floor and depth obstacles for that pose
+only. It does not change task settings. Override uses the stored ready-pose destination, including the splayed variant,
+without requiring a height-dependent calibration; it does not certify clearance. Both planner and adapter bind
+`set_pose_scene_override_v1` into the accepted plan and preview. Unsupported
+adapters reject it. The checkbox clears on disconnect and cannot change during
+planning or movement; changing it discards the old preview.
+
+Joint limits, self-collision and trajectory validation, speed/acceleration limits,
+SDK contact checks, two-degree tracking, local feedback/watchdogs, remote movement
+authority, stationary-base interlocks and Freeze remain active. This checkbox is
+not a tracking-only or unconditional movement mode. No scene override resumes a
+stopped plan or authorizes task execution.

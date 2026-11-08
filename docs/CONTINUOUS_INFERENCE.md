@@ -138,27 +138,33 @@ source was verified after reconnecting read-only. Reports:
 ## Cartesian table retargeting with elbows up
 
 When scene height clearance is enabled, explicitly started tasks use
-`cartesian_table_retarget_v2`. The operator-approved maximum upward hand
+`cartesian_table_retarget_v3`. The operator-approved maximum upward hand
 correction is 200 mm. The order is:
 
 1. Convert the unchanged native joint prediction to Cartesian hand poses.
 2. Raise each hand only by the smallest amount required for its complete SDK
    gripper/finger surfaces to clear the scene floor, plus a 2 mm numerical reserve.
    Preserve horizontal position within 1 mm and orientation within 1 degree.
-3. Hold those corrected hand targets fixed while solving the redundant arm joints
-   for elbow clearance. Search native robot joint branches, including elbow-plane
-   and wrist-roll alternatives; no human anatomy limits are added.
+3. Search redundant arm joints for elbow clearance at that hand height. If no
+   solution is found, search progressively higher hand targets up to the same
+   200 mm total lift. Try 10 mm increments and refine the first successful
+   interval to 2 mm where time permits. Prefer the smallest validated lift;
+   horizontal targets, orientation and jaw ordering remain constrained.
+   Search native robot joint branches, including elbow-plane and wrist-roll
+   alternatives; no human anatomy limits are added.
 4. Retime and check the entire route, handoff and stopping reserve independently
    on the app and robot before accepting execution.
 
 The floor is still the operator's tabletop estimate + 10 mm. The 2 mm numerical
 reserve replaces the previous retargeter's extra 8 mm settling target; it does
 not change the configured floor, the local measured/next-target guards, tracking
-limits, or authority budget. Raising the hands farther just to simplify elbow IK
-is not permitted. Safe native predictions remain unchanged, including jaw order.
-The independent Python verifier reconstructs the minimum Cartesian correction;
-it does no IK search and rejects arbitrary additional lifting or incompatible
-policy versions.
+limits, or authority budget. Safe native predictions remain unchanged, including
+jaw order. The independent Python verifier checks each declared hand lift against
+the minimum finger correction, the 200 mm cap, horizontal/orientation bounds,
+elbow height and jaw order. It does no IK or optimality search; minimality is the
+bounded planner's preference, not an independent proof of a global optimum.
+Missing, incompatible or altered repair metadata fails closed. Matching v3 app
+and adapter builds are required.
 
 If only an ordered prefix passes, execute that validated prefix and use fresh
 observations. A partial Cartesian approach blends the current measured (or
@@ -166,8 +172,11 @@ acknowledged handoff) pose toward the first prediction, then projects that actua
 partial target above the floor. It no longer rejects a short approach because an
 unexecuted full endpoint needs too much lift. Such partial approaches retain the
 committed jaws. The first infeasible target is never skipped. Retargeting remains
-bounded to four seconds outside UI and servo loops; completed prefixes are retained
-when that budget is reached. `surface_repair.limited_by` records the limiting
+bounded to four seconds outside UI and servo loops; the first full target gets
+at most 1.8 seconds, retaining time for all five partial approaches. Each arm and
+hand-height candidate has a bounded share, checked inside elbow improvement.
+Completed prefixes are retained when the budget is reached. Repeated identical
+rows reuse their already validated corrected endpoint. `surface_repair.limited_by` records the limiting
 stage. Unreachable hand targets and failed elbow posture searches have distinct
 failure messages. Requests without this policy retain their original 30 mm repair.
 
@@ -193,3 +202,188 @@ The installed Jetson SDK also accepted the follow-up replay in an isolated,
 motor-free audit: 11.51 s cold validation and 0.267–0.268 s for three warm repeats.
 Model construction took 5.20 s. These are checker timings, separate from the
 approximately 0.8 s desktop replay and 8.6 s planned movement.
+
+## Coordinated retargeting and continuation delivery reserve (November 7)
+
+A retained action (row 16, replayed as a held target) needed 62 mm right-hand lift for finger clearance, but the
+fixed-height elbow search failed. Joint height/posture search finds a right-hand
+lift of approximately 106 mm with the same horizontal target and orientation;
+the full 7.5-second stopping route passes the independent checker. The left
+hand uses its original approximately 189 mm minimum. This replay uses the
+retained model prediction fixture, not an assertion that physical manipulation
+has completed. Fixture: tests/Axol.Motion.Tests/coordinated-retarget-request.json.
+
+Desktop observation budgets now include delivery_reserve_seconds, bounded
+to 0–3 seconds (missing means the legacy zero reserve). The adapter requests at
+least 0.75 seconds, adapting from the measured validation-worker duration.
+Actual observation age is no longer inflated by the previous entire desktop
+planning duration; F# accounts for its own elapsed planning time. The continuous
+planner subtracts the delivery reserve and rechecks the remaining window after
+geometry validation, rebuilding and validating a shorter stopped trajectory
+when necessary. Retries are bounded. Late arrivals, missed parent handoffs,
+expired authority and changed bindings still reject and hold.
+
+The observation lifetime remains 30 seconds with its existing 1-second reserve.
+The remote motion authority and all local feedback/tracking/watchdog limits are
+unchanged. The received-prediction trace now reports actual receipt-time image
+age instead of repeating the age recorded before desktop planning.
+
+The installed Jetson SDK accepted that replay in an isolated process with no motor drivers: 9.68 seconds cold and 0.224–0.225 seconds warm; model construction took 4.57 seconds. These are validation measurements, not movement trials.
+
+Verification: all 463 F# tests passed. The full Python run passed 432 tests with
+2 environment-dependent skips; the final deadline-fitting refinement then
+passed all 92 motion tests and 30 affected Python timing/continuity/retargeting
+tests, including the new long-prediction stopping-window regression. Fantomas,
+the benchmark consumer, the Debug build and embedded/deployed source hashes
+passed. The matching builds reconnected read-only; a fresh cup-task Preview
+showed the corrected elbows-up route alongside the original prediction, with
+all three displayed camera tiles live. No physical movement was commanded.
+
+
+## Full task-path execution clearance reserve (November 7)
+
+Starting at Table ready does not constrain subsequent model targets. A retained
+run stopped at a reported left-finger height of 0.5799 m against the 0.5800 m
+live minimum. Its post-stop measured joints independently reconstruct to
+0.57923 m. The exact moving target at the instant of that stop was not retained;
+this evidence does not distinguish tracking deviation from a near-limit target.
+
+`cartesian_table_retarget_v4` retains 5 mm above the live scene height guard over
+the complete task path, including smoothing, continuous joins and the stopping
+prefix. Retargeted endpoints seek 7 mm (5 mm path reserve plus 2 mm numerical
+room). At a 0.570 m tabletop estimate, the live minimum remains 0.580 m, the
+planned path minimum is 0.585 m, and corrected targets seek 0.587 m. This is an
+internal task planning reserve, not another operator setting or a guarantee
+against every tracking error. Table ready and other exact pose targets retain
+their existing semantics.
+
+The robot independently checks the whole path and matching version/reserve
+metadata. A task start or future handoff below the reserve is rejected before
+movement; the current pose must be raised with the explicit Set pose workflow.
+The planner may return an independently validated partial approach when a full
+Cartesian correction cannot be found inside its existing four-second search
+budget. No path may relax the live guard or exceed the approved 200 mm lift cap.
+Raw predictions and jaw ordering remain unchanged.
+
+The prior follow-up and coordinated captures begin at a 0.58153 m left-finger
+surface: they pass the old nominal floor but intentionally fail the new reserve.
+Regression tests preserve those original captures for rejection, and replay the
+same predictions from a separately recorded higher start to test acceptance.
+A captured post-stop joint discrepancy applied to the new path also passes the
+unchanged live guard; larger errors can still stop movement. New failure traces
+retain pre-stop measured and commanded joints, per-part heights and feedback
+age. The default desktop log records both lowest heights and part names.
+
+The retained replay produced a 12-second stopped partial approach with a
+minimum sampled surface height of 0.587238 m; the adaptive between-sample
+checker also passed its 0.585 m planning minimum. Desktop planning took 2.82 s.
+The installed Jetson SDK independently accepted that same route in a motor-free
+process: 4.54 s model construction, 9.67 s cold validation and 0.304–0.305 s for
+three warm repeats. These are offline checks, not a completed manipulation trial.
+
+Verification: 472 F# tests passed; the full Python suite ran 440 tests with
+438 passing and two environment-dependent skips. The final stop-before-logging
+refinement also passed its simulated regression. Fantomas, the benchmark
+consumer build, the Debug build and embedded-source checks passed.
+
+Rollout: matching embedded and deployed adapter hashes were verified with
+cartesian_table_retarget_v4. The app reconnected read-only with all three
+displayed camera tiles live. Ordinary Table ready still places the left elbow
+below this scene's global minimum (0.4965 m); Splay elbows was selected for
+read-only recovery review. A fresh stereo scan blocked the normal preview near
+the left gripper. The existing optional override review generated an 18-second
+splayed route with 113 marked intersecting cells and its existing 2 mm travel
+margin; no override was approved, hold was not enabled and no movement was
+commanded. The recovery therefore remains operator-controlled and has not been
+physically commissioned. Splayed destination selection still uses the normal
+scene minimum plus its existing 8 mm settling reserve.
+
+
+## Clear approaches near the planning reserve (November 7 follow-up)
+
+The subsequent run accepted several roughly two-second stopping prefixes, then
+rejected the next route because its right elbow crossed the 0.585 m planning
+minimum. The measured holding posture was still clear: left finger 0.585699 m,
+right elbow 0.585951 m. This was a route problem, not evidence that Table ready
+had failed or that the live 0.580 m guard should be lowered.
+
+Task IK now considers the approach while choosing elbow redundancy. It first
+reaches endpoint clearance, then improves the minimum approach clearance while
+restoring the same wrist target after each bounded numerical step. A 16-point
+screen guides the search; it is not an acceptance check. Every selected branch
+also passes the adaptive between-sample surface checker, and the final retimed
+trajectory still passes the complete F# and independent robot validation.
+Clear raw endpoints also need a clear approach before being left unchanged.
+
+When the initial pose has less than the endpoint's 7 mm reserve, a failed full
+target search prioritizes a small Cartesian approach rather than consuming the
+remaining budget on distant alternatives. The 200 mm hand-lift bound, horizontal
+and orientation tolerances, jaw ordering, four-second search budget, live guard,
+and authority deadlines remain unchanged. The operator controls are unchanged. The finer approach protocol is described
+below. An infeasible or timed-out search still holds.
+
+The regression fixture `near-reserve-task-request.json` combines the measured
+holding posture with an existing retained prediction; it is not the exact lost
+request from the last failed run. The earlier planner returned a 3.79-second
+boundary prefix for that replay. The revised search produced a 12-second clear
+approach, and four successive offline chunks passed. Regression tests include
+successive starts, complete path reserve, independent adapter acceptance, and
+zero velocity/acceleration at each stopped endpoint. Clearance errors now show
+six decimal places and the deficit in millimetres, without incorrectly telling
+an operator with a clear starting posture to return to Table ready.
+
+
+Follow-up validation: 474 F# tests passed; Python ran 441 tests with 439 passing
+and two environment-dependent skips. Fantomas, the benchmark consumer and Debug
+builds passed. The installed Jetson SDK accepted the new first replay route in
+an isolated process without motor drivers (5.29 s model construction, 12.17 s
+cold validation, 0.855-0.863 s on three warm repeats). The numerical F# tests run
+serially so simultaneous test searches do not consume one another's wall-clock
+budgets; production search deadlines are unchanged.
+
+
+### Exact live prediction and finer approaches
+
+The subsequent read-only Preview reproduced a second case: its raw step 0 put
+right_finger_2 at 0.4057 m, 174.3 mm below the 0.580 m live floor. The previous
+smallest partial Cartesian approach (6.25%) still required an elbow dip; a
+longer 20-second **offline-only** search did not fix it. Production search remains
+four seconds.
+
+`cartesian_table_retarget_v5` adds 3.125% and 1.5625% Cartesian approaches. Near
+the planning boundary, the search tries 3.125% first, with a bounded share of
+the existing search budget. This lets the elbow reposition before a larger
+reach. The robot independently verifies the exact allowed fractions, blended
+hand pose, lift bounds, held jaws, complete path and stopping derivatives.
+Older policy identifiers are rejected; no collision, clearance or tracking
+limit is relaxed, and zero-progress/pure-lift fractions remain invalid.
+
+`live-clearance-task-request.json` contains the exact input state and action
+values captured from that read-only Preview. Six successive offline chunks,
+starting each at the previous planned stop, passed. The first was 11.658 s;
+lowest sampled surfaces over the six were 0.585730, 0.586215, 0.585465,
+0.585568, 0.586820 and 0.587000 m. Every path also passed adaptive checks
+between samples. These are replays of one prediction, not proof of grasp
+success or a substitute for testing fresh predictions after physical motion.
+
+For reproducible diagnostics, successful inference keeps a rotating set of
+eight numeric-only records in `%LOCALAPPDATA%/Axol.Controller/diagnostics/predictions`.
+Each contains the record time (not the camera exposure time), 16 input values
+and the original 32 by 16 prediction.
+Records are at most 64 KiB, written off the UI thread, and contain no images,
+instructions or credentials. I/O failures do not fail inference.
+
+
+Final verification: 477 F# tests passed; the complete Python suite ran 442
+(440 passed, two environment-dependent skips). Fantomas, the benchmark consumer,
+Debug build and embedded-adapter source hashes passed. The Jetson independently
+accepted the exact fine-approach replay with no motor drivers: 5.21 s model load,
+12.14 s cold validation, 0.966 s on three warm repeats.
+
+The matching v5 app and adapter were deployed and source hashes verified. A fresh
+read-only task Preview used a different prediction (raw right_finger_2 0.4002 m)
+and generated a height-checked corrected route. The Windows preview displayed
+that route in blue, retained raw geometry and the table plane, and remained
+attached while scrubbing, with all three camera tiles live. Robot-side status
+confirmed `readonly`, `enabled: false`, no fault. No motor command or physical
+manipulation trial was performed; Start still plans from fresh measurements.

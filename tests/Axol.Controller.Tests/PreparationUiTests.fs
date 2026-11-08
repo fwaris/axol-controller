@@ -28,6 +28,7 @@ module PreparationUiTests =
                         RecoverySupported = true
                         ElbowSplaySupported = true
                         SplayedTableReadySupported = true
+                        SceneOverrideSupported = true
                         RetractionSupported = true
                         Stage = OperatorReady ArmsMode }
                 Workspace =
@@ -128,7 +129,15 @@ module PreparationUiTests =
                 Assert.False(splay.IsChecked.GetValueOrDefault())
                 Assert.Equal("Move to Table ready", string (button "MoveOperatorPose").Content)
                 Assert.DoesNotContain(window.GetVisualDescendants(), fun c -> c.Name = "SelectTableReadySplayed")
-                reachable "PreviewElbowSplay"
+
+                Assert.DoesNotContain(
+                    window.GetVisualDescendants(),
+                    fun c ->
+                        c.Name = "PreviewElbowSplay"
+                        || c.Name = "ElbowSplay"
+                        || c.Name = "ReviewStereoRoute"
+                )
+
                 reachable "EditPoseTable"
                 reachable "BackFromPoses"
                 reachable "FreezeRobot"
@@ -143,9 +152,19 @@ module PreparationUiTests =
                 Assert.Contains(Operator(RequestOperator(PreviewOperatorPose Axol.Motion.TableReady)), messages)
                 Assert.DoesNotContain(Operator(RequestOperator(MoveOperatorPose Axol.Motion.TableReady)), messages)
                 messages <- []
-                (button "PreviewElbowSplay").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                Assert.Contains(Operator(RequestOperator PreviewElbowSplay), messages)
-                Assert.DoesNotContain(window.GetVisualDescendants(), fun c -> c.Name = "MoveElbowSplay")
+
+                let sceneOverride =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? CheckBox as c when c.Name = "OverridePoseScene" -> Some c
+                        | _ -> None)
+
+                sceneOverride.BringIntoView()
+                Dispatcher.UIThread.RunJobs()
+                Assert.True(sceneOverride.IsEffectivelyVisible)
+                sceneOverride.IsChecked <- Nullable true
+                sceneOverride.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                Assert.Equal<Msg list>([ PoseControls(SetPoseSceneChecks OverridePoseScene) ], messages)
                 messages <- []
                 splay.IsChecked <- Nullable true
                 splay.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))

@@ -210,4 +210,21 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
         np.testing.assert_array_equal(before,self.backend.q)
         self.assertTrue(any(item['kind']=='planner_warmed' for item in self.c.tasks.trace))
 
+    async def test_desktop_budget_uses_actual_age_and_separate_validation_reserve(self):
+        run=await self.begin(desktop=True)
+        observed=await self.capture(run)
+        self.c.tasks.planning_latency=9.
+        self.c.tasks.validation_latency=.4
+        message=dict(latency_budget=2.,actions=[observed["state"]]*32)
+        now=self.c.clock()
+        age=now-observed["seen"]
+        request,parent=self.c.tasks.desktop_request(message,observed,age,now)
+        self.assertIsNone(parent)
+        budget=request["action"]["observation_budget"]
+        self.assertEqual(age,budget["age_seconds"])
+        self.assertAlmostEqual(.85,budget["delivery_reserve_seconds"])
+        self.c.tasks.validation_latency=10.
+        request,_=self.c.tasks.desktop_request(message,observed,age,now)
+        self.assertEqual(3.,request["action"]["observation_budget"]["delivery_reserve_seconds"])
+
 if __name__=='__main__':unittest.main()

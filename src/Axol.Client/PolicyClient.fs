@@ -11,6 +11,53 @@ open System.Threading
 open System.Threading.Tasks
 open System.Diagnostics
 
+/// Small, numeric-only replay records; never stores images, prompts or credentials.
+module PredictionDiagnostics =
+    let private gate = obj ()
+    let mutable private slot = 0
+
+    let save (directory: string) (state: float list) (actions: float list list) =
+        if
+            state.Length <> 16
+            || actions.Length <> 32
+            || actions |> List.exists (fun row -> row.Length <> 16)
+            || not (List.forall Double.IsFinite (state @ List.concat actions))
+        then
+            invalidArg "actions" "A finite native prediction is required for a diagnostic replay"
+
+        let bytes =
+            JsonSerializer.SerializeToUtf8Bytes
+                {| version = 1
+                   captured_at = DateTimeOffset.UtcNow
+                   state = state
+                   actions = actions |}
+
+        if bytes.Length > 65536 then
+            invalidArg "actions" "Prediction diagnostic exceeds its size bound"
+
+        lock gate (fun () ->
+            Directory.CreateDirectory directory |> ignore
+            slot <- (slot + 1) % 8
+            let target = Path.Combine(directory, $"prediction-{slot}.json")
+            let temporary = target + ".tmp"
+            File.WriteAllBytes(temporary, bytes)
+            File.Move(temporary, target, true))
+
+    let record state actions =
+        try
+            let directory =
+                Path.Combine(
+                    Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData,
+                    "Axol.Controller",
+                    "diagnostics",
+                    "predictions"
+                )
+
+            save directory state actions
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
+
 module PolicyClient =
     let private receive (socket: ClientWebSocket) token =
         task {
@@ -152,6 +199,7 @@ module PolicyClient =
                 use handler = new HttpClientHandler(AllowAutoRedirect = false, UseProxy = false)
                 use http = new HttpClient(handler)
                 let! actions = PolicyVllm.predictWithClient http endpoint state prepared budget.Token
+                do! Task.Run(fun () -> PredictionDiagnostics.record state actions)
                 return Ok(state, actions)
             with error ->
                 return Error error.Message

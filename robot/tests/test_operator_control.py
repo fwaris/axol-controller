@@ -684,7 +684,10 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         from test_tip_height import binding
         from tip_height import check_path, height_floor
 
-        goal = default_pose_target('preparation_default_table_splayed')
+        # Preserve the low measured posture that made the 8 mm margin review necessary.
+        history = json.loads((Path(__file__).resolve().parents[2] /
+            'tests/Axol.Motion.Tests/table-ready-asymmetric-starts.json').read_text(encoding='utf-8'))
+        goal = np.asarray(history[self.backend.model.id]['splayed'])
         start = goal.copy()
         start[0] -= .01
         self.backend.q = start.copy()
@@ -1246,6 +1249,56 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         self.c.state=replace(self.c.state,measured=tuple(plan['path'][index]),seen=self.now)
         self.assertEqual(index,self.c.preparation.path_index(plan))
         self.assertEqual(1,self.c.preparation.motion_stage)
+
+    async def test_scene_override_preview_never_opens_depth_or_enables_motors(self):
+        from pose_scene_override import POLICY
+        from tip_height import VERSION,MARGIN,GEOMETRY_ID
+        self.backend.simulation=False
+        self.backend.enable=AsyncMock()
+        self.c.planning_session.request=AsyncMock(return_value=dict(ok=False,error='Fixture joint collision'))
+        try:
+            for destination in ('vr_ready','table_ready','table_ready_splayed'):
+                with patch('pose_depth.record_pose',new_callable=AsyncMock) as capture:
+                    reply=await self.send('task_operator_preview',request_id=str(uuid.uuid4()),destination=destination,
+                        table_mode='measured',workspace=None,pose_depth_version=1,pose_depth_observation=True,
+                        pose_scene_override_policy=POLICY,minimum_tip_height=.58,tip_height_version=VERSION,
+                        gripper_surface_margin=MARGIN,gripper_surface_geometry=GEOMETRY_ID)
+                    self.assertTrue(reply['ok'],reply['error'])
+                    await self.c.operation
+                    capture.assert_not_awaited()
+                    self.backend.enable.assert_not_awaited()
+                    action=self.c.planning_session.request.await_args.args[0]['action']
+                    self.assertEqual(POLICY,action['pose_scene_override_policy'])
+                    self.assertIsNone(action.get('minimum_tip_height'))
+                    self.assertNotIn('table_ready_goal_height',action)
+                    self.assertNotIn('workspace',action)
+                    self.assertEqual('failed',self.c.policy_delivery['stage'])
+                    self.assertIn('Fixture joint collision',self.c.policy_delivery['reason'])
+                    self.assertIsNone(self.c.state.plan)
+        finally:self.backend.simulation=True
+
+    async def test_scene_override_move_keeps_tracking_stop_without_review(self):
+        from pose_scene_override import POLICY
+        from preparation_geometry import default_pose_target
+        from tip_height import VERSION,MARGIN,GEOMETRY_ID
+        self.backend.q=default_pose_target('preparation_default_table')
+        await self.c.read_state()
+        token=await self.prepare('arms')
+        original_grippers=self.backend.grippers.copy()
+        reply=await self.send('task_operator_pose',operator_token=token,request_id=str(uuid.uuid4()),
+            destination='vr_ready',table_mode='measured',workspace=None,pose_scene_override_policy=POLICY,
+            minimum_tip_height=.9,tip_height_version=VERSION,gripper_surface_margin=MARGIN,gripper_surface_geometry=GEOMETRY_ID)
+        self.assertTrue(reply['ok'],reply['error'])
+        await self.c.operation
+        self.assertEqual('moving',self.c.state.phase,self.c.policy_delivery)
+        self.assertFalse(self.c.policy_initialized)
+        self.assertEqual(6.,self.c.state.plan['rest_contact_threshold'])
+        self.backend.q[0]+=.04
+        await self.tick()
+        self.assertEqual('holding',self.c.state.phase)
+        self.assertIn('tracking error',self.c.state.reason)
+        np.testing.assert_array_equal(original_grippers,self.backend.grippers)
+
 
 if __name__=='__main__':unittest.main()
 

@@ -707,3 +707,144 @@ module TablePlaneTests =
 
         let measured = TablePlane.corners (Some 0.57) (Some table)
         Assert.Equal<float list>([ 0.12; -0.4; 0.62 ], measured.Head)
+
+    [<Fact>]
+    let ``scene checkbox grants no authority clears previews and resets on disconnect`` () =
+        let initial = TaskFixtures.ready ReviewInference
+
+        let model =
+            { initial with
+                Operator =
+                    { initial.Operator with
+                        PreviewDestination = Some Axol.Motion.TableReady } }
+
+        let changed, effects =
+            ControllerState.update (PoseControls(SetPoseSceneChecks OverridePoseScene)) model
+
+        Assert.Empty effects
+        Assert.Equal(OverridePoseScene, changed.PosePanel.SceneChecks)
+        Assert.Equal(model.Arms, changed.Arms)
+        Assert.Equal(model.Workspace.TipHeightEnabled, changed.Workspace.TipHeightEnabled)
+        Assert.True changed.Operator.PreviewDestination.IsNone
+
+        let busy =
+            { model with
+                Operator =
+                    { model.Operator with
+                        Request = Some(Guid.NewGuid()) } }
+
+        let locked, effects =
+            ControllerState.update (PoseControls(SetPoseSceneChecks OverridePoseScene)) busy
+
+        Assert.Empty effects
+        Assert.Equal(CheckPoseScene, locked.PosePanel.SceneChecks)
+        let disconnected, _ = OperatorControls.synchronize Disconnect changed
+        Assert.Equal(CheckPoseScene, disconnected.PosePanel.SceneChecks)
+
+    [<Fact>]
+    let ``scene override previews both poses without preparing motors or requiring scene support`` () =
+        let initial = TaskFixtures.ready ReviewInference
+
+        let model =
+            { initial with
+                Operator =
+                    { initial.Operator with
+                        Supported = true
+                        SceneOverrideSupported = true
+                        SplayedTableReadySupported = true
+                        DepthSupported = false
+                        RetractionSupported = false }
+                PosePanel =
+                    { initial.PosePanel with
+                        SceneChecks = OverridePoseScene }
+                Workspace =
+                    { initial.Workspace with
+                        TipHeightEnabled = true
+                        TipHeightSupported = false
+                        TableMode = MeasuredTable }
+                Policy =
+                    { initial.Policy with
+                        TableHeight = ""
+                        TableFootprint = "" } }
+
+        for target in [ Axol.Motion.VrReady; Axol.Motion.TableReady; Axol.Motion.TableReadySplayed ] do
+            let preview, effects =
+                OperatorControls.update (RequestOperator(PreviewOperatorPose target)) model
+
+            Assert.Equal(model.Arms, preview.Arms)
+
+            match Assert.Single effects with
+            | SendTaskCommand(_, "task_operator_preview", raw) ->
+                use doc = System.Text.Json.JsonDocument.Parse raw
+                let root = doc.RootElement
+
+                Assert.Equal(
+                    Axol.Motion.PoseSceneOverride.policy,
+                    root.GetProperty("pose_scene_override_policy").GetString()
+                )
+
+                Assert.Equal(0, root.GetProperty("pose_depth_version").GetInt32())
+                Assert.False(root.GetProperty("pose_depth_observation").GetBoolean())
+            | other -> failwithf "Unexpected motor command %A" other
+
+        let _, blocked =
+            OperatorControls.update
+                (RequestOperator(PreviewOperatorPose Axol.Motion.TableReady))
+                { model with
+                    Operator =
+                        { model.Operator with
+                            SceneOverrideSupported = false } }
+
+        Assert.Empty blocked
+
+    [<Fact>]
+    let ``override Move still parks and holds without initializing grippers`` () =
+        let initial = TaskFixtures.ready ReviewInference
+
+        let model =
+            { initial with
+                Operator =
+                    { initial.Operator with
+                        Supported = true
+                        SceneOverrideSupported = true }
+                PosePanel =
+                    { initial.PosePanel with
+                        SceneChecks = OverridePoseScene }
+                Policy = { initial.Policy with TableHeight = "" }
+                Workspace =
+                    { initial.Workspace with
+                        TipHeightEnabled = true } }
+
+        let parking, effects =
+            OperatorControls.update (RequestOperator(MoveOperatorPose Axol.Motion.TableReady)) model
+
+        let token = parking.Operator.Token.Value
+        Assert.Contains(ParkForOperator token, effects)
+
+        let preparing, effects =
+            OperatorControls.update (OperatorParked(token, Ok initial.Runtime.Robot.Value)) parking
+
+        match Assert.Single effects with
+        | SendTaskCommand(_, "task_operator_prepare", raw) ->
+            use doc = System.Text.Json.JsonDocument.Parse raw
+            Assert.False(doc.RootElement.GetProperty("initialize_grippers").GetBoolean())
+        | other -> failwithf "Unexpected %A" other
+
+        let ready =
+            System.Text.Json.JsonSerializer.Serialize
+                {| stage = "ready"
+                   mode = "arms"
+                   token = token
+                   grippers_initialized = false |}
+
+        let _, effects = OperatorControls.update (OperatorWire ready) preparing
+
+        match Assert.Single effects with
+        | SendTaskCommand(_, "task_operator_pose", raw) ->
+            use doc = System.Text.Json.JsonDocument.Parse raw
+
+            Assert.Equal(
+                Axol.Motion.PoseSceneOverride.policy,
+                doc.RootElement.GetProperty("pose_scene_override_policy").GetString()
+            )
+        | other -> failwithf "Unexpected %A" other

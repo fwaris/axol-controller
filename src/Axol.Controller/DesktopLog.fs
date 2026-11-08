@@ -229,6 +229,8 @@ module DesktopDiagnostics =
               "observation_age_ms"
               "age_ms"
               "elapsed_s"
+              "measured_height_m"
+              "target_height_m"
               "measured_deg"
               "target_deg"
               "error_deg"
@@ -258,7 +260,7 @@ module DesktopDiagnostics =
                 | _ -> None)
 
         let stageFields =
-            [ "stage"; "outcome"; "joint" ]
+            [ "stage"; "outcome"; "joint"; "measured_part"; "target_part" ]
             |> List.choose (fun key -> name key root |> Option.map (fun v -> key, box v))
 
         let timingFields =

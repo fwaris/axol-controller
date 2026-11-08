@@ -47,6 +47,7 @@
     <EmbeddedResource Include="../../robot/center_lift.py" LogicalName="Axol.Robot.center_lift.py" />
     <EmbeddedResource Include="../../robot/pose_obstacles.py" LogicalName="Axol.Robot.pose_obstacles.py" />
     <EmbeddedResource Include="../../robot/pose_depth.py" LogicalName="Axol.Robot.pose_depth.py" />
+    <EmbeddedResource Include="../../robot/pose_scene_override.py" LogicalName="Axol.Robot.pose_scene_override.py" />
     <EmbeddedResource Include="../../robot/pose_retraction.py" LogicalName="Axol.Robot.pose_retraction.py" />
     <EmbeddedResource Include="../../robot/native_actions.py" LogicalName="Axol.Robot.native_actions.py" />
     <EmbeddedResource Include="../../robot/task_trajectory.py" LogicalName="Axol.Robot.task_trajectory.py" />

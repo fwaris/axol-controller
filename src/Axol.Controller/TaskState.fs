@@ -549,6 +549,11 @@ module TaskState =
                                     && (match value.TryGetProperty "splayed_table_ready_version" with
                                         | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
                                         | _ -> false)
+                                SceneOverrideSupported =
+                                    supported
+                                    && (match value.TryGetProperty "pose_scene_override_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
                                 ElbowSplaySupported =
                                     supported
                                     && (match value.TryGetProperty "elbow_splay_version" with

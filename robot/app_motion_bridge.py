@@ -105,6 +105,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     from preparation_kinematics import validate,validate_measurement_span,all_tips,check_sampled_cross_arm_path
     from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table,task_workspace,policy_target,policy_commands,projected_task_target,GRIPPER_TARGET_POLICY,TASK_EXECUTION_POLICY,JOINT_TARGET_POLICY,TASK_OBSERVATION_TIMEOUT,TASK_OBSERVATION_RESERVE
     action=request['action'];kind=action['kind']
+    from pose_scene_override import validate_plan
+    validate_plan(action,plan,context)
     if kind!='surface_recovery' and isinstance(plan,dict) and ('surface_recovery_policy' in plan or plan.get('preparation_profile')=='surface_recovery'):
         raise ValueError('Recovery metadata is forbidden on ordinary motion')
     if not isinstance(plan,dict) or plan.get('model_id')!=model.id:
@@ -145,6 +147,9 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     elif plan.get('pose_retraction') is not None:
         from pose_retraction import validate as validate_retraction
         validate_retraction(model,path,action,plan)
+    elif kind=='task_policy' and action.get('surface_retarget_policy') is not None and height_floor(action) is not None:
+        from task_surface_retarget import check_task_path
+        check_task_path(model,path,height_floor(action),action,plan)
     else:check_path(model, path, height_floor(action))
     if plan.get('rate')!=RATE or abs(float(plan.get('duration',-1))-(len(path)-1)/RATE)>1e-9:
         raise ValueError('App trajectory timing mismatch')
@@ -293,7 +298,10 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                     raise ValueError('Invalid observation execution budget')
                 if plan.get('observation_budget')!=budget:raise ValueError('Observation execution budget binding mismatch')
                 if budget['force_prefix'] and not continuous and 'task_prefix' not in plan:raise ValueError('Stopped prefix required after transport validation')
-                window=6. if 'task_prefix' in plan else min(24.,TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-age)
+                delivery=budget.get('delivery_reserve_seconds',0.)
+                if type(delivery) not in (int,float) or not math.isfinite(delivery) or not 0<=delivery<=3:
+                    raise ValueError('Invalid delivery and validation reserve')
+                window=6. if 'task_prefix' in plan else min(24.,TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-age-delivery)
                 if plan['duration']>window+1e-9:
                     raise ValueError('Trajectory exceeds the observation planning window')
             elif 'observation_budget' in plan:raise ValueError('Unexpected observation execution budget')

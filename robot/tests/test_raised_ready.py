@@ -20,6 +20,9 @@ from tip_height import check_path
 
 START = np.array([-0.4534989595413208,-0.7498239874839783,0.05844855308532715,2.2895348072052,0.30771708488464355,0.03287768363952637,-0.4012414216995239,0.7020003795623779,0.4530029296875,0.31308579444885254,-2.5292160511016846,0.06956982612609863,-0.2636704444885254,0.1654895544052124])
 
+# Keep the recorded right arm; mirror its start for the symmetric destination.
+START = np.r_[-START[7:],START[7:]]
+
 def sdk_fixture(folder):
     source = Path(__file__).resolve().parents[2] / "tests/Axol.Motion.Tests/sdk-0237-motion-profile.json"
     bundle = json.loads(source.read_text())
@@ -79,7 +82,7 @@ class RaisedReadyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"target changed"):
             validate(self.model,altered,self.action,self.plan)
         with self.assertRaisesRegex(ValueError,"both grippers"):
-            entry(self.model,START,binding(.580))
+            entry(self.model,START,binding(.620))
 
     def test_live_floor_latches_and_completion_requires_measured_clearance(self):
         plan = copy.deepcopy(self.plan)

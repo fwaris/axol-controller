@@ -30,6 +30,7 @@ module MotionPlanning =
             let input = document.RootElement
             let action = input.GetProperty "action"
             let kind = MotionJson.text (action.GetProperty "kind")
+            PoseSceneOverride.enabled action |> ignore
 
             let minimum =
                 MotionJson.optional "minimum_tip_height" action |> Option.map MotionJson.number

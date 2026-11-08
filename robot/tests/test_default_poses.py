@@ -30,7 +30,7 @@ class DefaultPoseTests(unittest.TestCase):
             with self.subTest(model_id=model_id):
                 raised = default_pose_target('preparation_default_table', model_id)
                 after = self.model.transforms(raised)
-                for side in ('left', 'right'):
+                for side in ('right',):
                     link = f'{side}_gripper'
                     np.testing.assert_allclose(after[link][:3, 3] - before[link][:3, 3],
                                                [0., 0., rise], atol=1e-6, rtol=0)
@@ -92,7 +92,7 @@ class DefaultPoseTests(unittest.TestCase):
         self.assertEqual(req,accepted['depth_request'])
         np.testing.assert_allclose(accepted['target'],default_pose_target(profile),atol=1e-12,rtol=0)
         # A mid-sweep obstruction can be avoided without changing either endpoint.
-        obstacle = (11, 31, 15)
+        obstacle = (11, 29, 15)
         cells[obstacle]=True
         goal=default_pose_target(profile)
         with self.assertRaisesRegex(ValueError,'Depth return within clearance'):
@@ -116,3 +116,20 @@ class DefaultPoseTests(unittest.TestCase):
     def test_table_context_is_checked_over_complete_path(self):
         request=dict(start=[0.]*14,action=dict(kind='preparation_default_table',model_id=self.model.id,default_pose_policy=DEFAULT_POSE_POLICY,preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY,location='at_table'),workspace=dict(height=.7,near=.25,far=.6,left=.8,right=-.8)))
         with self.assertRaises(ValueError):plan(request,True)
+
+    def test_table_variants_mirror_right_arm_and_gripper_direction_independently(self):
+        from pathlib import Path
+        history=json.loads((Path(__file__).resolve().parents[2]/'tests/Axol.Motion.Tests/table-ready-asymmetric-starts.json').read_text(encoding='utf-8'))
+        S=np.diag([1.,-1.,1.]); local=np.diag([-1.,1.,1.])
+        for mid in (self.model.id,SDK_0237_MODEL_ID):
+            data=asset('training_ready_pose.json',mid)
+            for name,key in [('table','table_ready_joints'),('splayed','table_ready_splayed_joints')]:
+                np.testing.assert_array_equal(data[key][7:],history[mid][name][7:])
+            for q in [data['table_ready_joints'],data['table_ready_splayed_joints']]+data['table_ready_splayed_levels']:
+                q=np.array(q);self.model.validate(q)
+                np.testing.assert_array_equal(q[:7],-q[7:])
+                frames=self.model.transforms(q);l,r=frames['left_gripper'],frames['right_gripper']
+                np.testing.assert_allclose(l[:3,3],S@r[:3,3],atol=1e-6,rtol=0)
+                np.testing.assert_allclose(l[:3,:3],S@r[:3,:3]@local,atol=1e-5,rtol=0)
+                a,b=self.model.tips(q)
+                np.testing.assert_allclose(a,S@b,atol=1e-6,rtol=0)

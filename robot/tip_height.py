@@ -7,7 +7,7 @@ from preparation_geometry import asset
 
 VERSION = 3
 MARGIN = .010
-RETARGET_POLICY = "cartesian_table_retarget_v2"
+RETARGET_POLICY = "cartesian_table_retarget_v5"
 GEOMETRY_ID = 'b671d9f0ffdd49342019ab4b5882f5cf2cf6cbd7c923db82cfec72bd7ca72e01'
 
 

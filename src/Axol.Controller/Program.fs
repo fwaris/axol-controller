@@ -84,7 +84,9 @@ type MainWindow
             acknowledged =
                 fun sample ->
                     logs.Write(
-                        (if sample.Rejected then LogDebug else LogTrace),
+                        (if sample.RoundtripMilliseconds >= 500. then LogWarning
+                         elif sample.Rejected then LogDebug
+                         else LogTrace),
                         "arm.transport",
                         "acknowledged",
                         box sample

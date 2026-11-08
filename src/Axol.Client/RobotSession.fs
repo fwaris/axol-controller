@@ -365,6 +365,7 @@ type SshRobotSession
                       "surface_recovery.py"
                       "raised_ready.py"
                       "task_surface_retarget.py"
+                      "pose_scene_override.py"
                       "pose_retraction.py"
                       "pose_depth.py"
                       "center_lift.py"

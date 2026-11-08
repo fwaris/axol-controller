@@ -216,11 +216,13 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                                             CancellationTokenSource.CreateLinkedTokenSource job.Cancellation.Token
 
                                         // Stationary planning/status can be delayed by SDK startup.
-                                        // Status is read-only: a slow reply must not close a healthy independent authority channel.
+                                        // Status and task pulses cannot renew negotiated independent authority.
+                                        // A slow monitoring reply must not close its healthy authority channel.
                                         // Movement/Start replies retain their negotiated bounded allowance.
                                         let timeout =
                                             match state.Phase, command with
-                                            | _, ArmStatus -> TimeSpan.FromSeconds 3.0
+                                            | _, ArmStatus
+                                            | _, TaskCommand("task_pulse", _) -> TimeSpan.FromSeconds 3.0
                                             | MovingArms, _
                                             | _, ArmPulse -> job.Remote.AcknowledgementTimeout
                                             | _, command when ArmWire.starts command ->

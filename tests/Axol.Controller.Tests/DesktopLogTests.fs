@@ -110,12 +110,16 @@ module DesktopLogTests =
 
             record
                 arm
-                """{"kind":"task_motion_diagnostics","reason":"Upward recovery measured left_finger_1 is 0.5746 m; requires 0.5748 m; hold retained","diagnostics":[{"kind":"tip_height_violation","at":11.0,"reason":"Upward recovery measured left_finger_1 is 0.5746 m; requires 0.5748 m; hold retained"}]}"""
+                """{"kind":"task_motion_diagnostics","reason":"Upward recovery measured left_finger_1 is 0.5746 m; requires 0.5748 m; hold retained","diagnostics":[{"kind":"tip_height_violation","at":11.0,"measured_part":"left_finger_1","measured_height_m":0.5799,"target_part":"right_elbow","target_height_m":0.585,"reason":"Upward recovery measured left_finger_1 is 0.5746 m; requires 0.5748 m; hold retained"}]}"""
 
             log.CloseAsync().GetAwaiter().GetResult()
             let lines = File.ReadAllLines(Path.Combine(directory, "desktop.jsonl"))
             Assert.Equal(2, lines.Length)
             Assert.All(lines, fun line -> Assert.Contains("left_finger_1", line))
             use entry = JsonDocument.Parse lines[1]
+            Assert.Contains("measured_height_m", lines[1])
+            Assert.Contains("0.5799", lines[1])
+            Assert.Contains("target_height_m", lines[1])
+            Assert.Contains("right_elbow", lines[1])
             Assert.Equal("Error", entry.RootElement.GetProperty("entry").GetProperty("level").GetString())
             Assert.Equal("[details in Axol]", DesktopDiagnostics.robotReason "Upward recovery password=private"))

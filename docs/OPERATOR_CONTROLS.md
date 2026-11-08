@@ -20,7 +20,21 @@ Cold gripper initialization is explicit in **Initialize grippers & Start**;
 calibration can open the jaws. Switching modes or setting a pose never initializes
 grippers. Initialized SDK resources remain available across mode switches.
 
-**Set pose** has **Preview Table ready** and **Move to Table ready**, with an optional **Splay elbows** checkbox. The checkbox brings the elbows outward and higher while keeping the same wrist targets. With scene height enabled, Splay elbows chooses a calibrated posture that leaves 8 mm of settling reserve above the normal clearance floor. A one-use entry review still targets that normal floor. Preview plans and checks the full route from the measured posture. The stereo override applies to either posture and requires a fresh review after changing the checkbox. VR ready has its own Preview and Move buttons.
+**Set pose** has Preview and Move buttons for **Table ready** and **VR ready**,
+plus **Splay elbows** and a shared **Override table/depth checks** checkbox.
+Splay keeps approximately the same wrists while raising the elbows. With scene
+checks enabled, a valid height selects the corresponding calibrated destination.
+Override uses the stored splayed preset independently of the height setting.
+Preview is optional. Move plans afresh and automatically parks and prepares arm
+hold without initializing grippers.
+
+The override skips estimated table footprint, scene-height and depth obstacles
+for these pose moves only. Task settings remain unchanged. No separate recovery,
+scene review or approval step is required. The checkbox clears on disconnect;
+changing it discards the previous preview. Joint/self-collision checks, motion
+limits, contact, tracking, freshness, authority stops and Freeze remain active.
+See [scene override protocol](ARM_CONTROLLER.md#simple-set-pose-scene-override).
+
 Selection alone commands nothing. Before starting a returned pose plan, the adapter waits up to 100 ms for a sensor packet captured after planning and rechecks the session, authority, posture and environment. The execution watchdog starts when movement is committed. An immediate stop clears Planning and displays its reason even when the UI never sampled a Moving state. Local feedback must still be no older than 100 ms. When a pose fails, Copy diagnostics includes the feedback ages around a refresh attempt and the exact age at rejection. Both destinations and minimum-forward-clearance
 planning are unchanged. Advanced saved/joint/hand plans use the same selected
 environment model and a separate explicit Move action. **Fold arms** remains an
@@ -39,17 +53,6 @@ puts the lowest finger at 0.0031 m in robot coordinates. A global minimum of
 0.461 m excludes that destination. For a table beside the hands, the footprint
 models where the obstacle actually is. With both settings Off, Preview still
 checks robot geometry but cannot establish clearance to the table.
-
-**Set pose → Recovery for an elbow below the height limit** is a separate recovery for an elbow up to 15 mm
-below the scene floor, with both grippers above it. Park and enable arm hold,
-preview the route, and verify locally that the elbow is free of contact and
-that the outward sweep is clear. **Sweep clear · Move** authorizes only that
-preview. The receipt expires after 45 seconds or a change in robot posture,
-session, table settings or parked frame. The planner holds gripper poses and
-moves affected elbows outward and upward. The adapter independently validates
-the trajectory and checks live clearance, contact and tracking. Once the measured
-and commanded elbow heights both clear the floor by 1 mm, the ordinary floor
-applies for the rest of the move.
 
 ## Wheels
 
@@ -456,9 +459,11 @@ Use `scripts/Audit-HeadCameraPose.py --capture <archive.npz> --jelly-urdf <insta
 
 When the direct sweep is obstructed, the app also tries sideways shoulder detours for either or both arms, returning to the calibrated Table ready destination. It searches pose routes with the observed cells as obstacles. Both the planner and the robot check the swept arm and open-gripper envelopes with an additional 10 mm margin. The observation is bound to this request, stationary base frame and measured arm posture. Stereo override review refreshes the capture after route validation and marks the new observation’s exact conflicts. Move takes its own exposure. The archived image pair is diagnostic only and cannot be replayed to authorize movement. A missing or expired capture blocks Table ready. The map supplements the selected table footprint and gripper height settings.
 
-**Review stereo override route** appears after a stereo conflict on Table ready. It shows the actual candidate route and marks all intersecting occupied cells in red. The route must independently pass the other motion checks, including the selected table and gripper-surface settings. Inspect the camera views and scrub the four-second review. From read-only mode, **Enable arm hold & refresh review** binds a new review to the held posture. **Override marked cells & move once** starts that exact route. The review is single-use and the capture must still be within its 30-second lifetime. A change of arm session, posture, parked base frame or table settings requires another review. Ordinary Move continues to check stereo. A return overlapping the starting posture blocks the route before any detour can begin. Returns can include Axol itself. The nominal camera mount has not been verified to 10 mm at this location, so this map cannot certify tabletop clearance. VR ready Preview remains diagnostic and ordinary tasks do not request depth.
-
-A Table ready height rejection can offer **Review clearance override**. This reviews a one-use route with 2 mm of modeled clearance above the configured tabletop, including at the measured start. The approved route remains bound to the original tabletop estimate and parked frame. Any intersecting stereo cells are shown for the same explicit review. The measured footprint, SDK self-collision checks and joint tracking checks still apply. Subsequent requests use the normal 10 mm margin.
+The former multi-step stereo and reduced-margin override UI has been replaced
+by **Override table/depth checks** at the top of Set pose. Checked previews and
+moves do not request depth and do not require a playback or clearance receipt.
+Unchecked Table ready continues to use fresh depth and the configured scene
+checks described above. Legacy review messages remain supported for compatibility.
 
 ### Table ready: one lift-first move
 

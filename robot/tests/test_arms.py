@@ -300,6 +300,23 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("ready", self.controller.state.phase, self.controller.state.reason)
         return self.controller.state.plan["id"]
 
+    async def test_height_stop_records_pre_stop_target_and_measured_surface(self):
+        plan_id=await self.prepared()
+        self.assertTrue((await self.send('start',plan_id=plan_id,age_ms=0,can_move=True))['ok'])
+        measured=list(self.controller.state.measured)
+        with patch('arm_server.check_rows',side_effect=ValueError('Scene height clearance: left_finger_1 reaches 0.5799 m; requires 0.5800 m')):
+            await self.controller.tick()
+        self.assertEqual('holding',self.controller.state.phase)
+        self.assertTrue(self.backend.enabled)
+        self.assertIsNone(self.controller.state.plan)
+        event=next(item for item in self.controller.tasks.trace if item['kind']=='tip_height_violation')
+        self.assertEqual(plan_id,event['plan_id'])
+        self.assertEqual(measured,event['measured'])
+        self.assertEqual(14,len(event['target']))
+        self.assertEqual(8,len(event['measured_heights']))
+        self.assertEqual(min(event['measured_heights'].values()),event['measured_height_m'])
+        self.assertEqual(min(event['target_heights'].values()),event['target_height_m'])
+
     async def test_connect_reads_without_enabling_and_enable_holds(self):
         initial = self.backend.q.copy()
         self.assertFalse(self.backend.enabled)

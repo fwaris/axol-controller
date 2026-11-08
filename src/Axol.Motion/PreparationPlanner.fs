@@ -511,7 +511,8 @@ module PreparationPlanner =
                                     let trajectory =
                                         try
                                             schedule candidate.Points
-                                        with :? InvalidOperationException when destination = Some TableReadySplayed ->
+                                        with :? InvalidOperationException when
+                                            destination |> Option.exists DefaultPose.isTable ->
                                             // Keep the same joint-space path and add stops to fit the per-stage time bound.
                                             let subdivided =
                                                 candidate.Points.Head
@@ -843,7 +844,7 @@ module PreparationPlanner =
             let extras =
                 if destination.IsSome then
                     [ "default_pose_policy", MotionResult.value DefaultPose.policy ]
-                    @ (if destination = Some VrReady then
+                    @ (if destination = Some VrReady || PoseSceneOverride.enabled action then
                            let threshold = MotionJson.number (context.GetProperty "default_contact_threshold")
 
                            if threshold <= 0. then
@@ -853,6 +854,15 @@ module PreparationPlanner =
                        else
                            [])
                     @ extras
+                else
+                    extras
+
+            let extras =
+                if PoseSceneOverride.enabled action then
+                    preview["pose_scene_override_policy"] <- MotionResult.value PoseSceneOverride.policy
+
+                    ("pose_scene_override_policy", MotionResult.value PoseSceneOverride.policy)
+                    :: extras
                 else
                     extras
 

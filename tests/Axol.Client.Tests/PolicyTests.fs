@@ -332,3 +332,41 @@ module PolicyTests =
         let decoded = PolicyImages.prepareBgra "fixture" pixels CancellationToken.None
         Assert.Equal<byte>(original.Png.ToArray(), decoded.Png.ToArray())
         Assert.Equal(original.Prompt, decoded.Prompt)
+
+
+module PredictionDiagnosticsTests =
+    [<Fact>]
+    let ``Numeric replay records rotate without losing exact values`` () =
+        let folder =
+            System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(),
+                "Axol.Predictions",
+                System.Guid.NewGuid().ToString("N")
+            )
+
+        try
+            for i in 1..12 do
+                let state = List.replicate 16 (float i / 13.)
+                Axol.Client.PredictionDiagnostics.save folder state (List.replicate 32 state)
+
+            let files = System.IO.Directory.GetFiles(folder, "prediction-*.json")
+            Assert.Equal(8, files.Length)
+            Assert.Empty(System.IO.Directory.GetFiles(folder, "*.tmp"))
+
+            let values =
+                files
+                |> Array.map (fun path ->
+                    use doc = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllBytes path)
+                    Assert.Equal(32, doc.RootElement.GetProperty("actions").GetArrayLength())
+                    Assert.True(System.IO.FileInfo(path).Length <= 65536L)
+                    let state = doc.RootElement.GetProperty("state")
+                    state[0].GetDouble())
+
+            Assert.Contains(12. / 13., values)
+            Assert.DoesNotContain(1. / 13., values)
+
+            Assert.Throws<System.ArgumentException>(fun () -> Axol.Client.PredictionDiagnostics.save folder [] [])
+            |> ignore
+        finally
+            if System.IO.Directory.Exists folder then
+                System.IO.Directory.Delete(folder, true)

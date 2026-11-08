@@ -7,14 +7,19 @@ open MathNet.Numerics.LinearAlgebra
 
 /// Cartesian task retargeting; this module has no transport or movement authority.
 module TaskSurfaceRetarget =
-    let policy = "cartesian_table_retarget_v2"
+    let policy = "cartesian_table_retarget_v5"
     let maximumLift = 0.200
 
-    /// Numerical reserve is separate from the unchanged 10 mm scene margin.
-    let reserve = 0.002
+    /// Keep tracking room through the complete retimed path, not only its targets.
+    let pathReserve = 0.005
+
+    /// Another 2 mm lets IK/smoothing approach the retained path reserve.
+    /// Neither reserve changes the scene's 10 mm live guard or the 200 mm lift cap.
+    let reserve = pathReserve + 0.002
 
     type Repaired =
         { Rows: float list list
+          HandLifts: float list list
           AcceptedSteps: int
           ApproachScale: float option
           ApproachLifts: float list option
@@ -63,16 +68,39 @@ module TaskSurfaceRetarget =
 
     /// Advance along the wrist Jacobian's one-dimensional null space, restoring
     /// the wrist with the library solver after every bounded numerical step.
-    let private raiseElbow (model: MotionModel) side offset chain target desired seed (token: CancellationToken) =
+    let private raiseElbow
+        (model: MotionModel)
+        side
+        offset
+        chain
+        target
+        desired
+        routeMargin
+        seed
+        expired
+        (token: CancellationToken)
+        =
         let height arm =
             let q = List.replicate offset 0. @ arm @ List.replicate (7 - offset) 0.
             SurfaceClearance.elbowHeight model (MotionModel.frames model q) side
 
         let rec improve count angles =
             token.ThrowIfCancellationRequested()
-            let h = height angles
+            // Reach endpoint clearance before spending the remaining budget
+            // improving the approach while preserving the same wrist pose.
+            let endpointLow = height angles < desired
 
-            if h >= desired || count >= 80 then
+            let score arm =
+                let endpoint = height arm - desired
+
+                if endpointLow then
+                    endpoint
+                else
+                    min endpoint (routeMargin arm)
+
+            let merit = score angles
+
+            if (not endpointLow && merit >= -1e-9) || count >= 80 || expired () then
                 angles
             else
                 let pose = Geometry.forward chain angles
@@ -93,7 +121,7 @@ module TaskSurfaceRetarget =
                 let jacobian = Matrix<float>.Build.Dense(6, 7, fun row col -> columns[col][row])
                 let direction = jacobian.Svd(true).VT.Row(6).ToArray() |> Array.toList
                 let probe = List.map2 (fun q d -> q + 0.0001 * d) angles direction
-                let sign = if height probe > h then 1. else -1.
+                let sign = if score probe > merit then 1. else -1.
 
                 let next =
                     [ 0.10; 0.05; 0.02 ]
@@ -107,7 +135,7 @@ module TaskSurfaceRetarget =
                                 direction
 
                         match Solver.solveNear options 0.15 chain target proposed with
-                        | Solved solution when height solution.Angles > h + 0.000001 -> Some solution.Angles
+                        | Solved solution when score solution.Angles > merit + 0.000001 -> Some solution.Angles
                         | _ -> None)
 
                 match next with
@@ -127,6 +155,7 @@ module TaskSurfaceRetarget =
         | HandReach of side: string
         | ElbowPosture of side: string * bestHeight: float
         | Geometry of string
+        | SearchBudget of string
 
     let private describe floor =
         function
@@ -134,8 +163,9 @@ module TaskSurfaceRetarget =
             $"{side} hand needs {required * 1000.:F1} mm upward retargeting; maximum {maximumLift * 1000.:F0} mm"
         | HandReach side -> $"{side} corrected hand pose is unreachable within native joint limits"
         | ElbowPosture(side, best) ->
-            $"No {side} elbow configuration preserves the corrected hand target; best elbow surface {best:F4} m, target {floor + reserve:F4} m"
+            $"No clear {side} hand/elbow approach found within the bounded search; best endpoint elbow surface {best:F4} m, endpoint target {floor + reserve:F4} m"
         | Geometry reason -> reason
+        | SearchBudget reason -> "Cartesian search budget exhausted: " + reason
 
     let repair (model: MotionModel) (start: float list) (rows: float list list) (token: CancellationToken) : Repaired =
         let floor =
@@ -179,14 +209,18 @@ module TaskSurfaceRetarget =
                         Position = Geometry.add requested.Position (Geometry.v 0. 0. lift) }
                   Lift = lift })
 
-        // Then use the arm's redundancy to clear its elbow without moving that hand.
-        // Search native robot joint branches; no human-anatomy angle restrictions.
-        let solveSide current raw target =
+        // Search increasing hand heights and elbow redundancy together. A failed
+        // fixed wrist target cannot consume the time reserved for later heights.
+        let solveSide deadline current raw target =
             checkpoint ()
             let side, offset = target.Side, target.Offset
             let chain = if offset = 0 then model.Left else model.Right
             let high = current |> List.skip offset |> List.take 7
             let predicted = arms raw |> List.skip offset |> List.take 7
+            let expired () = began.Elapsed.TotalSeconds >= deadline
+            let mutable bestHeight = Double.NegativeInfinity
+            let mutable hitBudget = false
+            let mutable warm = high
 
             let perturb joint angle seed =
                 seed
@@ -194,8 +228,9 @@ module TaskSurfaceRetarget =
                     let limit = model.Limits[offset + i]
                     Math.Clamp((if i = joint then angle else q), limit.Lower, limit.Upper))
 
-            let seeds =
+            let seeds () =
                 seq {
+                    yield warm
                     yield high
                     yield predicted
 
@@ -208,65 +243,171 @@ module TaskSurfaceRetarget =
                             yield high |> perturb 2 plane |> perturb 6 roll
                 }
 
-            let mutable bestHeight = Double.NegativeInfinity
+            let lifts =
+                [ yield target.Lift
+                  for extra in 1 .. int (ceil ((maximumLift - target.Lift) / 0.010)) do
+                      yield min maximumLift (target.Lift + float extra * 0.010) ]
+                |> List.distinct
 
-            let solved =
-                seeds
-                |> Seq.takeWhile (fun _ -> not (exhausted ()))
-                |> Seq.tryPick (fun seed ->
+            let routeMargin arm =
+                let target = inject current offset arm
+
+                [ 1..16 ]
+                |> List.map (fun step ->
                     checkpoint ()
+                    let fraction = float step / 16.
+                    let q = List.map2 (fun a b -> a + fraction * (b - a)) current target
 
-                    match Solver.solve options chain target.Pose seed with
-                    | Failed _ -> None
-                    | Solved solution ->
-                        let arm =
-                            raiseElbow model side offset chain target.Pose (floor + reserve) solution.Angles token
+                    snd (SurfaceClearance.lowest model (MotionModel.frames model q))
+                    - floor
+                    - pathReserve)
+                |> List.min
 
-                        let q = inject current offset arm
-                        let frames = MotionModel.frames model q
-                        let hand = frames[side + "_gripper"]
-                        let dp = Geometry.subtract hand.Position target.Pose.Position
+            let attempt lift seconds =
+                let stop = min deadline (began.Elapsed.TotalSeconds + seconds)
+                let doneHere () = began.Elapsed.TotalSeconds >= stop
 
-                        let rotation =
-                            Geometry.multiply (Geometry.conjugate target.Pose.Orientation) hand.Orientation
+                let pose =
+                    { target.Pose with
+                        Position = Geometry.add target.Pose.Position (Geometry.v 0. 0. (lift - target.Lift)) }
 
-                        let elbow = SurfaceClearance.elbowHeight model frames side
-                        bestHeight <- max bestHeight elbow
+                let solved =
+                    seeds ()
+                    |> Seq.distinct
+                    |> Seq.takeWhile (fun _ -> not (doneHere ()))
+                    |> Seq.tryPick (fun seed ->
+                        checkpoint ()
 
-                        if
-                            Geometry.norm dp > 0.001
-                            || 2. * acos (min 1. (abs rotation.W)) > Math.PI / 180.
-                            || elbow < floor + reserve - 1e-9
-                            || gripperLow model side hand < floor + reserve - 0.0002
-                        then
-                            None
+                        match Solver.solve options chain pose seed with
+                        | Failed _ -> None
+                        | Solved solution ->
+                            let arm =
+                                raiseElbow
+                                    model
+                                    side
+                                    offset
+                                    chain
+                                    pose
+                                    (floor + reserve)
+                                    routeMargin
+                                    solution.Angles
+                                    doneHere
+                                    token
+
+                            let q = inject current offset arm
+                            let frames = MotionModel.frames model q
+                            let hand = frames[side + "_gripper"]
+                            let dp = Geometry.subtract hand.Position pose.Position
+
+                            let rotation =
+                                Geometry.multiply (Geometry.conjugate pose.Orientation) hand.Orientation
+
+                            let elbow = SurfaceClearance.elbowHeight model frames side
+
+                            if elbow > bestHeight then
+                                bestHeight <- elbow
+                                warm <- arm
+
+                            let actualLift = hand.Position.Z - target.Pose.Position.Z + target.Lift
+
+                            if
+                                actualLift < -1e-9
+                                || actualLift > maximumLift + 1e-9
+                                || Geometry.norm dp > 0.001
+                                || 2. * acos (min 1. (abs rotation.W)) > Math.PI / 180.
+                                || elbow < floor + reserve - 1e-9
+                                || gripperLow model side hand < floor + reserve - 0.0002
+                                || routeMargin arm < -1e-9
+                            then
+                                None
+                            else
+                                // A high endpoint can still take the elbow down on the
+                                // way there. Reject that IK branch during the search,
+                                // while alternatives and extra wrist lift remain available.
+                                try
+                                    SurfaceClearance.checkPathWithReserve pathReserve model [ current; q ] token
+                                    Some(q, lift)
+                                with
+                                | SurfaceRejected _
+                                | SurfaceReserveRejected _
+                                | :? InvalidOperationException -> None)
+
+                if solved.IsNone && doneHere () then
+                    hitBudget <- true
+
+                solved
+
+            let rec search (previous: float option) remaining =
+                match remaining with
+                | [] -> None
+                | _ when expired () -> None
+                | lift :: tail ->
+                    let available = deadline - began.Elapsed.TotalSeconds
+
+                    let slice =
+                        if previous.IsNone then
+                            min 0.20 (available * 0.3)
                         else
-                            Some q)
+                            available / float (tail.Length + 1)
 
-            solved
-            |> Option.map Ok
-            |> Option.defaultWith (fun () ->
-                Error(
+                    match attempt lift slice with
+                    | None -> search (Some lift) tail
+                    | Some found ->
+                        // Refine the first successful 10 mm interval to 2 mm.
+                        // Retain the validated candidate if refinement runs out.
+                        match previous with
+                        | None -> Some found
+                        | Some lower ->
+                            [ for step in 1..4 -> lower + float step * 0.002 ]
+                            |> List.filter (fun value -> value < lift)
+                            |> List.tryPick (fun value -> if expired () then None else attempt value 0.04)
+                            |> Option.orElse (Some found)
+
+            match search None lifts with
+            | Some result -> Ok result
+            | None ->
+                let failure =
                     if Double.IsFinite bestHeight then
                         ElbowPosture(side, bestHeight)
                     else
                         HandReach side
-                ))
 
-        let solveTargets anchor raw targets =
+                Error(
+                    if expired () || hitBudget then
+                        SearchBudget(describe floor failure)
+                    else
+                        failure
+                )
+
+        let solveTargets deadline anchor raw targets =
             match targets |> List.tryFind (fun target -> target.Lift > maximumLift + 1e-9) with
             | Some target -> Error(HandLift(target.Side, target.Lift))
             | None ->
                 targets
-                |> List.fold (fun result target -> result |> Result.bind (fun q -> solveSide q raw target)) (Ok anchor)
-                |> Result.bind (fun q ->
+                |> List.indexed
+                |> List.fold
+                    (fun result (index, target) ->
+                        result
+                        |> Result.bind (fun (q, lifts) ->
+                            let remaining = deadline - began.Elapsed.TotalSeconds
+
+                            let sideDeadline =
+                                if index = 0 then
+                                    began.Elapsed.TotalSeconds + remaining * 0.5
+                                else
+                                    deadline
+
+                            solveSide sideDeadline q raw target
+                            |> Result.map (fun (q, lift) -> q, lifts @ [ lift ])))
+                    (Ok(anchor, []))
+                |> Result.bind (fun (q, lifts) ->
                     try
                         MotionGeometry.check geometryModel q None None None |> ignore
-                        Ok q
+                        Ok(q, lifts)
                     with MotionGeometryRejected _ as error ->
                         Error(Geometry(MotionGeometry.errorText error)))
 
-        let solveRow anchor raw fraction =
+        let solveRow deadline anchor raw fraction =
             let requested = targets raw fraction
             let rawFrames = MotionModel.frames model (arms raw)
 
@@ -278,41 +419,83 @@ module TaskSurfaceRetarget =
                        && SurfaceClearance.elbowHeight model rawFrames target.Side >= floor + reserve)
             // Preserve a safe prediction exactly. Elbow correction may change joint
             // configuration, not inflate an already-correct hand height.
-            if unchanged then
+            let clearApproach =
+                if not unchanged then
+                    false
+                else
+                    try
+                        SurfaceClearance.checkPathWithReserve pathReserve model [ anchor; arms raw ] token
+                        true
+                    with
+                    | SurfaceRejected _
+                    | SurfaceReserveRejected _
+                    | :? InvalidOperationException -> false
+
+            if clearApproach then
                 Ok(arms raw, [ 0.; 0. ])
             else
-                solveTargets anchor raw requested
-                |> Result.map (fun q -> q, requested |> List.map _.Lift)
+                solveTargets deadline anchor raw requested
 
-        let prefix reason (accepted: float list list) (remaining: float list list) =
+        let prefix reason (accepted: float list list) lifts (remaining: float list list) =
             { Rows = List.rev accepted @ List.replicate remaining.Length (List.head accepted)
+              HandLifts = List.rev lifts @ List.replicate remaining.Length (List.head lifts)
               AcceptedSteps = accepted.Length
               ApproachScale = None
               ApproachLifts = None
               LimitedBy = Some reason }
 
-        let rec collect anchor accepted remaining =
+        let rec collect anchor accepted lifts remaining =
             checkpoint ()
 
             match remaining with
             | [] ->
                 { Rows = List.rev accepted
+                  HandLifts = List.rev lifts
                   AcceptedSteps = rows.Length
                   ApproachScale = None
                   ApproachLifts = None
                   LimitedBy = None }
             | _ when exhausted () && not accepted.IsEmpty ->
-                prefix "Cartesian retargeting reached its four-second budget" accepted remaining
+                prefix "Cartesian search budget exhausted after four seconds" accepted lifts remaining
             | raw :: tail ->
-                match solveRow anchor raw 1. with
-                | Ok(q, _) -> collect q (native q [ raw[7]; raw[15] ] :: accepted) tail
+                // Reserve time for partial approaches when the first row fails.
+                let deadline = if accepted.IsEmpty then 1.8 else 4.
+
+                let solved =
+                    if not accepted.IsEmpty && raw = rows[accepted.Length - 1] then
+                        Ok(arms accepted.Head, lifts.Head)
+                    else
+                        solveRow deadline anchor raw 1.
+
+                match solved with
+                | Ok(q, handLifts) -> collect q (native q [ raw[7]; raw[15] ] :: accepted) (handLifts :: lifts) tail
                 | Error failure ->
                     match accepted with
-                    | _ :: _ -> prefix (describe floor failure) accepted remaining
+                    | _ :: _ -> prefix (describe floor failure) accepted lifts remaining
                     | [] ->
-                        [ 0.75; 0.5; 0.25; 0.125; 0.0625 ]
-                        |> List.tryPick (fun fraction ->
-                            match solveRow initial raw fraction with
+                        let nearBoundary =
+                            snd (SurfaceClearance.lowest model initialFrames) < floor + reserve
+
+                        let fractions =
+                            if nearBoundary then
+                                [ 0.03125; 0.015625; 0.0625; 0.125; 0.25; 0.5; 0.75 ]
+                            else
+                                [ 0.75; 0.5; 0.25; 0.125; 0.0625; 0.03125; 0.015625 ]
+
+                        fractions
+                        |> List.indexed
+                        |> List.tryPick (fun (index, fraction) ->
+                            let remaining = max 0. (4. - began.Elapsed.TotalSeconds)
+
+                            let slice =
+                                if nearBoundary && index = 0 then
+                                    remaining * 0.7
+                                else
+                                    remaining / float (fractions.Length - index)
+
+                            let deadline = began.Elapsed.TotalSeconds + slice
+
+                            match solveRow deadline initial raw fraction with
                             | Error _ -> None
                             | Ok(q, lifts) ->
                                 let moved = List.map2 (fun a b -> abs (a - b)) initial q |> List.max
@@ -321,18 +504,20 @@ module TaskSurfaceRetarget =
                                     None
                                 else
                                     try
-                                        SurfaceClearance.checkPath model [ initial; q ] token
+                                        SurfaceClearance.checkPathWithReserve pathReserve model [ initial; q ] token
 
                                         Some
                                             { Rows = List.replicate rows.Length (native q [ start[7]; start[15] ])
+                                              HandLifts = List.replicate rows.Length lifts
                                               AcceptedSteps = 1
                                               ApproachScale = Some fraction
                                               ApproachLifts = Some lifts
                                               LimitedBy = Some(describe floor failure) }
                                     with
                                     | SurfaceRejected _
+                                    | SurfaceReserveRejected _
                                     | :? InvalidOperationException -> None)
                         |> Option.defaultWith (fun () ->
                             invalidOp ("Cartesian table retargeting failed: " + describe floor failure))
 
-        collect initial [] rows
+        collect initial [] [] rows

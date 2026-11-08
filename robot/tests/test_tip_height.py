@@ -137,8 +137,9 @@ class SurfaceClearanceTests(unittest.TestCase):
         from preparation_geometry import default_pose_target
         from tip_height import elbow_lows, gripper_lows
 
-        standard = default_pose_target('preparation_default_table')
-        wide = default_pose_target('preparation_default_table_splayed')
+        # Preserve the captured asymmetric low-elbow case independently of preset edits.
+        fixture=json.loads((Path(__file__).resolve().parents[2]/'tests/Axol.Motion.Tests/table-ready-asymmetric-starts.json').read_text(encoding='utf-8'))[self.model.id]
+        standard=np.asarray(fixture['table']);wide=np.asarray(fixture['splayed'])
 
         def sample(phase):
             q = standard + phase * (wide - standard)
@@ -188,7 +189,9 @@ class SurfaceClearanceTests(unittest.TestCase):
         from preparation_geometry import default_pose_target
         from tip_height import gripper_lows
 
-        wide = default_pose_target('preparation_default_table_splayed')
+        # Keep this deliberately low prediction independent of preset calibration changes.
+        history=json.loads((ROOT/'tests/Axol.Motion.Tests/table-ready-asymmetric-starts.json').read_text(encoding='utf-8'))
+        wide=np.asarray(history[self.model.id]['splayed'])
         start = np.r_[wide[:7], .4, wide[7:], .7]
         actions = np.broadcast_to(start, (32, 16)).copy()
         actions[:, 0] -= .35
@@ -218,8 +221,9 @@ class SurfaceClearanceTests(unittest.TestCase):
         from preparation_geometry import default_pose_target
         from tip_height import elbow_lows, gripper_lows
 
-        standard = default_pose_target('preparation_default_table')
-        wide = default_pose_target('preparation_default_table_splayed')
+        # Preserve the captured asymmetric low-elbow case independently of preset edits.
+        fixture=json.loads((Path(__file__).resolve().parents[2]/'tests/Axol.Motion.Tests/table-ready-asymmetric-starts.json').read_text(encoding='utf-8'))[self.model.id]
+        standard=np.asarray(fixture['table']);wide=np.asarray(fixture['splayed'])
         q = standard + .22 * (wide - standard)
         q[4] -= .4
         first = np.r_[q[:7], .4, q[7:], .7]
