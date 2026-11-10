@@ -12,7 +12,7 @@ open System.Threading.Tasks
 type private ArmJob =
     { Id: Guid
       Cancellation: CancellationTokenSource
-      Socket: ClientWebSocket
+      Socket: Axol.LiveKit.SessionSocket
       Access: ArmAccess
       Remote: ArmRemoteAuthority }
 
@@ -65,7 +65,7 @@ module private ArmWire =
         if reply.Status.Simulation <> simulation then
             raise (IOException "Arm adapter mode does not match this app session.")
 
-    let receive (socket: ClientWebSocket) token =
+    let receive (socket: Axol.LiveKit.SessionSocket) token =
         task {
             use stream = new MemoryStream()
             let buffer = Array.zeroCreate<byte> 8192
@@ -324,7 +324,7 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                             let job =
                                 { Id = Guid.NewGuid()
                                   Cancellation = new CancellationTokenSource()
-                                  Socket = new ClientWebSocket()
+                                  Socket = new Axol.LiveKit.SessionSocket()
                                   Access = access
                                   Remote =
                                     new ArmRemoteAuthority(

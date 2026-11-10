@@ -2,7 +2,7 @@
 ARG GPU_RUNTIME_IMAGE=axol-cosmos-vllm-omni:0.30.0
 FROM ${GPU_RUNTIME_IMAGE}
 # Only the in-process Axol embodiment extension is included. No gateway/HTTP server.
-COPY axol_extension.py axol_rtc.py sitecustomize.py /opt/axol-policy/
+COPY axol_extension.py axol_rtc.py cartesian_contract.py axol_contract_api.py sitecustomize.py /opt/axol-policy/
 # vLLM's policy sampler imports these pinned numerical helpers; no framework server runs.
 COPY --from=cosmos-framework /cosmos_framework /opt/cosmos-framework/cosmos_framework
 COPY --from=cosmos-framework /LICENSE /NOTICE /opt/cosmos-framework/

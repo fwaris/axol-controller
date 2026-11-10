@@ -1270,7 +1270,8 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
                     action=self.c.planning_session.request.await_args.args[0]['action']
                     self.assertEqual(POLICY,action['pose_scene_override_policy'])
                     self.assertIsNone(action.get('minimum_tip_height'))
-                    self.assertNotIn('table_ready_goal_height',action)
+                    if destination == 'table_ready_splayed':self.assertEqual(.58,action['table_ready_goal_height'])
+                    else:self.assertNotIn('table_ready_goal_height',action)
                     self.assertNotIn('workspace',action)
                     self.assertEqual('failed',self.c.policy_delivery['stage'])
                     self.assertIn('Fixture joint collision',self.c.policy_delivery['reason'])

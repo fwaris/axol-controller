@@ -41,7 +41,11 @@ module SurfacePreview =
                     // They are never transmitted or installed as movement authority.
                     let numerical =
                         [ for property in action.EnumerateObject() do
-                              if property.Name <> "kind" && property.Name <> "surface_retarget_policy" then
+                              if
+                                  property.Name <> "kind"
+                                  && property.Name <> "surface_retarget_policy"
+                                  && property.Name <> "table_mode"
+                              then
                                   yield property.Name, MotionResult.raw property.Value ]
                         @ [ "kind", MotionResult.value "task_policy"
                             "surface_retarget_policy", MotionResult.value TaskSurfaceRetarget.policy
@@ -51,7 +55,12 @@ module SurfacePreview =
                             "observation_id", MotionResult.value (string Guid.Empty)
                             "task_execution_policy", MotionResult.value "bounded_prefix_v1"
                             "joint_target_policy", MotionResult.value "range_margin_10pct_v1"
-                            "table_mode", MotionResult.value "model_led"
+                            "table_mode",
+                            MotionResult.value (
+                                MotionJson.optional "table_mode" action
+                                |> Option.map MotionJson.text
+                                |> Option.defaultValue "model_led"
+                            )
                             "latency_budget", MotionResult.value 1.
                             "continuity_version", MotionResult.value 1
                             "observation_budget",

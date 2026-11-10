@@ -120,6 +120,16 @@ module ControllerView =
         let settingsFields =
             [ label "CONNECTION SETTINGS" accent 14.0
               yield! remoteTimeoutSettings settings offline dispatch
+              label "Live transport" muted 12.0
+              ComboBox.create
+                  [ ComboBox.name "RealtimeTransport"
+                    ComboBox.dataItems [ "SSH tunnels"; "LiveKit · H.265 over Tailscale" ]
+                    ComboBox.selectedIndex (if settings.UseLiveKit then 1 else 0)
+                    ComboBox.isEnabled offline
+                    ComboBox.onSelectedIndexChanged (fun index ->
+                        if index >= 0 && (index = 1) <> settings.UseLiveKit then
+                            dispatch (SettingsChanged { settings with UseLiveKit = index = 1 })) ]
+              :> IView
               field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
               field
                   "User ID · existing Axol Linux username"
@@ -312,6 +322,16 @@ module ControllerView =
         let settingsFields =
             [ label "CONNECTION SETTINGS" accent 14.0
               yield! remoteTimeoutSettings settings offline dispatch
+              label "Live transport" muted 12.0
+              ComboBox.create
+                  [ ComboBox.name "RealtimeTransport"
+                    ComboBox.dataItems [ "SSH tunnels"; "LiveKit · H.265 over Tailscale" ]
+                    ComboBox.selectedIndex (if settings.UseLiveKit then 1 else 0)
+                    ComboBox.isEnabled offline
+                    ComboBox.onSelectedIndexChanged (fun index ->
+                        if index >= 0 && (index = 1) <> settings.UseLiveKit then
+                            dispatch (SettingsChanged { settings with UseLiveKit = index = 1 })) ]
+              :> IView
               field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
               field
                   "User ID · existing Axol Linux username"

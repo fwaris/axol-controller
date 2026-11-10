@@ -9,7 +9,7 @@ open System.Threading.Tasks
 open System.Threading.Channels
 
 module private Wire =
-    let receive (socket: ClientWebSocket) token =
+    let receive (socket: Axol.LiveKit.SessionSocket) token =
         task {
             use stream = new MemoryStream()
             let buffer = Array.zeroCreate<byte> 8192
@@ -172,7 +172,10 @@ type ControllerRuntime(?diagnosticPath: string) =
     let mutable pendingArm = false
     let mutable locallyStopped = true
     let mutable revision = 0L
-    let mutable active: (Guid * CancellationTokenSource * ClientWebSocket) option = None
+
+    let mutable active: (Guid * CancellationTokenSource * Axol.LiveKit.SessionSocket) option =
+        None
+
     let mutable worker: Task option = None
 
     let publish value = changed.Trigger value
@@ -233,7 +236,7 @@ type ControllerRuntime(?diagnosticPath: string) =
 
     let run
         identity
-        (socket: ClientWebSocket)
+        (socket: Axol.LiveKit.SessionSocket)
         (cancellation: CancellationTokenSource)
         endpoint
         expectedSimulation
@@ -890,8 +893,13 @@ type ControllerRuntime(?diagnosticPath: string) =
         match RemoteLinkTimeout.create (defaultArg remoteTimeoutMilliseconds 500) with
         | Error reason -> Error reason
         | Ok remoteTimeout ->
-            if endpoint.Scheme <> "ws" || not endpoint.IsLoopback then
-                Error "Use a loopback ws:// endpoint through the SSH tunnel."
+            if
+                not (
+                    (endpoint.Scheme = "ws" && endpoint.IsLoopback)
+                    || Axol.LiveKit.SessionSocket.IsManagedEndpoint endpoint
+                )
+            then
+                Error "Use a loopback SSH endpoint or the current authenticated LiveKit session."
             else
                 let result =
                     lock gate (fun () ->
@@ -900,7 +908,7 @@ type ControllerRuntime(?diagnosticPath: string) =
                         else
                             let identity = Guid.NewGuid()
                             let cancellation = new CancellationTokenSource()
-                            let socket = new ClientWebSocket()
+                            let socket = new Axol.LiveKit.SessionSocket()
                             socket.Options.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
                             active <- Some(identity, cancellation, socket)
                             input <- InputSnapshot.empty

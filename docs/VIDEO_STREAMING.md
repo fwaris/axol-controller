@@ -56,3 +56,33 @@ This failure can leave the robot session Connected while the camera status
 reports `Common Language Runtime detected an invalid program`; reconnecting alone
 does not repair the affected binary. The recorded H.265 and legacy video tests
 exercise this receive path without robot movement.
+
+## Head camera low-light initialization
+
+Preserve automatic exposure when `AEC_AGC` already reads `1`. A camera-only
+experiment on 2026-11-09 reproduced a ZED X Mini low-light failure: opening the
+camera at its native 30 fps produced mean luminance 86/255, but reapplying
+`AEC_AGC=1` reduced it to 3/255 even though the SDK returned success. Resetting
+the metering region and changing gamma did not recover it. With no setting
+writes, eight subsequent samples stayed at 67–80/255. The wrist cameras did not
+receive that reset and remained much brighter.
+
+Head initialization now enables automatic exposure only when the camera
+positively reports manual mode. Unknown settings are reported without writes.
+It does not reset metering or gamma and does not apply display-only brightening;
+preview and inference still consume the same pixels. One bounded diagnostic
+file per camera records native luminance, initialization action, model, frame
+rate and exposure controls. `-1` readbacks are SDK sentinels, not measured
+microseconds or gain values. A successful control call alone is not proof of
+correct photometry.
+
+The matching desktop/adapter rollout was checked read-only with all three
+camera feeds live. A 50-second check (25 diagnostic samples) measured the head
+left view at 68–86/255, left wrist at 83–91/255 and right wrist at 87–98/255.
+All three capture sequences advanced by 480 frames over the 48-second sample
+span. Only `video_stream.py` changed in the deployed adapter; motion files and
+authority limits were unchanged.
+
+This corrects the artificial head/wrist disparity; the room still needs adequate
+lighting for recognizable small objects and reliable depth. Low-light sensor
+noise cannot be recovered into missing detail by increasing display brightness.

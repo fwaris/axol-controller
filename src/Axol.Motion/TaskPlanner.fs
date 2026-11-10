@@ -156,6 +156,7 @@ module TaskPlanner =
     /// Report the first unsafe sample so a complete stopping prefix can be
     /// rebuilt before it. An invalid start or join is never bypassed.
     let private geometryResult
+        reserveEntry
         reserve
         (model: MotionModel)
         (positions: float list list)
@@ -175,7 +176,7 @@ module TaskPlanner =
                 try
                     MotionGeometry.check model (arms row) None None table |> ignore
 
-                    if reserve > 0. then
+                    if reserve > 0. && not reserveEntry then
                         SurfaceClearance.checkPoseWithReserve reserve model (arms row)
 
                     None
@@ -186,13 +187,17 @@ module TaskPlanner =
         | Some error -> Error error
         | None ->
             try
-                SurfaceClearance.checkPathWithReserve reserve model (positions |> List.map arms) token
+                if reserveEntry then
+                    SurfaceClearance.checkReserveEntryPath reserve true model (positions |> List.map arms) token
+                else
+                    SurfaceClearance.checkPathWithReserve reserve model (positions |> List.map arms) token
+
                 Ok()
             with (SurfaceRejected _ | SurfaceReserveRejected _) as error ->
                 Error(None, error)
 
     let private geometry reserve model positions table token =
-        match geometryResult reserve model positions table token with
+        match geometryResult false reserve model positions table token with
         | Ok() -> ()
         | Error(_, error) -> raise error
 
@@ -200,6 +205,16 @@ module TaskPlanner =
         match MotionJson.optional "surface_retarget_policy" action with
         | Some value when MotionJson.text value = TaskSurfaceRetarget.policy -> TaskSurfaceRetarget.pathReserve
         | _ -> 0.
+
+    let private reserveEntry model (action: JsonElement) start =
+        (MotionJson.optional "reserve_entry_version" action |> Option.map _.GetInt32()) = Some 1
+        && (MotionJson.optional "execution_strategy" action |> Option.map MotionJson.text) = Some "observe_move_hold_v1"
+        && (MotionJson.optional "splice" action).IsNone
+        && pathReserve action > 0.
+        && (SurfaceClearance.minimum model
+            |> Option.exists (fun floor ->
+                SurfaceClearance.partHeights model (arms start)
+                |> List.exists (fun h -> h < floor + pathReserve action)))
 
     let private checkInitialReserve model (action: JsonElement) start =
         let reserve = pathReserve action
@@ -210,7 +225,10 @@ module TaskPlanner =
                 |> Option.map (fun splice -> MotionJson.numbers 16 (splice.GetProperty "q"))
                 |> Option.defaultValue start
 
-            SurfaceClearance.checkPoseWithReserve reserve model (arms anchor)
+            if reserveEntry model action anchor then
+                SurfaceClearance.checkPose model (arms anchor)
+            else
+                SurfaceClearance.checkPoseWithReserve reserve model (arms anchor)
 
     let private legacyRepairMetadata model start rows token =
         let repaired, count, approachScale =
@@ -231,7 +249,9 @@ module TaskPlanner =
 
     let private repairMetadata model (action: JsonElement) start rows token =
         match MotionJson.optional "surface_retarget_policy" action with
-        | None -> legacyRepairMetadata model start rows token
+        | None ->
+            let repaired, metadata = legacyRepairMetadata model start rows token
+            repaired, metadata, false
         | Some marker when
             MotionJson.text marker = TaskSurfaceRetarget.policy
             && MotionJson.text (action.GetProperty "kind") = "task_policy"
@@ -242,7 +262,8 @@ module TaskPlanner =
                 |> Option.map (fun splice -> MotionJson.numbers 16 (splice.GetProperty "q"))
                 |> Option.defaultWith (fun () -> MotionJson.numbers 16 (action.GetProperty "state"))
 
-            let repaired = TaskSurfaceRetarget.repair model anchor rows token
+            let repaired =
+                TaskSurfaceRetarget.repairWithReserveEntry (reserveEntry model action anchor) model anchor rows token
 
             repaired.Rows,
             [ "surface_repair",
@@ -256,10 +277,17 @@ module TaskPlanner =
                      accepted_steps = repaired.AcceptedSteps
                      approach_scale = repaired.ApproachScale
                      approach_lifts = repaired.ApproachLifts
-                     limited_by = repaired.LimitedBy |} ]
+                     limited_by = repaired.LimitedBy |} ],
+            repaired.ApproachScale.IsSome
         | Some _ -> invalidOp "Matching elbows-up task retargeting support required"
 
-    let private legacyPlan (model: MotionModel) request (input: JsonElement) (token: CancellationToken) =
+    let private legacyPlan
+        preprocessingSeconds
+        (model: MotionModel)
+        request
+        (input: JsonElement)
+        (token: CancellationToken)
+        =
         let began = Stopwatch.GetTimestamp()
         let action = input.GetProperty "action"
         let kind = MotionJson.text (action.GetProperty "kind")
@@ -292,6 +320,7 @@ module TaskPlanner =
 
         let start = validateNative model (action.GetProperty "state")
         checkInitialReserve model action start
+
         let returning = kind = "task_return"
 
         let operatorTask =
@@ -343,6 +372,7 @@ module TaskPlanner =
                     24.
                     (29.
                      - age
+                     - preprocessingSeconds
                      - Stopwatch.GetElapsedTime(began).TotalSeconds
                      - deliveryReserve (action.GetProperty "observation_budget"))
 
@@ -425,7 +455,7 @@ module TaskPlanner =
                     else
                         None
 
-                let repaired, metadata = repairMetadata model action approach rows.Tail token
+                let repaired, metadata, _ = repairMetadata model action approach rows.Tail token
                 rows.Head :: repaired, metadata
 
         let rec retime duration =
@@ -653,7 +683,13 @@ module TaskPlanner =
 
         MotionResult.create model request (positions |> List.map arms) [] extras
 
-    let private continuousPlan (model: MotionModel) request (input: JsonElement) (token: CancellationToken) =
+    let private continuousPlan
+        preprocessingSeconds
+        (model: MotionModel)
+        request
+        (input: JsonElement)
+        (token: CancellationToken)
+        =
         let began = Stopwatch.GetTimestamp()
         let action = input.GetProperty "action"
 
@@ -662,13 +698,27 @@ module TaskPlanner =
             || (action.GetProperty "operator_direct").ValueKind <> JsonValueKind.True
             || MotionJson.text (action.GetProperty "task_execution_policy") <> executionPolicy
             || MotionJson.text (action.GetProperty "joint_target_policy") <> jointTargetPolicy
-            || action.GetProperty("continuity_version").GetInt32() <> 1
+            || not (
+                (MotionJson.optional "continuity_version" action
+                 |> Option.exists (fun v -> v.GetInt32() = 1))
+                || (MotionJson.optional "execution_strategy" action
+                    |> Option.exists (fun v -> MotionJson.text v = "observe_move_hold_v1"))
+            )
         then
             invalidArg "continuity_version" "Explicit matching continuous task support required"
 
         Guid.Parse(MotionJson.text (action.GetProperty "operator_token")) |> ignore
+
+        let sequential =
+            MotionJson.optional "execution_strategy" action
+            |> Option.exists (fun value -> MotionJson.text value = "observe_move_hold_v1")
+
+        if sequential && (MotionJson.optional "splice" action).IsSome then
+            invalidOp "Sequential movement requires a stationary observation"
+
         let start = validateNative model (action.GetProperty "state")
         checkInitialReserve model action start
+        let entry = reserveEntry model action start
 
         let original =
             action.GetProperty("actions").EnumerateArray()
@@ -723,9 +773,17 @@ module TaskPlanner =
             else
                 None
 
-        let repaired, surfaceMetadata = repairMetadata model action approach projected token
-        let smoothed, smoothingWeight = TaskTrajectory.smooth acceptable repaired
-        let rows = start :: smoothed
+        let repaired, surfaceMetadata, partialApproach =
+            repairMetadata model action approach projected token
+
+        // Cartesian waypoints have already passed the tighter tool-space audit.
+        // A second joint-space smoother could violate its 1 mm / 5 degree bounds.
+        // Quintic retiming, C2 joining and all full-path checks still apply.
+        let smoothed, smoothingWeight =
+            if MotionJson.optional "cartesian" action |> Option.isSome then
+                repaired, 0.
+            else
+                TaskTrajectory.smooth acceptable repaired
 
         if List.forall (fun row -> List.map2 (fun a b -> abs (a - b)) row start |> List.max < 1e-6) smoothed then
             invalidArg "actions" "Prediction contains no movement"
@@ -769,6 +827,27 @@ module TaskPlanner =
                   Velocity = MotionJson.numbers 16 (value.GetProperty "v")
                   Acceleration = MotionJson.numbers 16 (value.GetProperty "a") })
 
+        let referenceClock =
+            TaskTrajectory.referenceClock partialApproach start offset initial
+
+        // Split every waypoint into an arm approach then its jaw command. This
+        // preserves all grasp/release edges even when the stopped prefix ends early.
+        let referenceRows =
+            if sequential then
+                (referenceClock.Start, smoothed)
+                ||> List.mapFold (fun previous target ->
+                    let approach =
+                        target |> List.mapi (fun i q -> if i = 7 || i = 15 then previous[i] else q)
+
+                    [ approach; target ], target)
+                |> fst
+                |> List.concat
+            else
+                smoothed
+
+        let rows = referenceClock.Start :: referenceRows
+        let offset = referenceClock.Offset
+
         let startAt =
             splice
             |> Option.map (fun value -> MotionJson.number (value.GetProperty "start_at"))
@@ -778,12 +857,31 @@ module TaskPlanner =
         if latency < 0.1 || latency > 12. then
             invalidArg "latency_budget" "Invalid continuous pipeline latency"
 
-        let horizon = min 24. (max 12. (2. * latency + 2.))
+        // The first request has no measured planner latency yet. A twelve-second
+        // bootstrap often stopped before capture + IK + validation could replace
+        // it. This requests more useful path, still bounded by geometry, the
+        // observation's original lifetime and the independently checked stop.
+        let bootstrapHorizon =
+            if MotionJson.optional "cartesian" action |> Option.isSome then
+                18.
+            else
+                12.
+
+        let horizon =
+            if sequential then
+                4.
+            else
+                min 24. (max bootstrapHorizon (2. * latency + 2.))
 
         let delivery = deliveryReserve budget
 
         let window () =
-            continuousWindow age delay (Stopwatch.GetElapsedTime(began).TotalSeconds) delivery horizon
+            continuousWindow
+                age
+                delay
+                (preprocessingSeconds + Stopwatch.GetElapsedTime(began).TotalSeconds)
+                delivery
+                horizon
 
         let baseDurations = TaskTrajectory.segmentDurations tipDistance rows
 
@@ -814,6 +912,20 @@ module TaskPlanner =
             try
                 checkDynamics samples
                 tipSpeed model (samples |> List.map _.Position) 0.01 token
+
+                if sequential then
+                    let points =
+                        samples |> List.map (fun s -> MotionGeometry.tips model (arms s.Position))
+
+                    let travel =
+                        points
+                        |> List.pairwise
+                        |> List.map (fun (a, b) -> List.map2 (fun x y -> Geometry.norm (Geometry.subtract x y)) a b)
+                        |> List.fold (List.map2 (+)) [ 0.; 0. ]
+
+                    if List.exists (fun distance -> distance > 0.010 - 0.000001) travel then
+                        invalidOp "Sequential hand travel exceeds ten millimetres"
+
                 samples, duration, spans, blend
             with :? InvalidOperationException ->
                 build (attempt + 1) (scale * 1.2) (if initial.IsSome then blend * 1.2 else 0.) limit
@@ -823,7 +935,7 @@ module TaskPlanner =
         let rec safeBuild limit rejected =
             let samples, duration, spans, blend = build 0 1. initialBlend limit
 
-            match geometryResult (pathReserve action) model (samples |> List.map _.Position) table token with
+            match geometryResult entry (pathReserve action) model (samples |> List.map _.Position) table token with
             | Ok() -> samples, duration, spans, blend, rejected
             | Error(index, error) ->
                 // The final second brakes on the same reference. Ending no
@@ -886,8 +998,12 @@ module TaskPlanner =
 
         let metadata =
             {| version = 1
-               rows = smoothed
+               rows = referenceRows
                segment_seconds = spans
+               reference_origin =
+                (match referenceClock.Origin with
+                 | TaskTrajectory.ObservationTimeline -> "observation"
+                 | TaskTrajectory.HandoffApproach -> "handoff_approach")
                offset_seconds = offset
                blend_seconds = blend
                smoothing_weight = smoothingWeight
@@ -895,6 +1011,10 @@ module TaskPlanner =
 
         let extras =
             surfaceMetadata
+            @ (if entry then
+                   [ "reserve_entry_version", MotionResult.value 1 ]
+               else
+                   [])
             @ [ "task", MotionResult.value true
                 "policy", MotionResult.value false
                 "run_id", MotionResult.raw (action.GetProperty "run_id")
@@ -910,14 +1030,17 @@ module TaskPlanner =
                 "returning", MotionResult.value false
                 "rest_contact_threshold", MotionResult.value 6.
                 "task_execution_policy", MotionResult.value executionPolicy
-                "continuity_version", MotionResult.value 1
                 "task_trajectory", MotionResult.value metadata
-                "fresh_after_hold", MotionResult.value false
+                "fresh_after_hold", MotionResult.value sequential
                 "gripper_target_policy", MotionResult.value gripperTargetPolicy
                 "joint_target_policy", MotionResult.value jointTargetPolicy
                 "joint_correction_count", MotionResult.value corrections
                 "observation_budget", MotionResult.raw budget
                 "description", MotionResult.value "Continuous validated prefix with smooth handoff" ]
+            @ (if sequential then
+                   [ "execution_strategy", MotionResult.value "observe_move_hold_v1" ]
+               else
+                   [ "continuity_version", MotionResult.value 1 ])
             @ (rejected
                |> Option.map (fun (requested, at, reason) ->
                    [ "geometry_prefix",
@@ -937,10 +1060,27 @@ module TaskPlanner =
 
         MotionResult.create model request (positions |> List.map arms) [] extras
 
-    let plan (model: MotionModel) request (input: JsonElement) (token: CancellationToken) =
-        match MotionJson.optional "continuity_version" (input.GetProperty "action") with
-        | Some _ -> continuousPlan model request input token
-        | None -> legacyPlan model request input token
+    let internal planWithPreprocessing
+        (preprocessingSeconds: float)
+        (model: MotionModel)
+        request
+        (input: JsonElement)
+        (token: CancellationToken)
+        =
+        if not (Double.IsFinite preprocessingSeconds) || preprocessingSeconds < 0. then
+            invalidArg "preprocessingSeconds" "Finite nonnegative planning time required"
+
+        let action = input.GetProperty "action"
+
+        match MotionJson.optional "execution_strategy" action, MotionJson.optional "continuity_version" action with
+        | Some strategy, None when MotionJson.text strategy = "observe_move_hold_v1" ->
+            continuousPlan preprocessingSeconds model request input token
+        | Some _, _ -> invalidOp "Incompatible task execution strategy"
+        | None, Some _ -> continuousPlan preprocessingSeconds model request input token
+        | None, None -> legacyPlan preprocessingSeconds model request input token
+
+    let plan model request input token =
+        planWithPreprocessing 0. model request input token
 
     let policyPrefix (model: MotionModel) request (input: JsonElement) (token: CancellationToken) =
         let action = input.GetProperty "action"

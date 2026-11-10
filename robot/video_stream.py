@@ -18,6 +18,75 @@ NAMES = ("head_left", "head_right", "left_wrist", "right_wrist")
 MAX_PACKET = 8 * 1024 * 1024
 
 
+def camera_exposure_settings(zed, sdk):
+    """Read only supported controls on the already-owned camera handle."""
+    result = {}
+    for name in ('AEC_AGC', 'EXPOSURE', 'GAIN', 'EXPOSURE_TIME', 'ANALOG_GAIN', 'DIGITAL_GAIN',
+                 'EXPOSURE_COMPENSATION', 'GAMMA'):
+        setting = getattr(sdk.VIDEO_SETTINGS, name, None)
+        if setting is None:
+            continue
+        try:
+            status, value = zed.get_camera_settings(setting)
+            if status == sdk.ERROR_CODE.SUCCESS:
+                result[name] = int(value)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+    return result
+
+
+def initialize_head_auto_exposure(zed, sdk):
+    """Preserve an already automatic camera; redundant writes can darken ZED X.
+
+    The installed ZED X Mini stack accepts AEC_AGC=1 but loses low-light
+    amplification when it is reapplied after open. Do not reset its metering
+    region or gamma, either. Only a positively reported manual mode needs a
+    change; unsupported/unknown readback must not trigger speculative writes.
+    """
+    before = camera_exposure_settings(zed, sdk)
+    issues = []
+    action = 'preserved'
+    if before.get('AEC_AGC') == 0:
+        action = 'enable_auto'
+        try:
+            status = zed.set_camera_settings(sdk.VIDEO_SETTINGS.AEC_AGC, 1)
+            if status != sdk.ERROR_CODE.SUCCESS:
+                issues.append('Auto exposure/gain: ' + str(status))
+        except (AttributeError, RuntimeError, TypeError, ValueError) as error:
+            issues.append('Auto exposure/gain: ' + str(error))
+    elif before.get('AEC_AGC') != 1:
+        action = 'unavailable'
+        issues.append('Auto exposure readback unavailable; camera settings preserved')
+    return dict(action=action, before=before, after=camera_exposure_settings(zed, sdk), issues=issues)
+
+
+def camera_photometry(images):
+    """Cheap native-pixel measurements, before color conversion or compression."""
+    import numpy as np
+    values = []
+    for image in images:
+        bgr = image[::8, ::8, :3].astype(np.float32)
+        luma = bgr[:, :, 0] * .114 + bgr[:, :, 1] * .587 + bgr[:, :, 2] * .299
+        values.append(dict(mean=round(float(luma.mean()), 2),
+                           median=round(float(np.median(luma)), 2),
+                           dark_percent=round(float((luma < 20).mean()) * 100, 2),
+                           clipped_percent=round(float((luma > 250).mean()) * 100, 2)))
+    return values
+
+
+def save_camera_diagnostics(spec, sequence, settings, images, initialization, capture=None):
+    """One bounded latest-state file per assigned slot; no frame/image logging."""
+    from pathlib import Path
+    path = Path(__file__).resolve().parent / ('camera-' + spec['slot'] + '-diagnostics.json')
+    temporary = path.with_suffix('.new')
+    value = dict(version=1, serial=spec['serial'], slot=spec['slot'], sequence=sequence,
+                 robot_time=time.monotonic(), controls=settings,
+                 native_luma=camera_photometry(images), initialization=initialization,
+                 capture=capture)
+    temporary.write_text(json.dumps(value, allow_nan=False), encoding='utf-8')
+    temporary.replace(path)
+
+
 def stereo_calibration(camera):
     """Rectified SDK parameters for these exact LEFT/RIGHT pixel buffers; no new camera open."""
     info=camera.zed.get_camera_information()
@@ -40,6 +109,9 @@ def raw_worker(spec, simulate):
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     camera = None
     source_id = str(uuid.uuid4())
+    initialization = None
+    capture = None
+    last_diagnostics = 0.
     try:
         if not simulate:
             from almond_axol.video.zed_sdk import ZedSdkCameraConfig, ZedSdkCamera, ZedSdkStereoCamera
@@ -48,6 +120,13 @@ def raw_worker(spec, simulate):
                 width=960, height=600, color_mode="bgr", stereo=stereo)
             camera = (ZedSdkStereoCamera if stereo else ZedSdkCamera)(config)
             camera.connect()
+            info = camera.zed.get_camera_information()
+            capture = dict(model=str(info.camera_model), fps=float(camera.fps),
+                           width=int(camera.width), height=int(camera.height))
+            if stereo:
+                import pyzed.sl as sdk
+                initialization = initialize_head_auto_exposure(camera.zed, sdk)
+                print('Head camera auto exposure: ' + json.dumps(initialization), file=sys.stderr)
             views = [camera.left_view, camera.right_view] if stereo else [camera]
         calibration=None
         if not simulate and spec['slot']=='overhead':
@@ -85,6 +164,14 @@ def raw_worker(spec, simulate):
                     captured = time.monotonic() - exposure_age
                 images.append(np.array(image, copy=True, order="C"))
                 times.append(captured)
+            if not simulate and began - last_diagnostics >= 2.:
+                try:
+                    import pyzed.sl as sdk
+                    save_camera_diagnostics(spec, sequence, camera_exposure_settings(camera.zed, sdk),
+                                            images, initialization, capture)
+                except (OSError, RuntimeError, ValueError, TypeError) as error:
+                    print('Camera diagnostics unavailable: ' + str(error), file=sys.stderr)
+                last_diagnostics = began
             payload = b"".join(image.tobytes() for image in images)
             header = dict(source_id=source_id, sequence=sequence, seen=min(times),
                 latest_seen=max(times), timestamp_basis="sdk_capture_perf_robot_monotonic",

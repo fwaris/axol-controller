@@ -28,6 +28,75 @@ class CalibrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):stereo_calibration(camera)
 
 
+class ExposureTests(unittest.TestCase):
+    def test_automatic_head_camera_receives_no_reset_or_metering_writes(self):
+        from types import SimpleNamespace as N
+        from unittest.mock import Mock
+        from video_stream import initialize_head_auto_exposure
+        settings=N(AEC_AGC='auto',AEC_AGC_ROI='roi',EXPOSURE_TIME='exposure')
+        sdk=N(VIDEO_SETTINGS=settings,ERROR_CODE=N(SUCCESS=0),Rect=lambda:'full',SIDE=N(BOTH='both'))
+        camera=Mock()
+        camera.get_camera_settings.side_effect=lambda setting:(0,1 if setting=='auto' else 100)
+        camera.set_camera_settings.return_value=0
+        camera.set_camera_settings_roi.return_value=0
+        value=initialize_head_auto_exposure(camera,sdk)
+        camera.set_camera_settings.assert_not_called()
+        camera.set_camera_settings_roi.assert_not_called()
+        self.assertEqual('preserved',value['action'])
+        self.assertEqual([],value['issues'])
+        self.assertEqual(100,value['before']['EXPOSURE_TIME'])
+
+    def test_unsupported_controls_are_reported_without_closing_the_camera(self):
+        from types import SimpleNamespace as N
+        from unittest.mock import Mock
+        from video_stream import initialize_head_auto_exposure
+        sdk=N(VIDEO_SETTINGS=N(AEC_AGC=1),ERROR_CODE=N(SUCCESS=0))
+        camera=Mock()
+        camera.get_camera_settings.return_value=(1,0)
+        camera.set_camera_settings.return_value=1
+        result=initialize_head_auto_exposure(camera,sdk)
+        self.assertEqual({},result['before']);self.assertEqual(1,len(result['issues']))
+        self.assertEqual('unavailable',result['action'])
+        camera.set_camera_settings.assert_not_called()
+        camera.set_camera_settings_roi.assert_not_called()
+        camera.close.assert_not_called()
+
+    def test_explicit_manual_mode_enables_auto_without_changing_roi_or_gamma(self):
+        from types import SimpleNamespace as N
+        from unittest.mock import Mock
+        from video_stream import initialize_head_auto_exposure
+        sdk=N(VIDEO_SETTINGS=N(AEC_AGC='auto'),ERROR_CODE=N(SUCCESS=0))
+        camera=Mock()
+        camera.get_camera_settings.side_effect=[(0,0),(0,1)]
+        camera.set_camera_settings.return_value=0
+        result=initialize_head_auto_exposure(camera,sdk)
+        camera.set_camera_settings.assert_called_once_with('auto',1)
+        camera.set_camera_settings_roi.assert_not_called()
+        self.assertEqual('enable_auto',result['action'])
+        self.assertEqual(1,result['after']['AEC_AGC'])
+        self.assertEqual([],result['issues'])
+
+    def test_manual_mode_control_failure_is_visible_without_dropping_video(self):
+        from types import SimpleNamespace as N
+        from unittest.mock import Mock
+        from video_stream import initialize_head_auto_exposure
+        sdk=N(VIDEO_SETTINGS=N(AEC_AGC='auto'),ERROR_CODE=N(SUCCESS=0))
+        camera=Mock()
+        camera.get_camera_settings.return_value=(0,0)
+        camera.set_camera_settings.side_effect=RuntimeError('Camera rejected control')
+        result=initialize_head_auto_exposure(camera,sdk)
+        self.assertIn('Camera rejected control',result['issues'][0])
+        camera.close.assert_not_called()
+
+    def test_native_photometry_ignores_alpha_and_does_not_modify_inference_pixels(self):
+        import numpy as np
+        from video_stream import camera_photometry
+        image=np.zeros((600,960,4),np.uint8);image[:,:,:3]=100
+        before=image.copy();value=camera_photometry([image])[0]
+        self.assertEqual(100.,value['mean']);self.assertEqual(0.,value['dark_percent'])
+        np.testing.assert_array_equal(before,image)
+
+
 class StreamOwnershipTests(unittest.IsolatedAsyncioTestCase):
     async def test_transport_failure_retains_session_owned_capture(self):
         import asyncio,time,numpy as np

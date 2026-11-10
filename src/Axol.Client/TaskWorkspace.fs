@@ -119,6 +119,10 @@ type VisualizationPreview =
       SurfaceAudit: SurfaceAudit option
       CorrectedLinks: float list list list }
 
+type TaskExecutionStrategy =
+    | ObserveMoveHold
+    | ExperimentalStreaming
+
 type VisualizationRequest =
     { Id: Guid
       TaskId: Guid
@@ -128,6 +132,9 @@ type VisualizationRequest =
       Instruction: string
       Endpoint: string
       MinimumTipHeight: float option
+      TableMode: TaskTableMode
+      Table: PolicyWorkspace option
+      Strategy: TaskExecutionStrategy
       Started: int64 }
 
 /// Native model output retained only for inspection, never an execution plan.
@@ -158,6 +165,7 @@ type TaskPipeline =
     | AwaitingReplacement
     | SubmittingPrediction of observationId: Guid
     | RetryPredictionAt of timestamp: int64
+    | RetryTaskObservationAt of timestamp: int64 * reason: string
 
 type TaskMotion =
     | NoTaskMotion
@@ -185,6 +193,16 @@ type VerificationState =
     | WaitingForCompletionHold
     | CheckingStationary of Guid
 
+type TaskCycleState =
+    | CycleObserving
+    | CyclePredicting of Guid
+    | CyclePlanning of Guid
+    | CycleAwaitingAcceptance of Guid
+    | CycleMoving of Guid
+    | CycleVerifying of Guid
+    | CycleHolding
+    | CycleBlocked of string
+
 type TaskRun =
     { Id: Guid
       Generation: Guid
@@ -197,6 +215,8 @@ type TaskRun =
       Started: int64
       Pipeline: TaskPipeline
       Stitching: bool
+      Strategy: TaskExecutionStrategy
+      Cycle: TaskCycleState
       Successor: TaskSuccessor
       ObservationMetadata: string option
       Motion: TaskMotion
@@ -223,6 +243,9 @@ type ServiceReadiness =
     | NotChecked
     | CheckingService
     | ServiceReady
+    | ServiceSingleChunk
+    | ServiceCartesianContinuous
+    | ServicePreviewOnly of string
     | ServiceUnavailable of string
 
 type DiagnosticVerbosity =
@@ -263,6 +286,11 @@ type TaskWorkspace =
       TipHeightSupported: bool
       ModelLedSupported: bool
       ContinuitySupported: bool
+      CartesianSupported: bool
+      CartesianContinuitySupported: bool
+      SequentialSupported: bool
+      CartesianStrategy: TaskExecutionStrategy
+      CycleReport: string
       Cards: TaskCard list
       Run: TaskRun option
       Status: WorkspaceStatus
@@ -300,7 +328,7 @@ type WorkspaceMessage =
     | TaskLimitChanged of string
     | TaskModeChanged of TaskExecutionMode
     | TaskCardModeChanged of Guid * TaskExecutionMode
-    | TaskMotionChecked of string * Result<unit, string>
+    | TaskMotionChecked of string * ServiceReadiness
     | TaskTableModeChanged of TaskTableMode
     | TipHeightEnabledChanged of bool
     | TaskCompletionModeChanged of TaskCompletionMode
@@ -313,10 +341,13 @@ type WorkspaceMessage =
     | StartPreparedTask of Guid
     | StartSingleTask of Guid
     | PreviewContinuousTask of Guid
+    | TaskStrategyChanged of TaskExecutionStrategy
+    | CycleEvidenceWritten of Result<unit, string>
     | VisualizeTask of Guid
     | PreviewTrainingReadyPose
     | VisualizationCaptured of Guid * Result<string, string>
     | VisualizationPredicted of Guid * Result<float list * float list list, string>
+    | VersionedVisualizationPredicted of Guid * Result<PolicyPreviewPrediction, string>
     | PauseTask
     | ResumeTask
     | FreezeRobot
@@ -325,7 +356,7 @@ type WorkspaceMessage =
     | VerifierUrlChanged of string
     | VerifierModelChanged of string
     | CheckTaskServices
-    | TaskServicesChecked of string * string * string * Result<unit, string> * Result<unit, string>
+    | TaskServicesChecked of string * string * string * ServiceReadiness * Result<unit, string>
     | TaskClock of int64
     | TaskWireReceived of string
     | TaskCommandQueued of Guid * string * Result<unit, string>
@@ -333,6 +364,7 @@ type WorkspaceMessage =
     | TaskCameraCaptured of Guid * Guid * Result<string, string>
     | TaskInferenceReady of Guid * Guid * float * Result<float list * float list list, string>
     | DesktopTaskInferenceReady of Guid * Guid * float * Result<float list * float list list, string>
+    | CartesianTaskInferenceReady of Guid * Guid * float * Result<PolicyPreviewPrediction, string>
     | DesktopTaskSubmissionFinished of Guid * Guid * Result<unit, string>
     | TaskVerificationReady of Guid * Guid * bool * float * Result<CompletionEvidence, string>
     | TaskStorageFailed of string
@@ -366,7 +398,10 @@ type WorkspaceEffect =
         latency: float *
         inferenceSeconds: float
     | VerifyTask of Guid * Guid * bool * string * string * string
+    | RecordCycleReceipt of string
+    | SubmitCartesianTask of Guid * Guid * Guid * PolicyPreviewPrediction * float * float
     | ProbeTaskMotion of string
+    | ProbeOperatorModels of Guid * string * string * string * bool
     | ProbeTaskServices of string * string * string
     | CancelTaskRequests
     | CaptureVisualization of Guid
@@ -519,6 +554,11 @@ module TaskWorkspace =
           TipHeightSupported = false
           ModelLedSupported = false
           ContinuitySupported = false
+          CartesianSupported = false
+          CartesianContinuitySupported = false
+          SequentialSupported = false
+          CartesianStrategy = ObserveMoveHold
+          CycleReport = ""
           Cards = []
           Run = None
           Status = WorkspaceIdle
@@ -569,6 +609,16 @@ module TaskWorkspace =
         | WorkspaceActive ->
             match workspace.Run with
             | Some run when run.Returning -> "Returning to start"
+            | Some run when run.Strategy = ObserveMoveHold ->
+                match run.Cycle with
+                | CycleObserving -> "Observing"
+                | CyclePredicting _ -> "Predicting"
+                | CyclePlanning _ -> "Planning"
+                | CycleAwaitingAcceptance _ -> "Awaiting robot acceptance"
+                | CycleMoving _ -> "Moving"
+                | CycleVerifying _ -> "Verifying measured movement"
+                | CycleHolding -> "Holding"
+                | CycleBlocked reason -> reason
             | Some { Verification = WaitingForCompletionHold | CheckingStationary _ } -> "Checking result"
             | Some { Motion = ReviewingMotion(_, false) } -> "Preview ready"
             | Some { Motion = ReviewingMotion(_, true) } -> "Ready to execute"

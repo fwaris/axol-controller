@@ -171,6 +171,7 @@ type OperatorIntent =
 type OperatorStage =
     | OperatorInactive
     | OperatorAwaitSupport of OperatorMode
+    | OperatorCheckingModels of TaskCard
     | OperatorParking of OperatorMode
     | OperatorPreparing of OperatorMode
     | OperatorWaitingNeutral of HeldPoseBinding
@@ -218,6 +219,7 @@ module OperatorStateDefaults =
 type OperatorMessage =
     | RequestOperator of OperatorIntent
     | OperatorParked of Guid * Result<RobotStatus, string>
+    | OperatorModelsChecked of Guid * string * string * string * ServiceReadiness * Result<unit, string>
     | OperatorBasePrepared of Guid * Result<unit, string>
     | OperatorWire of string
     | OperatorTransportFailed of Guid * string

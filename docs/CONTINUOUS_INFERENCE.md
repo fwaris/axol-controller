@@ -1,5 +1,97 @@
 # Continuous inference and validated trajectory stitching
 
+## Avoiding gaps between Cartesian chunks
+
+The November 9 supervised run accepted trajectories but repeatedly held between
+them. Its 7.1–7.9-second planning/acceptance time was multiplied by 1.5 when
+choosing a handoff. After another roughly 1.5 seconds of inference, that estimate
+could not fit the initial 12-second trajectory. Context exchange waited until
+the parent stopped, then rejected the old exposure pose as changed.
+
+Handoff scheduling now uses the measured planning/acceptance time plus the larger
+of 750 ms or 15% as scheduling reserve. This is an estimate, never permission to
+accept a late trajectory: parent identity, handoff time, freshness, tracking and
+movement authority are rechecked as before. A missed window retains the validated
+stop and requests fresh observations in hold, without waiting on an obsolete
+prediction. A scheduled successor is committed before collecting its next input.
+The first Cartesian continuous route requests at least an 18-second horizon;
+joint-action tasks retain their existing horizon policy. Actual duration
+can be shorter due to the reference endpoint, geometry or observation lifetime.
+No trajectory is extended beyond its validated path or original expiry.
+
+Offline replay of consecutive retained cup predictions produced a 17.3-second
+moving successor, with zero position/velocity/acceleration mismatch at its initial
+boundary. Independent Python polynomial/tool/dynamics checks passed; the real SDK
+collision solver was unavailable in that local audit, while F# geometry validation
+passed. Net hand displacement was about 10–11 mm in this segment. This verifies
+the joining behavior, not completion of the cup task or physical smoothness.
+The raw successor's translation polyline is approximately 387 mm for the left
+hand and 422 mm for the right, although its first-to-last displacements are only
+55 mm and 84 mm. Prediction oscillation therefore remains a separate source of
+slow net progress under the existing speed limits; the scheduling change does
+not increase those limits or relax Cartesian target tolerances.
+
+## Desktop planning startup and transfer timing
+
+The November 9 cup run repeatedly predicted without moving. Its first desktop
+context request arrived before the robot's 30.5-second read-only validator warm-up
+finished. Later desktop uploads closed at their fixed 12-second deadline. Offline
+replay of that run's first retained Cartesian prediction took 11.1–11.5 seconds
+on this PC before delivery, leaving little allowance for serialization and jitter.
+
+The adapter now returns an observation retry while warming, obtaining a new
+camera/pose observation afterward instead of running inference against an
+unready validator. Warm-up failures are reported explicitly. Continuous IK
+uses a two-second search budget and retains only its contiguous solved prefix;
+Preview and One chunk retain eight seconds. That same recorded input took
+5.2–5.3 seconds in the initial offline comparison. Eight retained Cartesian
+cup-task predictions then all planned successfully in 5.25–5.32 seconds, each
+retaining a contiguous 29–30-target prefix. These are offline measurements, not
+network latency percentiles or evidence of manipulation success.
+
+Desktop trajectory transfer has a separate negotiated allowance of at most
+20 seconds, shortened to the remaining observation lifetime. Both endpoints
+enforce it; cancellation, identity, freshness and complete trajectory validation
+still apply. It does not change the 500 ms movement-authority budget or any
+robot-local deadline. Three stationary context/planning/upload failures stop
+retrying and show the actual cause rather than infer indefinitely.
+
+Default-level rolling logs record context exchange, model loading, trajectory
+planning and upload separately. Robot diagnostics include transfer failures and
+authority packet arrival gaps alongside UI snapshot age, allowing transport
+jitter to be distinguished from stale operator input. Logs exclude camera
+pixels, instructions and credentials.
+
+Cartesian policies now use this same pipeline when the server advertises
+`continuous_v1` and the adapter negotiates `cartesian_continuity_version: 1`.
+Fixed observation-anchored tool targets are resolved near the measured/committed
+posture before entering the joint-trajectory planner. No extra joint smoothing
+may exceed the Cartesian target audit. Both implementations validate corrected
+waypoints and the complete C2 handoff/stopping path. See
+[Cartesian policy](CARTESIAN_POLICY.md) for the contract, rollout and rollback.
+
+## Fresh observations after initialization
+
+Tasks negotiate `observation_retry_version: 1`. Inputs must have been exposed
+after that explicit task Start, so frames exposed during gripper initialization
+are not used. Joint-history lookup uses the closest sensor timestamps even if
+feedback was polled out of timestamp order. The existing 100 ms interpolation
+gap and 50 ms nearest-sample bounds are unchanged.
+
+If only this exposure/pose match is unavailable, the adapter reports
+`task_observation_retry` and the app captures a fresh frame set after 200 ms.
+The rejected frame never enters inference. Both One chunk and Continuous retain
+their current intent; a committed trajectory and its validated stop remain
+unchanged. This is not rearming: faults, stale arm feedback, camera identity
+changes, authority loss, Stop, Freeze and the task time limit still revoke or
+stop execution through their existing paths. Legacy clients retain their old
+rejection behavior until the retry protocol is explicitly negotiated.
+
+Structured diagnostics include a reason code, capture age, actual sample gap,
+distances to surrounding feedback and history size. A persistent matching failure
+at the task deadline keeps that reason in the visible error. These fields use
+the existing bounded rolling logs; no image payloads or credentials are logged.
+
 Continuous tasks predict while the robot executes. One inference request runs at a time; its next request captures fresh observations. A single latest unplanned prediction replaces older unplanned results. Validation is allowed to finish, and one independently validated successor waits for its robot-clock handoff. There is no accumulated action queue and no sampler/checkpoint change.
 
 ## Trajectory processing
@@ -296,7 +388,8 @@ splayed route with 113 marked intersecting cells and its existing 2 mm travel
 margin; no override was approved, hold was not enabled and no movement was
 commanded. The recovery therefore remains operator-controlled and has not been
 physically commissioned. Splayed destination selection still uses the normal
-scene minimum plus its existing 8 mm settling reserve.
+scene minimum plus 15 mm settling reserve, including when Set pose route checks
+are overridden. This does not change the 5 mm task path reserve.
 
 
 ## Clear approaches near the planning reserve (November 7 follow-up)
@@ -387,3 +480,72 @@ that route in blue, retained raw geometry and the table plane, and remained
 attached while scrubbing, with all three camera tiles live. Robot-side status
 confirmed `readonly`, `enabled: false`, no fault. No motor command or physical
 manipulation trial was performed; Start still plans from fresh measurements.
+
+
+### Handoff-relative approach progress (November 8)
+
+The retained cup run oscillated during partial Cartesian approaches. The repair
+was solved from the future acknowledged handoff posture, but the continuous
+reference was rebuilt from the older observation posture. Increasing retiming
+could place the joining target behind the already committed motion.
+
+`cartesian_table_retarget_v6` binds partial approaches to a `handoff_approach`
+reference origin with zero reference offset. The observation timestamps still
+bound the unchanged freshness window. Position, velocity and acceleration at
+the join still come exactly from the acknowledged parent, and the parent ID,
+start time, whole modified path and complete stopping reserve are independently
+checked. Full prediction sequences retain their observation timeline and jaw
+ordering; they are not restarted at row zero by this change. A mismatched older
+retarget policy is rejected.
+
+Near the clearance boundary, the bounded search retains a feasible small
+approach while continuing to try larger fractions. It selects the largest
+validated fraction found within the existing four-second IK budget. Failure of
+another candidate cannot discard the retained valid candidate. Every new
+approach starts from the committed handoff (or fresh measured hold), so progress
+is carried by that bound posture rather than an unbounded queue or restored
+motion intent. Partial approaches hold the committed jaws. Reaching the cup and
+issuing its grasp sequence still require suitable fresh predictions.
+
+The adapter computes compact `approach_progress` diagnostics in its isolated
+validation worker: horizontal remaining distance before/after, planned advance,
+vertical change, chosen fraction and reference origin. Less than 0.5 mm of
+planned horizontal advance is marked `limited_progress`; this is diagnostic,
+not a completion verdict or new movement authority. `approach_planned`, handoff
+parent/time/measured joints and stopped-prefix measured joints appear in the
+existing bounded timing trace. No extra FK work is added to each motor tick.
+
+`cup-handoff-predictions.json` retains the eight numeric cup-task captures in
+record-time order. The regression replays their raw predictions using simulated
+execution of each accepted parent, with earlier observation state and later
+handoff state. It checks independent acceptance, horizontal progress, exact
+boundary derivatives, unchanged partial-approach jaws, full clearance and
+stopping, plus forged origin/offset/parent and obsolete-policy rejection. This
+is an open-loop numerical replay, not proof of grasp success: real subsequent
+images will differ after the corrected movement. The recorded 500 ms authority
+expiry was a separate network stall; its deadline and all local guards are
+unchanged.
+
+
+Verification: 491 F# tests passed. The full Python suite ran 450 tests in
+570.7 seconds, with 448 passing and two environment-dependent skips. Fantomas,
+the benchmark consumer build, and the normal Debug app build passed. Eight
+chronological cup replays passed independent local adapter acceptance; one
+measured replay advanced the left hand about 62 mm, with both hands reducing
+horizontal target distance on every accepted prefix.
+
+Matching app/adapter builds were deployed through the normal connection flow.
+A non-privileged read-only SSH check confirmed installed adapter/pose-asset
+hashes. A fresh read-only Windows cup Preview displayed the corrected route,
+raw clearance warning and table plane; scrubbing preserved the view and all
+three camera tiles remained live. The connection remained read-only, with
+wheels disabled and disarmed. No physical motion was started. An additional
+privileged on-robot replay/upload of recordings was not performed because
+approval review rejected that optional audit; recorded-data acceptance tests
+ran locally against the retained SDK 0.2.37 geometry.
+# Initial Cartesian commissioning
+
+Cartesian tasks now default to [Observe → Move → Hold](SEQUENTIAL_TASKS.md).
+Continuous repeats short stationary-observation cycles; the streaming implementation
+described below remains available as an experimental strategy in Setup → Models.
+

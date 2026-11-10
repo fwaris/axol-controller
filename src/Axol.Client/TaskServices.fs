@@ -158,7 +158,7 @@ module TaskVision =
             |> Seq.toList
 
 module private DesktopTaskWire =
-    let receive (socket: ClientWebSocket) (cancellation: CancellationToken) =
+    let receive (socket: Axol.LiveKit.SessionSocket) (cancellation: CancellationToken) =
         task {
             use stream = new MemoryStream()
             let buffer = Array.zeroCreate<byte> 8192
@@ -203,8 +203,36 @@ module private DesktopTaskWire =
 
         stream.ToArray()
 
+/// Timing stages contain no prediction payload or movement authority.
+type TaskPlanningStage =
+    | PlanningConnection
+    | PlanningContext
+    | PlanningModel
+    | PlanningTrajectory
+    | PlanningUpload
+
+type TaskPlanningTiming =
+    { RunId: Guid
+      ObservationId: Guid
+      Stage: TaskPlanningStage
+      Seconds: float
+      TotalSeconds: float
+      Succeeded: bool }
+
+module TaskPlanningBudget =
+    let seconds (root: JsonElement) : float =
+        let seconds =
+            match root.TryGetProperty "planning_budget_seconds" with
+            | true, value -> value.GetDouble()
+            | _ -> 12.
+
+        if not (Double.IsFinite seconds) || seconds <= 0. || seconds > 20. then
+            invalidOp "Invalid desktop planning transfer allowance"
+
+        seconds
+
 /// Cancellation resources stay at the IO boundary; callbacks retain run identity.
-type TaskServices() =
+type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
     let gate = obj ()
     let mutable current: (Guid * CancellationTokenSource) option = None
     let mutable taskModel: MotionModel option = None
@@ -258,15 +286,71 @@ type TaskServices() =
     member _.Predict(run, endpoint, instruction, observation, cameras) =
         task {
             let started = Stopwatch.GetTimestamp()
-            let! result = PolicyClient.predictWithCancellation endpoint instruction observation cameras (token run)
-            return Stopwatch.GetElapsedTime(started).TotalSeconds, result
+            let! result = PolicyClient.predictTaskWithCancellation endpoint instruction observation cameras (token run)
+            let seconds = Stopwatch.GetElapsedTime(started).TotalSeconds
+            use captured = JsonDocument.Parse observation
+            let cycle = captured.RootElement.GetProperty("id").GetGuid()
+
+            do!
+                System.Threading.Tasks.Task.Run(fun () ->
+                    CycleRecording.json
+                        cycle
+                        "inference.json"
+                        {| run_id = run
+                           observation_id = cycle
+                           stage = "inference"
+                           seconds = seconds
+                           recorded_at = DateTimeOffset.UtcNow
+                           error =
+                            match result with
+                            | Error reason -> Some reason
+                            | Ok _ -> None |})
+
+            return seconds, result
         }
 
-    member _.PlanTask(run, observation, generation, simulation, getAccess, actions, latency, inferenceSeconds) =
+    member _.PredictPreview(run, endpoint, instruction, observation, cameras) =
+        PolicyClient.predictPreviewWithCancellation endpoint instruction observation cameras (token run)
+
+    member _.PlanTask
+        (
+            run,
+            observation,
+            generation,
+            simulation,
+            getAccess,
+            actions,
+            cartesian: JsonElement option,
+            latency,
+            inferenceSeconds
+        ) =
         async {
             do! Async.SwitchToThreadPool()
             let cancellation = currentToken run
             let mutable stage = "connection"
+            let began = Stopwatch.GetTimestamp()
+            let mutable stageAt = began
+            let mutable timingStage = PlanningConnection
+
+            let record succeeded =
+                let now = Stopwatch.GetTimestamp()
+
+                planningTimed
+                |> Option.iter (fun report ->
+                    report
+                        { RunId = run
+                          ObservationId = observation
+                          Stage = timingStage
+                          Seconds = Stopwatch.GetElapsedTime(stageAt, now).TotalSeconds
+                          TotalSeconds = Stopwatch.GetElapsedTime(began, now).TotalSeconds
+                          Succeeded = succeeded })
+
+                stageAt <- now
+
+            let advance name next =
+                record true
+                stage <- name
+                timingStage <- next
 
             try
                 cancellation.ThrowIfCancellationRequested()
@@ -279,9 +363,9 @@ type TaskServices() =
                         task {
                             use budget = CancellationTokenSource.CreateLinkedTokenSource cancellation
                             budget.CancelAfter(TimeSpan.FromSeconds 30.)
-                            use socket = new ClientWebSocket()
+                            use socket = new Axol.LiveKit.SessionSocket()
                             do! socket.ConnectAsync(access.TaskEndpoint, budget.Token)
-                            stage <- "context exchange"
+                            advance "context exchange" PlanningContext
                             let cached = lock gate (fun () -> taskModel)
 
                             let hello =
@@ -292,14 +376,19 @@ type TaskServices() =
                                        run_id = run
                                        observation_id = observation
                                        actions = actions
+                                       cartesian = cartesian
                                        latency_budget = latency
                                        inference_seconds = inferenceSeconds
                                        profile_id = cached |> Option.map _.ProfileId |}
 
                             do! socket.SendAsync(ReadOnlyMemory hello, WebSocketMessageType.Text, true, budget.Token)
                             use! reply = DesktopTaskWire.receive socket budget.Token
-                            stage <- "planning"
+                            advance "planning" PlanningModel
                             let root = reply.RootElement
+                            let planningSeconds = TaskPlanningBudget.seconds root
+
+                            use planningBudget = CancellationTokenSource.CreateLinkedTokenSource budget.Token
+                            planningBudget.CancelAfter(TimeSpan.FromSeconds planningSeconds)
                             let fingerprint = MotionJson.text (root.GetProperty "profile_id")
 
                             let model =
@@ -326,28 +415,73 @@ type TaskServices() =
                                 invalidOp "Desktop task profile or mode changed"
 
                             let request = MotionJson.text (root.GetProperty "request")
+
+                            do!
+                                System.Threading.Tasks.Task.Run(fun () ->
+                                    use recorded = JsonDocument.Parse request
+                                    CycleRecording.json observation "planning-request.json" recorded.RootElement)
+
                             let context = JsonSerializer.SerializeToElement {| |}
+                            advance "planning" PlanningTrajectory
 
                             let! plan =
-                                MotionPlanning.plan MotionPlanning.defaults model request context ignore budget.Token
-                                |> fun work -> Async.StartAsTask(work, cancellationToken = budget.Token)
+                                MotionPlanning.plan
+                                    MotionPlanning.defaults
+                                    model
+                                    request
+                                    context
+                                    ignore
+                                    planningBudget.Token
+                                |> fun work -> Async.StartAsTask(work, cancellationToken = planningBudget.Token)
+
+                            do!
+                                System.Threading.Tasks.Task.Run(fun () ->
+                                    CycleRecording.json observation "trajectory.json" plan)
 
                             let payload = DesktopTaskWire.pack plan
-                            stage <- "submission"
+                            advance "submission" PlanningUpload
 
                             do!
                                 socket.SendAsync(
                                     ReadOnlyMemory payload,
                                     WebSocketMessageType.Binary,
                                     true,
-                                    budget.Token
+                                    planningBudget.Token
                                 )
 
-                            use! _receipt = DesktopTaskWire.receive socket budget.Token
+                            use! _receipt = DesktopTaskWire.receive socket planningBudget.Token
+
+                            do!
+                                System.Threading.Tasks.Task.Run(fun () ->
+                                    CycleRecording.json
+                                        observation
+                                        "upload.json"
+                                        {| run_id = run
+                                           observation_id = observation
+                                           uploaded = true
+                                           elapsed_seconds = Stopwatch.GetElapsedTime(began).TotalSeconds |})
+
+                            record true
                             return Ok()
                         }
                         |> Async.AwaitTask
             with error ->
+                record false
+
+                try
+                    do!
+                        System.Threading.Tasks.Task.Run(fun () ->
+                            CycleRecording.json
+                                observation
+                                "rejection.json"
+                                {| run_id = run
+                                   stage = stage
+                                   reason = MotionGeometry.errorText error
+                                   elapsed_seconds = Stopwatch.GetElapsedTime(began).TotalSeconds |})
+                        |> Async.AwaitTask
+                with _ ->
+                    ()
+
                 return Error $"Desktop task {stage} failed. {MotionGeometry.errorText error}"
         }
         |> Async.StartAsTask
@@ -368,7 +502,7 @@ type TaskServices() =
     member _.ProbeMotion(motionEndpoint: string) =
         task {
             use budget = new CancellationTokenSource(TimeSpan.FromSeconds 25.)
-            return! PolicyVllm.probe motionEndpoint budget.Token
+            return! PolicyVllm.readiness motionEndpoint budget.Token
         }
 
     member this.Probe(motionEndpoint: string, visionEndpoint: string, model: string) =
@@ -382,23 +516,27 @@ type TaskServices() =
 
             let! motionResult = motion
 
-            let! vision =
-                TaskVision.evaluate
-                    visionEndpoint
-                    model
-                    "A cup has been moved to its marked target. This probe image contains no evidence; report uncertain."
-                    [ "probe", blank ]
-                    budget.Token
+            match motionResult with
+            | ServicePreviewOnly _
+            | ServiceUnavailable _ -> return motionResult, Ok()
+            | _ ->
+                let! vision =
+                    TaskVision.evaluate
+                        visionEndpoint
+                        model
+                        "A cup has been moved to its marked target. This probe image contains no evidence; report uncertain."
+                        [ "probe", blank ]
+                        budget.Token
 
-            let visionResult =
-                vision
-                |> Result.bind (fun e ->
-                    if e.Verdict = CannotVerify then
-                        Ok()
-                    else
-                        Error "Vision readiness probe did not acknowledge missing evidence")
+                let visionResult =
+                    vision
+                    |> Result.bind (fun e ->
+                        if e.Verdict = CannotVerify then
+                            Ok()
+                        else
+                            Error "Vision readiness probe did not acknowledge missing evidence")
 
-            return motionResult, visionResult
+                return motionResult, visionResult
         }
 
     interface IDisposable with

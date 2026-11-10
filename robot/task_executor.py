@@ -14,6 +14,23 @@ import numpy as np
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace, TASK_EXECUTION_POLICY, JOINT_TARGET_POLICY, TASK_OBSERVATION_TIMEOUT, TASK_OBSERVATION_RESERVE
 from task_trajectory import sample, braking_samples, STOP_TIME
 from tip_height import height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
+from pose_history import at_exposure, PoseHistoryUnavailable
+from sequential_cycle import STRATEGY, strategy, describe, progress_outcome
+
+def desktop_upload_budget(age):
+    """Transfer only; never renews observation lifetime or movement authority."""
+    if not math.isfinite(age) or age<0:
+        raise ValueError('Invalid desktop observation age')
+    seconds=min(20.,TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-2.-age)
+    if seconds<=0:
+        raise ValueError('Desktop prediction needs a fresh observation')
+    return seconds
+
+def handoff_delay(planning_seconds):
+    """Measured end-to-end work plus a scheduling reserve, not motion authority."""
+    if not math.isfinite(planning_seconds) or planning_seconds<0:
+        raise ValueError('Invalid measured planning latency')
+    return max(.75,planning_seconds+max(.75,.15*planning_seconds))
 
 class TaskExecutor:
     def __init__(self, owner):
@@ -39,16 +56,36 @@ class TaskExecutor:
         self.braking=False
         self.visualization=None
         self.visualization_job=None
+        self.cycle=None
+        self.cycle_history=[]
+        self.cycle_rejections=0
+
+    def sequential(self):
+        return bool(self.run and self.run.get('execution_strategy')==STRATEGY)
 
     def continuous(self):
         return bool(self.run and self.run.get('continuity_version')==1)
+
+    def continuation_wait(self):
+        c=self.owner
+        if not self.continuous():return None
+        if self.pending is not None:
+            return 'Waiting for the committed handoff before capturing fresh views'
+        if (c.state.phase=='moving' and
+                c.clock()+handoff_delay(self.planning_latency)+STOP_TIME>=c.state.started+c.state.plan['duration']):
+            return 'Finishing the validated stop; fresh views will be captured in hold'
+        return None
 
     def diagnostic(self,kind,**values):
         self.trace.append(dict(at=self.owner.clock(),kind=kind,**values))
 
     def event(self, kind, **values):
         value=dict(kind="task_"+kind,run_id=(self.run or {}).get("id"),**values)
-        if self.continuous():
+        if self.sequential() and self.observation:
+            value.setdefault('cycle_id',self.observation['id'])
+            value.setdefault('observation_id',self.observation['id'])
+            value.setdefault('at',self.owner.clock())
+        if self.continuous() or self.sequential():
             if len(self.deliveries)>=32:raise ValueError('Continuous task event backlog exceeded')
             self.deliveries.append(value)
         else:self.owner.policy_delivery=value
@@ -68,6 +105,7 @@ class TaskExecutor:
         self.braking=False
         self.latest_prediction=None;self.active_observation=None;self.pending_observation=None
         self.desktop_offer=None
+        self.cycle=None;self.cycle_history=[];self.cycle_rejections=0
         self.deliveries.clear()
         operation=self.owner.operation
         try: current=asyncio.current_task()
@@ -115,7 +153,7 @@ class TaskExecutor:
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=1,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,sequential_cycle_version=1,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -125,6 +163,9 @@ class TaskExecutor:
             if c.state.phase not in ("holding","ready"):
                 raise ValueError("Freeze and wait for holding before starting a task")
             intent=message.get('execution_intent') or None
+            sequential=strategy(message)
+            if sequential and (message.get('desktop_plan_version')!=1 or intent not in ('one_chunk','continuous')):
+                raise ValueError('Sequential cycles require explicit desktop execution intent')
             continuity=message.get('continuity_version')
             if continuity is not None and (type(continuity) is not int or continuity!=1 or intent!='continuous'):
                 raise ValueError('Matching explicit continuous stitching support required')
@@ -141,6 +182,17 @@ class TaskExecutor:
             desktop=message.get('desktop_plan_version')
             if desktop is not None and (type(desktop) is not int or desktop!=1 or intent is None):
                 raise ValueError('Matching desktop task planning support required')
+            cartesian=message.get('cartesian_execution_version')
+            observation_retry=message.get('observation_retry_version')
+            if observation_retry is not None and (type(observation_retry) is not int or observation_retry!=1):
+                raise ValueError('Unsupported observation retry version')
+            if cartesian is not None:
+                from cartesian_preview import execution_mode
+                execution_mode(message)
+                if desktop!=1 or intent not in ('one_chunk','continuous'):
+                    raise ValueError('Cartesian execution requires a matching explicit desktop task')
+            elif message.get('cartesian_continuity_version') is not None:
+                raise ValueError('Unexpected Cartesian continuity support')
             floor=height_floor(message)
             check_rows(c.backend.model,[c.state.measured],floor)
             run_id=str(uuid.UUID(message["run_id"]))
@@ -160,9 +212,10 @@ class TaskExecutor:
                 c.operator.token=message['operator_token'];c.operator.mode='arms'
             c.remote_authority.begin(message)
             c.state=replace(c.state,last_authority=now)
-            self.run=dict(id=run_id,deadline=now+limit,mode=mode,table_mode=table_mode,workspace=table,execution_intent=intent,operator_token=message.get("operator_token"),
+            self.run=dict(id=run_id,deadline=now+limit,observation_after=now,observation_retry_version=observation_retry,mode=mode,table_mode=table_mode,workspace=table,execution_intent=intent,operator_token=message.get("operator_token"),
                           task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True,
-                          continuity_version=continuity,desktop_plan_version=desktop)
+                          execution_strategy=STRATEGY if sequential else None,continuity_version=continuity,desktop_plan_version=desktop,cartesian_execution_version=cartesian,
+                          cartesian_continuity_version=message.get('cartesian_continuity_version'))
             bind_height(self.run,message)
             if kind=="task_return":
                 action=dict(kind="task_return",run_id=run_id,state=native(np.asarray(c.state.measured),c.backend.grippers).tolist(),
@@ -175,9 +228,29 @@ class TaskExecutor:
             return
         self.check_identity(message)
         if kind=="task_observe":
+            if self.run.get('desktop_plan_version')==1 and c.desktop_profile is None:
+                error=c.desktop_warmup_error
+                if error:
+                    raise ValueError('Desktop planner warmup failed: '+error)
+                if self.run.get('observation_retry_version')!=1:
+                    raise ValueError('Desktop planner is warming; acquire fresh views when ready')
+                # Do not send an observation to inference until its downstream
+                # validator is ready. Reuse the negotiated, authority-neutral
+                # retry path and obtain a NEW capture once warmup completes.
+                self.observation=None
+                self.event('observation_retry',version=1,code='planner_warming',
+                    reason='Preparing trajectory validation; waiting for fresh observations')
+                return
+            wait=self.continuation_wait()
+            if wait and self.run.get('observation_retry_version')==1:
+                self.observation=None
+                self.event('observation_retry',version=1,code='continuation_window',reason=wait)
+                return
             if self.braking: raise ValueError("Wait for controlled hold")
             if self.run.get('execution_intent') and not self.continuous() and c.state.phase=='moving':
                 raise ValueError('Wait for task hold before capturing fresh observations')
+            if self.sequential() and (self.cycle is not None or c.state.phase not in ('holding','ready')):
+                raise ValueError('Wait for verified hold before capturing the next cycle')
             cameras=message["cameras"]
             await c.read_state()
             times=c.task_snapshot_times(cameras)
@@ -187,23 +260,31 @@ class TaskExecutor:
             self.run["camera_sources"]=sources
             seen=sum(times)/len(times)
             if max(times)-min(times)>.15: raise ValueError("Policy views are not synchronized within 150 ms")
-            history=list(self.pose_history)
-            if not history: raise ValueError("Measured pose history unavailable")
-            before=[x for x in history if x[0]<=seen]
-            after=[x for x in history if x[0]>=seen]
-            if before and after:
-                a,b=before[-1],after[0]
-                if b[0]-a[0]>.1: raise ValueError("Pose history gap at camera exposure")
-                state=a[1] if b[0]==a[0] else a[1]+(b[1]-a[1])*(seen-a[0])/(b[0]-a[0])
-            else:
-                nearest=min(history,key=lambda x:abs(x[0]-seen))
-                if abs(nearest[0]-seen)>.05: raise ValueError("Camera/pose timestamp mismatch")
-                state=nearest[1]
+            try:
+                if self.run.get('observation_retry_version')==1 and seen<self.run['observation_after']:
+                    raise PoseHistoryUnavailable('Waiting for a camera frame captured after task preparation',
+                        'before_task_start',before_start_ms=(self.run['observation_after']-seen)*1000)
+                state=at_exposure(list(self.pose_history),seen)
+            except PoseHistoryUnavailable as error:
+                self.diagnostic('observation_pose_unavailable',code=error.code,
+                    capture_age_ms=(c.clock()-seen)*1000,**error.timing)
+                if self.run.get('observation_retry_version')!=1:
+                    raise
+                self.observation=None
+                self.event('observation_retry',version=1,code=error.code,reason=str(error),
+                    capture_age_ms=(c.clock()-seen)*1000,**error.timing)
+                return
             self.observation=dict(id=str(uuid.uuid4()),seen=seen,state=state.tolist(),cameras=cameras,
                 generation=c.state.generation,model_id=c.backend.model.id,
                 transfer_age_ms=(c.clock()-min(times))*1000)
+            if self.sequential():
+                self.observation['execution_strategy']=STRATEGY
             if self.run.get("desktop_plan_version")==1:
                 self.observation["desktop_plan_version"]=1
+            if self.run.get('cartesian_execution_version')==1:
+                self.observation.update(cartesian_execution_version=1,execution_intent=self.run['execution_intent'])
+                if self.continuous():
+                    self.observation.update(continuity_version=1,cartesian_continuity_version=self.run['cartesian_continuity_version'])
             self.diagnostic("observation",observation_id=self.observation["id"],age_ms=(now-seen)*1000)
             self.event("observation",observation=self.observation)
         elif kind=="task_predict":
@@ -235,7 +316,7 @@ class TaskExecutor:
                 if self.run["mode"]!="continuous" or self.pending:
                     raise ValueError("Only one continuous replacement is allowed")
                 plan=c.state.plan
-                handoff=now+max(.75,self.planning_latency*1.5+.25)
+                handoff=now+handoff_delay(self.planning_latency)
                 if handoff+STOP_TIME>=c.state.started+plan["duration"]:
                     raise ValueError("Insufficient validated motion remains for replacement")
                 q,v,a=sample(plan,handoff-c.state.started)
@@ -300,21 +381,18 @@ class TaskExecutor:
             seen=sum(times)/len(times)
             if max(times)-min(times)>.15:
                 raise ValueError("Visualization views are not synchronized within 150 ms")
-            history=list(self.pose_history)
-            before=[x for x in history if x[0]<=seen]
-            after=[x for x in history if x[0]>=seen]
-            if before and after:
-                a,b=before[-1],after[0]
-                if b[0]-a[0]>.1: raise ValueError("Pose history gap at camera exposure")
-                state=a[1] if b[0]==a[0] else a[1]+(b[1]-a[1])*(seen-a[0])/(b[0]-a[0])
-            else:
-                if not history: raise ValueError("Measured pose history unavailable")
-                nearest=min(history,key=lambda x:abs(x[0]-seen))
-                if abs(nearest[0]-seen)>.05: raise ValueError("Camera/pose timestamp mismatch")
-                state=nearest[1]
+            state=at_exposure(list(self.pose_history),seen)
             obs=dict(id=str(uuid.uuid4()),seen=seen,state=state.tolist(),cameras=cameras,
-                     generation=c.state.generation,model_id=c.backend.model.id)
+                     generation=c.state.generation,model_id=c.backend.model.id,cartesian_preview_version=1)
+            strategy=message.get('preview_strategy','streaming')
+            if strategy not in ('streaming',STRATEGY): raise ValueError('Unknown preview strategy')
+            obs['preview_strategy']=strategy
             bind_height(obs,message)
+            # Preview is read-only, but measured geometry must still belong to
+            # this parked base frame. Legacy previews have no table model.
+            environment=dict(message,table_mode=message.get('table_mode','model_led'))
+            obs['table_mode']=environment['table_mode']
+            obs['workspace']=c.operator.environment(environment)
             self.visualization=dict(request_id=request_id,epoch=c.state.epoch,observation=obs,
                                     grippers_measured=c.backend.simulation or c.policy_initialized)
             c.policy_delivery=dict(kind="task_visualization_observation",request_id=request_id,observation=obs)
@@ -325,13 +403,24 @@ class TaskExecutor:
                 or c.clock()-current["observation"]["seen"]>30):
                 raise ValueError("Expired or superseded visualization observation")
             c.check_policy_cameras(current["observation"]["cameras"],compare_sequence=False)
+            cartesian=message.get('cartesian')
+            if cartesian is not None:
+                from cartesian_preview import bind
+                bind(cartesian,current['observation'],c.backend.model)
+                if message.get('actions') != cartesian['actions']:
+                    raise ValueError('Cartesian preview values changed')
             current["consumed"]=True
-            self.visualization_job=asyncio.create_task(self.render_visualization(current,message["actions"]))
+            self.visualization_job=asyncio.create_task(self.render_visualization(current,message["actions"],cartesian))
 
-    async def render_visualization(self,current,actions):
+    async def render_visualization(self,current,actions,cartesian=None):
         c=self.owner;obs=current["observation"]
         try:
             action=bind_height(dict(kind="task_visualization",state=obs["state"],actions=actions),obs)
+            action.update(table_mode=obs.get('table_mode','model_led'),workspace=obs.get('workspace'))
+            if cartesian is not None:
+                action['cartesian']=cartesian
+                action['preview_strategy']=obs.get('preview_strategy','streaming')
+                if action['preview_strategy']==STRATEGY: action['reserve_entry_version']=1
             result=await c.planning_session.request(dict(start=obs["state"],action=action))
             if self.visualization is not current or c.state.epoch!=current["epoch"]: return
             self.require_visualization()
@@ -341,6 +430,9 @@ class TaskExecutor:
             value=result["plan"]
             if value.get("visualization_only") is not True or value["model_id"]!=c.backend.model.id:
                 raise ValueError("Visualization/model mismatch")
+            if cartesian is not None:
+                from cartesian_preview import audit
+                audit(value.get('cartesian_ik'),cartesian,obs,c.backend.model)
             # This result is never assigned to c.state.plan or a task run.
             c.policy_delivery=dict(kind="task_visualization_ready",request_id=current["request_id"],
                 generation=c.state.generation,epoch=c.state.epoch,grippers_measured=current["grippers_measured"],
@@ -362,9 +454,17 @@ class TaskExecutor:
         self.schedule_continuous()
         c=self.owner
         now=c.clock()
+        if self.sequential():
+            try: self.verify_cycle(now)
+            except ValueError as error: self.pause(str(error),failed=True)
         if self.run is None or now-getattr(self,"feedback_at",0)<.1: return None
         self.feedback_at=now
         q=np.asarray(c.state.measured)
+        if self.sequential() and self.cycle is not None and c.state.phase=='moving':
+            samples=self.cycle.setdefault('samples',[])
+            if len(samples)<64:
+                samples.append(dict(elapsed=now-self.cycle['started'],state=native(q,c.backend.grippers).tolist(),
+                                    target=native(np.asarray(c.target),c.backend.gripper_target).tolist()))
         frames=c.backend.model.transforms(q)
         tips=c.backend.model.tips(q)
         links=[frames[f"{side}_{name}"][:3,3].tolist() for side in ("left","right")
@@ -397,11 +497,21 @@ class TaskExecutor:
         if type(latency) not in (int, float) or not 0.1 <= latency <= 120.:
             raise ValueError("Invalid desktop task latency budget")
         rows = message.get("actions")
+        cartesian = message.get('cartesian')
+        width = 20 if cartesian is not None else 16
         if (not isinstance(rows, list) or len(rows) != 32
-                or any(not isinstance(row, list) or len(row) != 16 or
+                or any(not isinstance(row, list) or len(row) != width or
                        any(type(q) not in (int, float) or not math.isfinite(q) for q in row) for row in rows)):
             raise ValueError("Desktop prediction requires 32 finite native action rows")
         run = self.run
+        if cartesian is not None:
+            from cartesian_preview import bind, execution_mode
+            execution_mode(run)
+            bind(cartesian,obs,c.backend.model)
+            if rows!=cartesian['actions']:
+                raise ValueError('Cartesian prediction values changed')
+        elif run.get('cartesian_execution_version') is not None:
+            raise ValueError('Cartesian task cannot submit native predictions')
         action = dict(
             kind="task_policy", run_id=run["id"], state=obs["state"], actions=rows,
             observation_id=obs["id"], workspace=run["workspace"], table_mode=run["table_mode"],
@@ -409,13 +519,20 @@ class TaskExecutor:
             operator_token=run["operator_token"], task_execution_policy=TASK_EXECUTION_POLICY,
             joint_target_policy=JOINT_TARGET_POLICY)
         bind_height(action, run)
+        if self.sequential():
+            action['execution_strategy']=STRATEGY
+            action['reserve_entry_version']=1
+        if cartesian is not None:
+            action.update(cartesian=cartesian,cartesian_execution_version=1)
+            if self.continuous():
+                action['cartesian_continuity_version']=1
         if self.continuous():
             action["continuity_version"] = 1
         parent = c.state.plan if c.state.phase == "moving" else None
         if parent is not None:
             if not self.continuous():
                 raise ValueError("Wait for task hold before planning a single chunk")
-            delay = max(.75, self.planning_latency * 1.5 + .25)
+            delay = handoff_delay(self.planning_latency)
             handoff = now + delay
             if handoff + STOP_TIME >= c.state.started + parent["duration"]:
                 raise ValueError("Next prediction missed the validated handoff horizon")
@@ -433,9 +550,12 @@ class TaskExecutor:
 
     async def serve_desktop(self, socket, token, is_owner):
         from app_motion_bridge import MAX_TASK_UPLOAD
+        from websockets.exceptions import ConnectionClosed
 
         c = self.owner
         offer = None
+        stage='handshake'
+        began=c.clock()
         try:
             raw = await asyncio.wait_for(socket.recv(), 3.)
             if not isinstance(raw, str) or len(raw.encode("utf-8")) > 65536:
@@ -445,6 +565,7 @@ class TaskExecutor:
                     or not isinstance(message.get("token"), str) or not hmac.compare_digest(message["token"], token)):
                 raise ValueError("Desktop task authentication refused")
             obs, age = self.desktop_observation(message)
+            stage='context'
             run, epoch = self.run, c.state.epoch
             if self.desktop_offer is not None:
                 raise ValueError("Another desktop trajectory is in flight")
@@ -458,9 +579,12 @@ class TaskExecutor:
                 profile = getattr(c, "desktop_profile", None)
                 busy = self.pending is not None or self.braking or (c.operation is not None and not c.operation.done())
                 now = c.clock()
-                if c.state.phase == "moving" and self.continuous():
-                    delay = max(.75, self.planning_latency * 1.5 + .25)
-                    busy |= now + delay + STOP_TIME >= c.state.started + c.state.plan["duration"]
+                wait=self.continuation_wait()
+                if wait:
+                    # This observation belongs to the moving parent. Waiting
+                    # until it stops would reject it as a stationary pose and
+                    # waste the entire remaining trajectory. Retry with NEW views.
+                    raise ValueError(wait)
                 if profile is not None and not busy:
                     break
                 if asyncio.get_running_loop().time() >= deadline:
@@ -468,11 +592,16 @@ class TaskExecutor:
                 await asyncio.sleep(.05)
             requested, parent = self.desktop_request(message, obs, age, now)
             request_text = json.dumps(requested, allow_nan=False, separators=(",", ":"))
-            response = dict(ok=True, request=request_text, profile_id=profile["profile_id"])
+            # The transfer allowance is separate from movement authority and
+            # never extends an observation's existing execution lifetime.
+            upload_seconds=desktop_upload_budget(age)
+            response = dict(ok=True, request=request_text, profile_id=profile["profile_id"],
+                            planning_budget_seconds=upload_seconds)
             if message.get("profile_id") != profile["profile_id"]:
                 response["profile"] = profile
             await socket.send(json.dumps(response, allow_nan=False))
-            payload = await asyncio.wait_for(socket.recv(), 12.)
+            stage='upload'
+            payload = await asyncio.wait_for(socket.recv(), upload_seconds)
             if not isinstance(payload, bytes) or not 0 < len(payload) <= MAX_TASK_UPLOAD:
                 raise ValueError("Expected a bounded compressed desktop trajectory")
             self.desktop_observation(message)
@@ -490,11 +619,20 @@ class TaskExecutor:
                 self.event("prediction_received", observation_id=obs["id"])
                 c.operation = self.validation_task = asyncio.create_task(self.plan_continuous(action, obs, upload))
             else:
+                if self.sequential():
+                    self.event('cycle_receipt',stage='awaiting_acceptance',code='uploaded')
                 c.state = replace(c.state, phase="planning", reason="Validating desktop trajectory")
                 c.operation = asyncio.create_task(self.plan(action, upload))
             await socket.send('{"ok":true}')
+            self.diagnostic('desktop_exchange',stage='accepted',seconds=c.clock()-began,
+                observation_id=obs['id'],budget_seconds=upload_seconds)
         except (ValueError, TypeError, OverflowError, asyncio.TimeoutError) as error:
+            self.diagnostic('desktop_exchange_failed',stage=stage,seconds=c.clock()-began,
+                code='timeout' if isinstance(error,asyncio.TimeoutError) else 'rejected',
+                reason=str(error) or 'Desktop task upload timed out')
             await socket.send(json.dumps(dict(ok=False, error=str(error) or "Desktop task upload timed out")))
+        except ConnectionClosed:
+            self.diagnostic('desktop_exchange_failed',stage=stage,seconds=c.clock()-began,code='channel_closed')
         finally:
             if self.desktop_offer is offer:
                 self.desktop_offer = None
@@ -514,7 +652,7 @@ class TaskExecutor:
         if self.validation_task is not None and not self.validation_task.done():return
         if c.operation is not None and not c.operation.done():return
         if c.state.phase == 'moving':
-            delay=max(.75,self.planning_latency*1.5+.25)
+            delay=handoff_delay(self.planning_latency)
             if c.clock()+delay+STOP_TIME>=c.state.started+c.state.plan['duration']:
                 parent=c.state.plan['id']
                 if getattr(self,'deferred_parent',None)!=parent:
@@ -541,7 +679,7 @@ class TaskExecutor:
                 self.require_desktop_parent(parent, requested)
             elif c.state.phase=='moving':
                 parent=c.state.plan
-                delay=max(.75,self.planning_latency*1.5+.25)
+                delay=handoff_delay(self.planning_latency)
                 handoff=now+delay
                 if handoff+STOP_TIME>=c.state.started+parent['duration']:
                     raise ValueError('Next prediction missed the validated handoff horizon')
@@ -569,6 +707,8 @@ class TaskExecutor:
             if plan.get('continuity_version')!=1 or plan.get('observation_budget')!=requested['observation_budget'] or plan.get('model_id')!=c.backend.model.id or plan.get('run_id')!=run_id or plan.get('observation_id')!=observed['id']:
                 raise ValueError('Continuous plan identity or observation budget mismatch')
             require_binding(plan,self.run)
+            if plan.get('approach_progress'):
+                self.diagnostic('approach_planned',plan_id=plan['id'],observation_id=observed['id'],**plan['approach_progress'])
             if plan.get('geometry_prefix'):
                 self.diagnostic('geometry_prefix',observation_id=observed['id'],**plan['geometry_prefix'])
             if plan.get('table_mode')!=self.run['table_mode'] or plan.get('workspace')!=self.run['workspace']:
@@ -678,6 +818,11 @@ class TaskExecutor:
                 elif self.observation and c.clock()-self.observation['seen']>TASK_OBSERVATION_TIMEOUT:
                     raise ValueError('Observation expired during validation')
                 break
+            if self.sequential():
+                if not strategy(plan): raise ValueError('Sequential plan strategy mismatch')
+                self.event('cycle_receipt',stage='accepted',plan_id=plan['id'],
+                    duration=plan['duration'],validation_seconds=c.clock()-began,
+                    worker_seconds=result.get('worker_seconds'),stages=result.get('timings'))
             if plan['start_at'] is not None:
                 if c.state.phase!='moving' or c.clock()>=plan['start_at']:
                     raise ValueError('Replacement missed its execution deadline')
@@ -687,8 +832,12 @@ class TaskExecutor:
                 c.check_policy_pose(native(np.asarray(c.state.measured),c.backend.grippers),plan['native_start'])
                 c.state=replace(c.state,phase='ready',plan=plan,reason='Motion preview ready')
                 automatic=bool(self.run.get('execution_intent')) or (self.run['mode']=='continuous' and not self.run['preview_first']) or self.run['returning']
-                if automatic:self.start(plan,None)
-                self.event('planned',plan=self.public_plan(plan),automatic=automatic)
+                if self.sequential():
+                    self.event('planned',plan=self.public_plan(plan),automatic=automatic)
+                    if automatic:self.start(plan,None)
+                else:
+                    if automatic:self.start(plan,None)
+                    self.event('planned',plan=self.public_plan(plan),automatic=automatic)
             if desktop is not None:
                 self.diagnostic('validated',plan_id=plan['id'],seconds=c.clock()-began,
                                 worker_seconds=result.get('worker_seconds'),wire_decode_seconds=result.get('wire_decode_seconds'),
@@ -697,7 +846,16 @@ class TaskExecutor:
             raise
         except Exception as error:
             if self.run and self.run['id']==run_id:
-                self.pause('Validation failed: '+str(error),failed=True)
+                if self.sequential() and c.state.epoch==epoch and c.state.phase!='moving':
+                    self.cycle_rejections+=1
+                    self.event('cycle_receipt',stage='rejected',code='validation_rejected',reason=str(error))
+                    if self.cycle_rejections>=3:
+                        self.pause('No feasible movement: three rejected cycles. '+str(error),failed=True)
+                    else:
+                        c.state=replace(c.state,phase='holding',plan=None,reason='Holding after rejected cycle')
+                        self.run['observation_after']=c.clock()
+                        self.event('cycle_retry',reason=str(error))
+                else:self.pause('Validation failed: '+str(error),failed=True)
 
     def start(self,plan,message):
         c=self.owner
@@ -722,6 +880,42 @@ class TaskExecutor:
         self.reviewed=False;self.review_started=None
         self.run["preview_first"]=False
         self.run['observation_refreshes']=0
+        if self.sequential():
+            self.cycle_rejections=0
+            initial=native(np.asarray(c.state.measured),c.backend.grippers).tolist()
+            self.cycle=dict(id=observation['id'],plan_id=plan['id'],before=initial,
+                target=plan['native_target'],started=c.clock(),duration=plan['duration'])
+            self.event('cycle_receipt',stage='moving',plan_id=plan['id'],started=c.state.started,
+                state=initial,target=plan['native_target'])
+
+    def verify_cycle(self,now):
+        c=self.owner;cycle=self.cycle
+        if cycle is None or 'stopped' not in cycle or now-cycle['stopped']<.25:return
+        self.require_ready()
+        if c.state.phase!='holding' or c.remote_authority.expired(c.state.last_authority):
+            self.pause('Cycle verification lost holding authority',failed=True);return
+        measured=native(np.asarray(c.state.measured),c.backend.grippers).tolist()
+        outcome=dict(commanded=describe(c.backend.model,cycle['before'],cycle['target']),
+                     achieved=describe(c.backend.model,cycle['before'],measured))
+        self.cycle_history=(self.cycle_history+[outcome])[-3:]
+        reason=progress_outcome(self.cycle_history)
+        self.event('cycle_receipt',stage='completed',plan_id=cycle['plan_id'],state=measured,
+                   seconds=now-cycle['started'],outcome=outcome,measured_samples=cycle.get('samples',[]))
+        self.diagnostic('cycle_completed',cycle_id=cycle['id'],plan_id=cycle['plan_id'],outcome=outcome)
+        self.cycle=None
+        if reason:
+            self.pause(reason,failed=True)
+            return
+        self.run['observation_after']=now
+        if self.run['execution_intent']=='one_chunk':
+            run_id=self.run['id'];receipts=list(self.deliveries)
+            self.cancel();c.remote_authority.revoke()
+            c.state=replace(c.state,last_authority=0,reason='Cycle complete; holding')
+            self.deliveries.extend(receipts)
+            self.deliveries.append(dict(kind='task_chunk_complete',run_id=run_id))
+        else:
+            self.event('segment_complete',plan_id=cycle['plan_id'])
+            self.observation=None
 
     def pause(self,reason,failed=False):
         c=self.owner
@@ -740,8 +934,15 @@ class TaskExecutor:
             c.state=replace(c.state,plan=stopped,started=c.clock(),reason=reason)
             self.braking=True;self.run["stop_reason"]=reason;self.run["stop_failed"]=failed
         else:
+            receipts=list(self.deliveries) if self.sequential() else []
             c.stop(reason)
             c.policy_delivery=dict(kind="task_failed" if failed else "task_paused",run_id=run_id,reason=reason)
+            if receipts:
+                # Preserve final measured evidence before the terminal notification.
+                # stop() has already revoked authority and cleared the run.
+                self.deliveries.extend(receipts)
+                self.deliveries.append(c.policy_delivery)
+                c.policy_delivery=None
 
     def advance(self,now):
         c=self.owner
@@ -775,6 +976,7 @@ class TaskExecutor:
             expected,_,_=sample(c.state.plan,candidate["start_at"]-c.state.started)
             if np.max(np.abs(expected-np.asarray(candidate["native_start"])))>1e-5:
                 c.stop("Replacement start no longer matches current motion");return
+            parent_elapsed=candidate['start_at']-c.state.started
             c.state=replace(c.state,plan=candidate,started=candidate["start_at"])
             if self.continuous():
                 if candidate.get('task_trajectory',{}).get('parent_plan_id')!=plan_parent['id'] or self.pending_observation is None:
@@ -783,7 +985,7 @@ class TaskExecutor:
                 observation=self.active_observation
                 if now-observation['seen']+candidate['duration']+TASK_OBSERVATION_RESERVE>30.:
                     c.stop('Continuous successor observation expired before handoff');return
-                self.diagnostic('handoff',plan_id=candidate['id'])
+                self.diagnostic('handoff',plan_id=candidate['id'],parent_plan_id=plan_parent['id'],parent_elapsed_s=parent_elapsed,measured_joints=list(c.state.measured))
             self.event("replaced",plan_id=candidate["id"])
             self.schedule_continuous()
         plan=c.state.plan
@@ -817,6 +1019,12 @@ class TaskExecutor:
             failed=self.run.get("stop_failed",False)
             if np.max(np.abs(c.backend.grippers-q[GRIP_SLOTS]))>.03:
                 c.stop("Task gripper tracking failed");return
+            if self.sequential() and not stopped and not returning:
+                c.target=np.asarray(c.state.measured).copy();c.backend.gripper_target=c.backend.grippers.copy()
+                c.state=replace(c.state,phase='holding',plan=None,reason='Verifying measured response')
+                self.cycle['stopped']=now
+                self.event('cycle_receipt',stage='verifying',plan_id=plan['id'])
+                return
             if self.run.get('execution_intent')=='one_chunk' and not stopped and not returning:
                 self.cancel();c.remote_authority.revoke()
                 c.target=np.asarray(c.state.measured).copy();c.backend.gripper_target=c.backend.grippers.copy()
@@ -829,7 +1037,7 @@ class TaskExecutor:
                 self.pending=None
                 if self.continuous():
                     self.active_observation=None;self.pending_observation=None
-                    self.diagnostic('buffer_underrun',plan_id=plan['id'])
+                    self.diagnostic('buffer_underrun',plan_id=plan['id'],elapsed_s=elapsed,measured_joints=list(c.state.measured))
                 else:self.observation=None
                 c.target=np.asarray(c.state.measured).copy();c.backend.gripper_target=c.backend.grippers.copy()
                 c.state=replace(c.state,phase='holding',plan=None,reason='Holding for fresh task observations')

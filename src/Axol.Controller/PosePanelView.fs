@@ -650,7 +650,9 @@ module PosePanelView =
                         | _ -> ()) ]
               |> View.withKey "OverridePoseScene"
               if model.PosePanel.SceneChecks = OverridePoseScene then
-                  text "For these pose moves only. Tracking, contact and robot safety stops remain active." 12.
+                  text
+                      "Overrides the route checks only. Splay still targets your scene height. Tracking and contact stops remain active."
+                      12.
               CheckBox.create
                   [ CheckBox.name "SplayTableReady"
                     CheckBox.content "Splay elbows"

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "model_id": "9451ddfb18721f2027b77430fcbc8935d4928d989e2faba21741cf7fed792664",
+  "urdf_sha256": "9451ddfb18721f2027b77430fcbc8935d4928d989e2faba21741cf7fed792664",
+  "source": "Archived Axol SDK model snapshot used for the recorded training-ready pose",
+  "tool_frames": [
+    "left_gripper",
+    "right_gripper"
+  ],
+  "joint_units": "radians",
+  "joint_mapping": "left/right shoulder_1..3, elbow, wrist_1..3",
+  "calibration_status": "SDK geometry; recording dataset supplies no per-episode calibration or lift measurement. Relative labels cancel a fixed root transform; physical calibration requires read-only verification."
+}

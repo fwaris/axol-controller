@@ -2667,7 +2667,7 @@ module RaisedReadyTests =
         Assert.False(result.TryGetProperty("path16") |> fst)
         let heights = path |> List.map (RaisedReady.heights model)
         Assert.InRange((List.head heights)[2], 0.555, 0.558)
-        Assert.InRange((List.last heights)[2], 0.588, 0.591)
+        Assert.InRange((List.last heights)[2], 0.598, 0.601)
         Assert.All(List.last heights, fun h -> Assert.True(h >= 0.588))
 
         for a, b in List.pairwise heights do
@@ -3343,9 +3343,9 @@ type PoseSceneOverrideTests() =
         Assert.True(PoseSceneOverride.enabled action)
 
         for raw in
-            [ "{\"kind\":\"task_policy\",\"operator_direct\":true,\"pose_scene_override_policy\":\"set_pose_scene_override_v1\"}"
-              "{\"kind\":\"preparation_default_table\",\"operator_direct\":false,\"pose_scene_override_policy\":\"set_pose_scene_override_v1\"}"
-              "{\"kind\":\"preparation_default_table\",\"operator_direct\":true,\"minimum_tip_height\":0.58,\"pose_scene_override_policy\":\"set_pose_scene_override_v1\"}" ] do
+            [ "{\"kind\":\"task_policy\",\"operator_direct\":true,\"pose_scene_override_policy\":\"set_pose_scene_override_v2\"}"
+              "{\"kind\":\"preparation_default_table\",\"operator_direct\":false,\"pose_scene_override_policy\":\"set_pose_scene_override_v2\"}"
+              "{\"kind\":\"preparation_default_table\",\"operator_direct\":true,\"minimum_tip_height\":0.58,\"pose_scene_override_policy\":\"set_pose_scene_override_v2\"}" ] do
             use document = JsonDocument.Parse raw
 
             Assert.Throws<InvalidOperationException>(fun () -> PoseSceneOverride.enabled document.RootElement |> ignore)
@@ -3508,3 +3508,105 @@ type MirroredTableReadyTests() =
 
             Assert.Equal<float list>(DefaultPose.target model pose, MotionJson.numbers 14 (result.GetProperty "target"))
             Assert.Equal<float list>(start, Fixture.rows "path" result |> List.head)
+
+
+type SplayedTaskEntryTests() =
+    [<Fact>]
+    member _.``Override preserves height selected splay and task paths retain their floor``() =
+        let guarded = RaisedReadyTests.calibrated ()
+        let model = { guarded with MinimumTipHeight = None }
+
+        let poseAction =
+            Fixture.element
+                {| model_id = model.Id
+                   kind = DefaultPose.profile TableReadySplayed
+                   operator_direct = true
+                   table_ready_goal_height = 0.570
+                   pose_scene_override_policy = PoseSceneOverride.policy
+                   default_pose_policy = DefaultPose.policy
+                   preparation_binding =
+                    {| carry_policy = "forward_fold_v1"
+                       default_pose_policy = DefaultPose.policy
+                       location = "unmodeled_scene" |}
+                   request_id = "splayed-task-entry"
+                   carry_policy = "forward_fold_v1" |}
+
+        Assert.True(PoseSceneOverride.enabled poseAction)
+        let high = DefaultPose.targetForAction model poseAction TableReadySplayed
+        Assert.Equal<float list>(model.TableReadySplayedLevels[3], high)
+        Assert.InRange(snd (SurfaceClearance.lowest model (MotionModel.frames model high)), 0.599, 0.601)
+
+        use source =
+            JsonDocument.Parse(
+                File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "splayed-task-entry-request.json"))
+            )
+
+        let low = source.RootElement.GetProperty("start") |> MotionJson.numbers 14
+
+        Assert.ThrowsAny<Exception>(fun () -> SurfaceClearance.checkPose guarded low |> ignore)
+        |> ignore
+
+        let pose =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                (Fixture.json {| start = low; action = poseAction |})
+                (Fixture.element {| default_contact_threshold = 6. |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        Assert.Equal<float list>(high, pose.GetProperty("target") |> MotionJson.numbers 14)
+        Assert.False(pose.TryGetProperty("path16") |> fst)
+
+        let request =
+            System.Text.Json.Nodes.JsonNode.Parse(source.RootElement.GetRawText())
+            |> nonNull
+
+        let action = request["action"] |> nonNull
+        let mutable start = high
+
+        for _ in 1..3 do
+            request["start"] <- JsonSerializer.SerializeToNode start
+            action["state"] <- JsonSerializer.SerializeToNode(List.take 7 start @ [ 1. ] @ List.skip 7 start @ [ 1. ])
+
+            let plan =
+                MotionPlanning.plan
+                    MotionPlanning.defaults
+                    guarded
+                    (request.ToJsonString())
+                    (Fixture.element {| |})
+                    ignore
+                    CancellationToken.None
+                |> Async.RunSynchronously
+
+            let path = Fixture.rows "path" plan
+
+            SurfaceClearance.checkPathWithReserve TaskSurfaceRetarget.pathReserve guarded path CancellationToken.None
+            |> ignore
+
+            Assert.True((List.map2 (fun a b -> abs (a - b)) start (List.last path) |> List.max) > 0.001)
+
+            Assert.Equal(
+                TaskSurfaceRetarget.policy,
+                plan.GetProperty("surface_repair").GetProperty("policy").GetString()
+            )
+
+            start <- List.last path
+
+    [<Fact>]
+    member _.``Unbound height and older scene override cannot choose a high target``() =
+        let model =
+            { RaisedReadyTests.calibrated () with
+                MinimumTipHeight = None }
+
+        for marker in [ None; Some "set_pose_scene_override_v1" ] do
+            let action =
+                Fixture.element
+                    {| kind = DefaultPose.profile TableReadySplayed
+                       operator_direct = true
+                       table_ready_goal_height = 0.57
+                       pose_scene_override_policy = marker |}
+
+            Assert.ThrowsAny<Exception>(fun () -> DefaultPose.targetForAction model action TableReadySplayed |> ignore)
+            |> ignore

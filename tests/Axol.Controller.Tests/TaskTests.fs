@@ -1656,8 +1656,10 @@ module TaskUiTests =
         Assert.Equal(held, repeated)
         Assert.Empty effects
 
-    [<Fact>]
-    let manualContinuousUsesOnlyMotionServiceAndBindsTheStopPolicyToTheRun () =
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let manualContinuousUsesOnlyMotionServiceAndBindsTheStopPolicyToTheRun cartesian =
         let initial = TaskFixtures.ready ContinuousTask
         let id = initial.Workspace.Cards.Head.Id
 
@@ -1673,6 +1675,14 @@ module TaskUiTests =
                     { initial.Workspace with
                         CompletionMode = StopOrTimeLimit
                         ContinuitySupported = true
+                        CartesianSupported = cartesian
+                        CartesianContinuitySupported = cartesian
+                        SequentialSupported = cartesian
+                        MotionReady =
+                            (if cartesian then
+                                 ServiceCartesianContinuous
+                             else
+                                 ServiceReady)
                         VerifierReady = ServiceUnavailable "Completion offline" } }
 
         let prepared, effects = OperatorControls.synchronize (Work(TaskClock 0L)) model
@@ -1696,6 +1706,9 @@ module TaskUiTests =
 
                 payload.RootElement.GetProperty("execution_intent").GetString() = "continuous"
                 && payload.RootElement.GetProperty("max_seconds").GetInt32() = 120
+                && (not cartesian
+                    || (payload.RootElement.GetProperty("execution_strategy").GetString() = "observe_move_hold_v1"
+                        && payload.RootElement.GetProperty("continuity_version").ValueKind = JsonValueKind.Null))
             | _ -> false
         )
 
@@ -1837,25 +1850,167 @@ module TaskUiTests =
 
         for action in [ OperatorRetry; RequestOperator(StartOperatorTask id) ] do
             let retry, effects = OperatorControls.update action model
-            Assert.Equal(NotChecked, retry.Workspace.MotionReady)
-            Assert.Equal(NotChecked, retry.Workspace.VerifierReady)
-            Assert.Contains(ParkForOperator retry.Operator.Token.Value, effects)
+            Assert.Equal(CheckingService, retry.Workspace.MotionReady)
+            Assert.Equal(CheckingService, retry.Workspace.VerifierReady)
+            Assert.True(retry.Operator.Token.IsNone)
+            Assert.Single effects |> ignore
 
-            let ready =
-                { retry with
-                    Operator =
-                        { retry.Operator with
-                            Stage = OperatorReady ArmsMode } }
-
-            let _, checks = OperatorControls.synchronize (Work(TaskClock 0L)) ready
-            Assert.Contains(DispatchWorkspace CheckTaskServices, checks)
-
-            Assert.DoesNotContain(
-                checks,
-                function
-                | DispatchWorkspace(StartPreparedTask _) -> true
-                | _ -> false
+            Assert.Contains(
+                ProbeOperatorModels(
+                    retry.Operator.Request.Value,
+                    model.Policy.Endpoint,
+                    model.Workspace.VerifierUrl,
+                    model.Workspace.VerifierModel,
+                    true
+                ),
+                effects
             )
+
+            let ready, prepared =
+                OperatorControls.update
+                    (OperatorModelsChecked(
+                        retry.Operator.Request.Value,
+                        model.Policy.Endpoint,
+                        model.Workspace.VerifierUrl,
+                        model.Workspace.VerifierModel,
+                        ServiceReady,
+                        Ok()
+                    ))
+                    retry
+
+            Assert.Contains(ParkForOperator ready.Operator.Token.Value, prepared)
+
+    [<Fact>]
+    let ``Preview only preflight never parks enables or initializes grippers`` () =
+        let initial = TaskFixtures.ready ReviewInference
+
+        let initial =
+            { initial with
+                Operator =
+                    { OperatorStateDefaults.empty with
+                        Supported = true } }
+
+        let pending, effects =
+            OperatorControls.update (RequestOperator(StartOperatorTask initial.Workspace.Cards.Head.Id)) initial
+
+        Assert.Single effects |> ignore
+
+        let reply readiness =
+            OperatorModelsChecked(
+                pending.Operator.Request.Value,
+                initial.Policy.Endpoint,
+                initial.Workspace.VerifierUrl,
+                initial.Workspace.VerifierModel,
+                readiness,
+                Ok()
+            )
+
+        let rejected, effects =
+            OperatorControls.update (reply (ServicePreviewOnly "Cartesian Preview only")) pending
+
+        Assert.Empty effects
+        Assert.True rejected.Operator.Token.IsNone
+        Assert.True rejected.Operator.Intent.IsNone
+        Assert.Equal(initial.Arms, rejected.Arms)
+        Assert.Equal(initial.Runtime, rejected.Runtime)
+        Assert.Equal(Some "Cartesian Preview only", rejected.Error)
+
+        for stop in [ Work FreezeRobot; ControlStopObserved WindowDeactivated; Disconnect ] do
+            let cancelled, _ = OperatorControls.synchronize stop pending
+            let late, effects = OperatorControls.update (reply ServiceReady) cancelled
+            Assert.Empty effects
+            Assert.Equal(cancelled.Operator, late.Operator)
+
+        let replaced =
+            { pending with
+                Policy =
+                    { pending.Policy with
+                        Endpoint = "http://127.0.0.1:8012" } }
+
+        let unchanged, effects = OperatorControls.update (reply ServiceReady) replaced
+        Assert.Empty effects
+        Assert.Equal(replaced.Operator, unchanged.Operator)
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``Cartesian Start requires negotiated task mode and adapter support before parking`` continuous =
+        for mode, supported in [ ReviewInference, true; ReviewInference, false; ContinuousTask, true ] do
+            let initial = TaskFixtures.ready mode
+
+            let initial =
+                { initial with
+                    Operator =
+                        { OperatorStateDefaults.empty with
+                            Supported = true }
+                    Workspace =
+                        { initial.Workspace with
+                            CartesianSupported = supported
+                            SequentialSupported = supported
+                            CartesianContinuitySupported = supported } }
+
+            let pending, _ =
+                OperatorControls.update (RequestOperator(StartOperatorTask initial.Workspace.Cards.Head.Id)) initial
+
+            let reply =
+                OperatorModelsChecked(
+                    pending.Operator.Request.Value,
+                    initial.Policy.Endpoint,
+                    initial.Workspace.VerifierUrl,
+                    initial.Workspace.VerifierModel,
+                    (if continuous then
+                         ServiceCartesianContinuous
+                     else
+                         ServiceSingleChunk),
+                    Ok()
+                )
+
+            let next, effects = OperatorControls.update reply pending
+
+            if (continuous || mode = ReviewInference) && supported then
+                Assert.Contains(ParkForOperator next.Operator.Token.Value, effects)
+            else
+                Assert.Empty effects
+                Assert.True next.Operator.Token.IsNone
+
+            let canceled, _ = OperatorControls.synchronize (Work FreezeRobot) pending
+            let late, effects = OperatorControls.update reply canceled
+            Assert.Empty effects
+            Assert.Equal(canceled.Operator, late.Operator)
+
+    let assertCartesianPreviewOnlyControls () =
+        let initial = TaskFixtures.ready ReviewInference
+
+        let model =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        MotionReady = ServicePreviewOnly "Cartesian Preview only"
+                        Draft = "test" } }
+
+        let host = Avalonia.FuncUI.Hosts.HostControl()
+        let observation = ObservationPanel(TextBlock(), MotionCanvas())
+        let view = WorkspaceView.view model ignore observation
+        Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, None, Some(view :> IView))
+        let window = Window(Content = host, Width = 1000., Height = 730.)
+
+        try
+            window.Show()
+            Dispatcher.UIThread.RunJobs()
+
+            let button name =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? Button as b when b.Name = name -> Some b
+                    | _ -> None)
+
+            Assert.False((button "StartDraft").IsEnabled)
+            Assert.False((button ("StartTask-" + string model.Workspace.Cards.Head.Id)).IsEnabled)
+            Assert.True((button "PreviewDraft").IsEnabled)
+            Assert.True((button ("VisualizeTask-" + string model.Workspace.Cards.Head.Id)).IsEnabled)
+            Assert.True((button "OpenPosePanel").IsEnabled)
+        finally
+            window.Close()
 
     [<Fact>]
     let changingCompletionPreferenceCancelsAPendingStartWithoutAuthorizingMotion () =
@@ -2091,6 +2246,72 @@ module ContinuousInferenceTests =
                                 Motion = RunningMotion TaskFixtures.preview } } }
 
     [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``Observation gaps reacquire fresh frames without changing motion or authority`` continuous =
+        let initial =
+            if continuous then
+                running ()
+            else
+                TaskFixtures.started ReviewInference
+
+        let run = initial.Workspace.Run.Value
+
+        let model =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        Run =
+                            Some
+                                { run with
+                                    Pipeline = AwaitingTaskObservation "{}"
+                                    Accepted = true } } }
+
+        let reply =
+            TaskWireReceived(
+                JsonSerializer.Serialize
+                    {| kind = "task_observation_retry"
+                       version = 1
+                       run_id = string run.Id
+                       reason = "Pose history gap at camera exposure" |}
+            )
+
+        let waiting, effects = TaskState.update reply model
+        Assert.Empty effects
+        Assert.Equal(run.Motion, waiting.Workspace.Run.Value.Motion)
+        Assert.Equal(model.Operator, waiting.Operator)
+
+        let at =
+            match waiting.Workspace.Run.Value.Pipeline with
+            | RetryTaskObservationAt(at, _) -> at
+            | other -> failwithf "Expected bounded observation retry, got %A" other
+
+        let duplicate, effects = TaskState.update reply waiting
+        Assert.Equal(waiting, duplicate)
+        Assert.Empty effects
+        let capture, effects = TaskState.update (TaskClock(at + 1L)) waiting
+
+        Assert.Contains(
+            effects,
+            function
+            | CaptureTaskObservation(id, _) -> id = run.Id
+            | _ -> false
+        )
+
+        Assert.DoesNotContain(FreezeTaskTransports, effects)
+        Assert.Equal(run.Motion, capture.Workspace.Run.Value.Motion)
+
+        let expired, _ =
+            TaskState.update (TaskClock(run.Started + int64 (float Stopwatch.Frequency * 121.))) waiting
+
+        Assert.True expired.Workspace.Run.IsNone
+        Assert.Contains("Pose history gap", expired.Workspace.Notice)
+        let frozen, _ = TaskState.update FreezeRobot waiting
+        let late, effects = TaskState.update reply frozen
+        Assert.Equal(frozen, late)
+        Assert.Empty effects
+
+    [<Theory>]
     [<InlineData(false, 0)>]
     [<InlineData(false, 2)>]
     [<InlineData(true, 0)>]
@@ -2206,6 +2427,47 @@ module ContinuousInferenceTests =
             Assert.Equal<float list list>(actions, rows)
             Assert.Equal(1., seconds)
         | _ -> failwithf "Expected only a desktop submission, got %A" effects
+
+    [<Fact>]
+    let ``Cartesian continuous predictions retain the envelope and ignore late replies`` () =
+        let initial = running ()
+        let run = initial.Workspace.Run.Value
+        let observation = Guid.NewGuid()
+
+        let prediction =
+            { InputState = List.replicate 20 0.
+              Actions = List.replicate 32 (List.replicate 20 0.)
+              Cartesian = Some(JsonSerializer.SerializeToElement {| observation_id = string observation |}) }
+
+        let model =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        MotionReady = ServiceCartesianContinuous
+                        CartesianContinuitySupported = true
+                        Run =
+                            Some
+                                { run with
+                                    Pipeline = PredictingTask(observation, "{}", Stopwatch.GetTimestamp()) } } }
+
+        let reply = CartesianTaskInferenceReady(run.Id, observation, 1., Ok prediction)
+        let updated, effects = TaskState.update reply model
+        Assert.Equal(SubmittingPrediction observation, updated.Workspace.Run.Value.Pipeline)
+
+        match effects with
+        | [ SubmitCartesianTask(id, observed, _, actual, _, _) ] ->
+            Assert.Equal(run.Id, id)
+            Assert.Equal(observation, observed)
+            Assert.Equal(prediction, actual)
+        | _ -> failwithf "Expected a Cartesian desktop submission, got %A" effects
+
+        let late, effects = TaskState.update reply updated
+        Assert.Equal(updated, late)
+        Assert.Empty effects
+        let frozen, _ = TaskState.update FreezeRobot model
+        let late, effects = TaskState.update reply frozen
+        Assert.Equal(frozen, late)
+        Assert.Empty effects
 
     [<Fact>]
     let ``Prediction acknowledgement starts another capture while validation and motion survive`` () =
@@ -3188,12 +3450,12 @@ module SetPoseDepthUiTests =
 
 
 module TaskLoopRejectionTests =
-    [<Fact>]
-    let ``Repeated stationary planning failures retain their cause and require a fresh Start`` () =
+    [<Theory>]
+    [<InlineData("Desktop task planning failed. No elbows-up task approach fits the scene clearance")>]
+    [<InlineData("Desktop task context exchange failed. Waiting for a fresh desktop planning window")>]
+    [<InlineData("Desktop task submission failed. The remote party closed the WebSocket connection")>]
+    let ``Repeated stationary planning failures retain their cause and require a fresh Start`` reason =
         let initial = TaskFixtures.started ContinuousTask
-
-        let reason =
-            "Desktop task planning failed. No elbows-up task approach fits the scene clearance"
 
         let rec reject count model =
             let run = model.Workspace.Run.Value
@@ -3229,3 +3491,148 @@ module TaskLoopRejectionTests =
                 Assert.Contains(FreezeTaskTransports, effects)
 
         reject 1 initial
+
+
+module SequentialCycleUiTests =
+    let private preparing () =
+        let initial = TaskFixtures.started ContinuousTask
+        let run = initial.Workspace.Run.Value
+        let observation = Guid.NewGuid()
+
+        { initial with
+            Workspace =
+                { initial.Workspace with
+                    Run =
+                        Some
+                            { run with
+                                Strategy = ObserveMoveHold
+                                Stitching = false
+                                Pipeline = ValidatingTask observation
+                                Cycle = CyclePlanning observation } } },
+        observation
+
+    [<Fact>]
+    let ``Upload and acceptance are not movement and stale cycle receipts are ignored`` () =
+        let initial, observation = preparing ()
+        let run = initial.Workspace.Run.Value
+
+        let receipt cycle stage =
+            TaskWireReceived(
+                JsonSerializer.Serialize
+                    {| kind = "task_cycle_receipt"
+                       run_id = string run.Id
+                       cycle_id = string cycle
+                       outcome = {| fixture = true |}
+                       stage = stage |}
+            )
+
+        let unchanged, effects =
+            TaskState.update (receipt (Guid.NewGuid()) "moving") initial
+
+        Assert.Equal(initial, unchanged)
+        Assert.Empty effects
+
+        let uploaded, _ =
+            TaskState.update (receipt observation "awaiting_acceptance") initial
+
+        Assert.Equal("Awaiting robot acceptance", TaskWorkspace.status uploaded.Workspace)
+        let accepted, _ = TaskState.update (receipt observation "accepted") uploaded
+        Assert.Equal("Awaiting robot acceptance", TaskWorkspace.status accepted.Workspace)
+        // task_planned installs preview geometry and retires the upload pipeline
+        // before the separate robot execution-start receipt arrives.
+        let planned =
+            { accepted with
+                Workspace =
+                    { accepted.Workspace with
+                        Run =
+                            Some
+                                { accepted.Workspace.Run.Value with
+                                    Pipeline = PipelineIdle
+                                    Motion = RunningMotion TaskFixtures.preview } } }
+
+        let moving, effects = TaskState.update (receipt observation "moving") planned
+        Assert.Equal("Moving", TaskWorkspace.status moving.Workspace)
+        let delayed, _ = TaskState.update (receipt observation "accepted") moving
+        Assert.Equal("Moving", TaskWorkspace.status delayed.Workspace)
+        let verifying, _ = TaskState.update (receipt observation "verifying") moving
+        Assert.Equal("Verifying measured movement", TaskWorkspace.status verifying.Workspace)
+        let completed, _ = TaskState.update (receipt observation "completed") verifying
+        Assert.Equal("Holding", TaskWorkspace.status completed.Workspace)
+
+        let lateStart, lateEffects =
+            TaskState.update (receipt observation "moving") completed
+
+        Assert.Equal(completed, lateStart)
+        Assert.Empty lateEffects
+
+        Assert.Contains(
+            effects,
+            function
+            | RecordCycleReceipt _ -> true
+            | _ -> false
+        )
+
+        let frozen, _ = TaskState.update FreezeRobot moving
+        let late, effects = TaskState.update (receipt observation "moving") frozen
+
+        Assert.DoesNotContain(
+            effects,
+            function
+            | SendTaskCommand(_, "task_begin", _) -> true
+            | _ -> false
+        )
+
+        Assert.NotEqual(WorkspaceActive, late.Workspace.Status)
+
+    [<Fact>]
+    let ``Three independent rejections hold with explanation instead of inferring forever`` () =
+        let initial, observation = preparing ()
+        let run = initial.Workspace.Run.Value
+
+        let rejected =
+            TaskWireReceived(
+                JsonSerializer.Serialize
+                    {| kind = "task_cycle_retry"
+                       run_id = string run.Id
+                       cycle_id = string observation
+                       reason = "No feasible route" |}
+            )
+
+        let first, _ = TaskState.update rejected initial
+        let late, effects = TaskState.update rejected first
+        Assert.Equal(first, late)
+        Assert.Empty effects
+
+        let awaiting (model: Model) =
+            { model with
+                Workspace =
+                    { model.Workspace with
+                        Run =
+                            Some
+                                { model.Workspace.Run.Value with
+                                    Pipeline = ValidatingTask observation } } }
+
+        let second, _ = TaskState.update rejected (awaiting first)
+        let third, _ = TaskState.update rejected (awaiting second)
+        Assert.Equal(2, second.Workspace.Run.Value.PlanningRejections)
+        Assert.Contains("three rejected cycles", third.Workspace.Notice)
+        Assert.NotEqual(WorkspaceActive, third.Workspace.Status)
+
+    [<Fact>]
+    let ``Changing strategy is session local and cannot authorize motion`` () =
+        let initial = TaskFixtures.ready ReviewInference
+        Assert.Equal(ObserveMoveHold, initial.Workspace.CartesianStrategy)
+
+        let changed, effects =
+            TaskState.update (TaskStrategyChanged ExperimentalStreaming) initial
+
+        Assert.Empty effects
+        Assert.Equal(ExperimentalStreaming, changed.Workspace.CartesianStrategy)
+        Assert.Equal(initial.Arms, changed.Arms)
+        let running, _ = preparing ()
+
+        let unchanged, effects =
+            TaskState.update (TaskStrategyChanged ExperimentalStreaming) running
+
+        Assert.Equal(running, unchanged)
+        Assert.Empty effects

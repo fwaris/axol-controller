@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Axol · Training monitor</title>
+  <link rel="stylesheet" href="/monitor.css">
+  <script src="/monitor.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div><p class="eyebrow">AXOL / LOCAL EXPERIMENT</p><h1>Training monitor</h1><p class="muted">Cartesian actions and matched joint-policy comparison</p></div>
+    <div class="refresh"><span id="connection" role="status">Connecting…</span><button id="pause" type="button" aria-pressed="false">Pause refresh</button></div>
+  </header>
+  <p id="error" class="notice" role="alert" hidden></p>
+  <section class="summary" aria-label="Experiment overview">
+    <article><p class="eyebrow">DATASET</p><strong id="download">Loading…</strong><p id="downloadDetail" class="muted">Reading the verified download report</p></article>
+    <article><p class="eyebrow">FK LABELS</p><strong id="conversion">Loading…</strong><p id="conversionDetail" class="muted">Action labels and measured tool state</p></article>
+    <article><p class="eyebrow">GPU MEMORY</p><strong id="memory">—</strong><p id="gpuDetail" class="muted">Sampling GPU statistics</p></article>
+  </section>
+  <section class="runs" aria-label="Training runs">
+    <button class="run" id="run0" type="button" aria-pressed="true"><span class="run-heading"><span>01 · Cartesian policy</span><span class="badge" id="status0">Waiting</span></span><strong id="progress0">— / 1,000</strong><progress id="bar0" max="1000" value="0" aria-label="Cartesian training updates"></progress><span class="muted" id="detail0">20 values per action · hand pose and jaw</span></button>
+    <button class="run" id="run1" type="button" aria-pressed="false"><span class="run-heading"><span>02 · Joint-policy comparison</span><span class="badge" id="status1">Waiting</span></span><strong id="progress1">— / 1,000</strong><progress id="bar1" max="1000" value="0" aria-label="Joint-policy training updates"></progress><span class="muted" id="detail1">Same base model, split and update budget</span></button>
+  </section>
+  <section class="chart-section" aria-labelledby="chartTitle">
+    <div class="section-heading"><div><h2 id="chartTitle">Cartesian policy</h2><p id="runStatus" class="muted" aria-live="polite">Waiting for the first snapshot</p></div><label>Metric <select id="metric"><option value="actionLoss">Action loss</option><option value="loss">Total loss</option></select></label></div>
+    <div class="run-stats"><span>Latest training <b id="trainLoss">—</b></span><span>Held-out mean <b id="valLoss">—</b></span><span>Update time <b id="speed">—</b></span><span>Remaining updates <b id="eta">—</b></span></div>
+    <p id="hostMemory" class="muted small">Host RAM · waiting for a training sample</p>
+    <div class="legend"><span><i class="train-mark"></i>Training samples</span><span><i class="smooth-mark"></i>5-sample mean</span><span><i class="val-mark"></i>Held-out mean</span></div>
+    <div id="chart" role="img" aria-label="Loss by training update"></div>
+    <p id="chartNote" class="muted small">Loss measures learning, not robot task success. Held-out means use fixed validation windows.</p>
+    <p class="muted small">Time estimate covers remaining training updates only; validation and checkpoint saving add time.</p>
+  </section>
+  <section class="activity" aria-labelledby="activityTitle"><div class="section-heading"><h2 id="activityTitle">Activity</h2><span id="lastUpdate" class="muted small">—</span></div><p id="checkpoint" class="muted">No checkpoint recorded yet.</p><div id="alerts"></div><details><summary>Recent training log</summary><pre id="log"></pre></details><details><summary>Campaign log</summary><pre id="campaign"></pre></details><details><summary>Local files and data provenance</summary><dl id="paths"></dl></details></section>
+  <footer><span>Read-only monitor · refreshes every 5 seconds</span><span>Model evaluation and supervised manipulation trials follow training.</span></footer>
+</main>
+</body>
+</html>

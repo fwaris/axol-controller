@@ -15,22 +15,29 @@ class RtcPrefix:
     max_guidance: float
 
     @classmethod
-    def parse(cls, value):
+    def parse(cls, value, contract=None):
         if not isinstance(value, dict) or not set(value) <= {
-            "version", "reference", "committed_steps", "max_guidance"
+            "version", "reference", "committed_steps", "max_guidance", "contract_id"
         }:
-            raise ValueError("Expected an Axol RTC version-1 prefix")
-        if type(value.get("version")) is not int or value["version"] != 1:
+            raise ValueError("Expected a versioned Axol RTC prefix")
+        version = 2 if contract else 1
+        channels = contract['raw_action_dim'] if contract else NATIVE_CHANNELS
+        if type(value.get("version")) is not int or value["version"] != version:
             raise ValueError("Unsupported Axol RTC prefix version")
+        if contract and value.get("contract_id") != contract["contract_id"]:
+            raise ValueError("Axol RTC contract does not match the loaded checkpoint")
+        if not contract and "contract_id" in value:
+            raise ValueError("A Cartesian RTC prefix cannot condition a joint checkpoint")
         rows = value.get("reference")
         if not isinstance(rows, list) or not 2 <= len(rows) <= ACTION_STEPS:
             raise ValueError("Axol RTC requires 2 to 32 aligned action rows")
         for row in rows:
-            if not isinstance(row, list) or len(row) != NATIVE_CHANNELS:
-                raise ValueError("Each Axol RTC row requires 16 native channels")
+            if not isinstance(row, list) or len(row) != channels:
+                raise ValueError(f"Each Axol RTC row requires {channels} channels")
             if any(type(v) not in (int, float) or not -math.tau <= v <= math.tau for v in row):
                 raise ValueError("Axol RTC requires finite, bounded action values")
-            if not (0 <= row[7] <= 1 and 0 <= row[15] <= 1):
+            jaws = (9, 19) if channels == 20 else (7, 15)
+            if not all(0 <= row[index] <= 1 for index in jaws):
                 raise ValueError("Axol RTC jaw references must be in [0, 1]")
         committed = value.get("committed_steps")
         if type(committed) is not int or not 1 <= committed < len(rows):
@@ -38,6 +45,11 @@ class RtcPrefix:
         limit = value.get("max_guidance", 5.)
         if type(limit) not in (int, float) or not 0 < limit <= 10:
             raise ValueError("Axol RTC guidance must be greater than 0 and at most 10")
+        if contract:
+            from cartesian_contract import normalize, unpack
+            if channels == 20:
+                unpack(rows)  # Reject degenerate orientations before conditioning.
+            rows = normalize(rows, contract["normalization"]["action"]).tolist()
         return cls(tuple(map(tuple, rows)), committed, float(limit))
 
     def weights(self):
@@ -65,12 +77,13 @@ class RtcScheduler:
             or video_latents.shape[0] != 1
             or action_latents.ndim != 3
             or action_latents.shape[:2] != (1, ACTION_STEPS + 1)
-            or action_latents.shape[-1] < NATIVE_CHANNELS
+            or action_latents.shape[-1] < len(prefix.rows[0])
         ):
             raise ValueError("Axol RTC requires the pinned single-sample Cosmos action scheduler")
         self.scheduler = scheduler
         self.video_size = video_latents.numel()
         self.action_shape = action_latents.shape
+        self.channels = len(prefix.rows[0])
         self.reference = torch.tensor(prefix.rows, dtype=torch.float32, device=action_latents.device)
         self.weights = torch.tensor(prefix.weights(), dtype=torch.float32, device=action_latents.device)[:, None]
         self.sigmas = scheduler.sigmas.detach().cpu().tolist()
@@ -92,7 +105,7 @@ class RtcScheduler:
 
         # Row zero is measured state. No guidance is applied to video,
         # row zero, padded channels, or rows beyond the supplied overlap.
-        window = (0, slice(1, len(self.reference) + 1), slice(0, NATIVE_CHANNELS))
+        window = (0, slice(1, len(self.reference) + 1), slice(0, self.channels))
         latent = sample[:, self.video_size:].reshape(self.action_shape)[window].float()
         guided = model_output.clone()
         velocity = guided[:, self.video_size:].reshape(self.action_shape)[window]

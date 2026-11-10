@@ -1335,6 +1335,7 @@ module ViewTests =
         PreparationUiTests.verifyFixedSizes ()
         ReadyPoseUiTests.captureComparison ()
         TaskUiTests.renderStates ()
+        TaskUiTests.assertCartesianPreviewOnlyControls ()
         TaskUiTests.assertStableVisualParents ()
         ObservationUiTests.verifyRetainedPanel ()
         TaskUiTests.assertPreviewViewStaysFixed ()

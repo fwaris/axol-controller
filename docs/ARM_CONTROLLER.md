@@ -509,9 +509,11 @@ this panel.
 
 The unchecked default retains normal scene validation. Checked, the exception
 omits estimated table footprint, height-floor and depth obstacles for that pose
-only. It does not change task settings. Override uses the stored ready-pose destination, including the splayed variant,
-without requiring a height-dependent calibration; it does not certify clearance. Both planner and adapter bind
-`set_pose_scene_override_v1` into the accepted plan and preview. Unsupported
+only. It does not change task settings. VR ready and ordinary Table ready keep their fixed targets. Splayed Table ready
+retains height-dependent endpoint selection from the validated scene setting,
+with 15 mm settling reserve above the live floor; an override does not certify
+clearance along the route. Both planner and adapter bind
+`set_pose_scene_override_v2` into the accepted plan and preview. Unsupported
 adapters reject it. The checkbox clears on disconnect and cannot change during
 planning or movement; changing it discards the old preview.
 

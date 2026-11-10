@@ -75,18 +75,28 @@ module DefaultPose =
         | Some value ->
             let tabletop = MotionJson.number value
 
+            let explicitOverride =
+                MotionJson.optional "pose_scene_override_policy" action
+                |> Option.exists (fun value -> MotionJson.text value = "set_pose_scene_override_v2")
+
+            let heightBound =
+                match model.MinimumTipHeight with
+                | None -> explicitOverride
+                | Some effective ->
+                    let offset = tabletop - effective
+                    abs offset <= 1e-9 || abs (offset - 0.008) <= 1e-9
+
             if
                 pose <> TableReadySplayed
                 || (MotionJson.optional "operator_direct" action |> Option.map _.ValueKind)
                    <> Some JsonValueKind.True
-                || (model.MinimumTipHeight
-                    |> Option.forall (fun effective ->
-                        let offset = tabletop - effective
-                        abs offset > 1e-9 && abs (offset - 0.008) > 1e-9))
+                || not (Double.IsFinite tabletop && tabletop > -1. && tabletop < 2.)
+                || not heightBound
             then
                 invalidArg "table_ready_goal_height" "Invalid tabletop binding for splayed Table ready"
 
-            let settledFloor = tabletop + SurfacePolicy.Margin + 0.008
+            // Leave room for measured settling and the task planner's 5 mm path reserve.
+            let settledFloor = tabletop + SurfacePolicy.Margin + 0.015
 
             baseline :: model.TableReadySplayedLevels
             |> List.tryFind (fun q -> snd (SurfaceClearance.lowest model (MotionModel.frames model q)) >= settledFloor)

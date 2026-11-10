@@ -7,6 +7,7 @@ open System.Net.Http.Headers
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Axol.Motion
 
 /// Direct vLLM-Omni inference transport. It has no robot execution interface.
 module PolicyVllm =
@@ -72,40 +73,89 @@ module PolicyVllm =
             return! json response token
         }
 
-    let private identity (http: HttpClient) root token =
+    let private identityFor expected (http: HttpClient) root token =
         task {
             let! models = get http (root + "/v1/models") token
 
             if
                 not (
                     models.GetProperty("data").EnumerateArray()
-                    |> Seq.exists (fun model -> model.GetProperty("id").GetString() = PolicyEndpoint.servedModel)
+                    |> Seq.exists (fun model -> model.GetProperty("id").GetString() = expected)
                 )
             then
                 failwith (
                     "Expected fine-tuned vLLM model "
-                    + PolicyEndpoint.servedModel
+                    + expected
                     + ". Start the matching motion-model container."
                 )
         }
 
-    let probeWithClient (http: HttpClient) endpoint token =
+    let previewContract (http: HttpClient) endpoint token =
+        task {
+            use! response =
+                http.GetAsync(address endpoint + "/v1/axol/contract", HttpCompletionOption.ResponseHeadersRead, token)
+
+            if response.StatusCode = System.Net.HttpStatusCode.NotFound then
+                return None
+            else
+                let! result = json response token
+                return Some(PolicyContract.parse result)
+        }
+
+    let readinessWithClient (http: HttpClient) endpoint token =
         task {
             try
                 let root = address endpoint
                 use! health = http.GetAsync(root + "/health", (token: CancellationToken))
                 health.EnsureSuccessStatusCode() |> ignore
-                do! identity http root token
-                return Ok()
+                let! contract = previewContract http endpoint token
+
+                match contract with
+                | Some contract ->
+                    do! identityFor contract.ServedModel http root token
+
+                    let name =
+                        if contract.Representation = AnchoredToolActions then
+                            "Cartesian"
+                        else
+                            "Experimental joint"
+
+                    return
+                        if contract.Execution = ContinuousChunks then
+                            ServiceCartesianContinuous
+                        elif contract.Execution = SingleChunk then
+                            ServiceSingleChunk
+                        else
+                            ServicePreviewOnly(
+                                name
+                                + " model · Preview only. Task execution is not yet integrated. Use Preview and Play / replay; Start is unavailable."
+                            )
+                | None ->
+                    do! identityFor PolicyEndpoint.servedModel http root token
+                    return ServiceReady
             with error ->
-                return Error error.Message
+                return ServiceUnavailable error.Message
         }
 
-    let probe endpoint token =
+    let probeWithClient http endpoint token =
+        task {
+            let! readiness = readinessWithClient http endpoint token
+
+            return
+                match readiness with
+                | ServiceReady
+                | ServiceCartesianContinuous
+                | ServiceSingleChunk -> Ok()
+                | ServicePreviewOnly reason
+                | ServiceUnavailable reason -> Error reason
+                | _ -> Error "Motion model check did not complete"
+        }
+
+    let readiness endpoint token =
         task {
             use handler = new HttpClientHandler(AllowAutoRedirect = false, UseProxy = false)
             use http = new HttpClient(handler)
-            return! probeWithClient http endpoint token
+            return! readinessWithClient http endpoint token
         }
 
     let private text name (value: JsonElement) =
@@ -113,7 +163,7 @@ module PolicyVllm =
         |> Option.ofObj
         |> Option.defaultWith (fun () -> failwith "Null vLLM field")
 
-    let private actions (job: JsonElement) =
+    let private actions width (job: JsonElement) =
         let action = job.GetProperty("action")
 
         let rec flatten (value: JsonElement) =
@@ -129,15 +179,15 @@ module PolicyVllm =
                     |> Seq.map _.GetInt32()
                     |> Seq.toList
 
-                if shape <> [ 32; 16 ] && shape <> [ 1; 32; 16 ] then
-                    failwith "Expected 32 × 16 native vLLM actions"
+                if shape <> [ 32; width ] && shape <> [ 1; 32; width ] then
+                    failwith $"Expected 32 × {width} vLLM actions"
 
                 action.GetProperty("data")
             else
                 if
                     action.GetArrayLength() <> 32
                     || (action.EnumerateArray()
-                        |> Seq.exists (fun row -> row.ValueKind <> JsonValueKind.Array || row.GetArrayLength() <> 16))
+                        |> Seq.exists (fun row -> row.ValueKind <> JsonValueKind.Array || row.GetArrayLength() <> width))
                 then
                     failwith "Expected 32 × 16 native vLLM actions"
 
@@ -145,18 +195,18 @@ module PolicyVllm =
 
         let values = flatten data |> Seq.toList
 
-        if values.Length <> 512 || not (List.forall Double.IsFinite values) then
-            failwith "Expected 32 × 16 finite native actions"
+        if values.Length <> 32 * width || not (List.forall Double.IsFinite values) then
+            failwith $"Expected 32 × {width} finite actions"
 
-        values |> List.chunkBySize 16
+        values |> List.chunkBySize width
 
-    let rec private poll http root id token job =
+    let rec private poll model width http root id token job =
         task {
-            if text "id" job <> id || text "model" job <> PolicyEndpoint.servedModel then
+            if text "id" job <> id || text "model" job <> model then
                 failwith "vLLM job/model identity changed"
 
             match text "status" job with
-            | "completed" -> return actions job
+            | "completed" -> return actions width job
             | "failed"
             | "cancelled" -> return failwith ("vLLM inference " + text "status" job)
             | "queued"
@@ -165,25 +215,39 @@ module PolicyVllm =
             | "pending" ->
                 do! Task.Delay(50, token)
                 let! next = get http (root + "/v1/videos/" + id) token
-                return! poll http root id token next
+                return! poll model width http root id token next
             | _ -> return failwith "Unknown vLLM job status"
         }
 
-    let predictWithClient (http: HttpClient) endpoint (state: float list) (prepared: PolicyImages.Prepared) token =
+    let private predictCore
+        (contract: ServedPolicyContract option)
+        (observation: JsonElement option)
+        (http: HttpClient)
+        endpoint
+        (state: float list)
+        (prepared: PolicyImages.Prepared)
+        token
+        =
         task {
             let root = address endpoint
+            let width = contract |> Option.map _.Channels |> Option.defaultValue 16
 
-            if state.Length <> 16 || not (List.forall Double.IsFinite state) then
-                invalidArg "state" "16 finite measured channels required"
+            let model =
+                contract
+                |> Option.map _.ServedModel
+                |> Option.defaultValue PolicyEndpoint.servedModel
 
-            do! identity http root token
+            if state.Length <> width || not (List.forall Double.IsFinite state) then
+                invalidArg "state" $"{width} finite measured channels required"
+
+            do! identityFor model http root token
             use content = new MultipartFormDataContent()
 
             let extra =
                 JsonSerializer.Serialize
                     {| axol_state = state
                        domain_id = 33
-                       raw_action_dim = 16
+                       raw_action_dim = width
                        action_chunk_size = 32
                        action_mode = "policy"
                        image_size = [| 192.; 320.; 192.; 307. |]
@@ -197,9 +261,56 @@ module PolicyVllm =
                        flow_shift = 5.
                        seed = 42 |}
 
+            let extra, prompt =
+                match contract, observation with
+                | Some contract, Some observation ->
+                    let id, seen = PolicyContract.binding contract observation
+
+                    let extra =
+                        System.Text.Json.Nodes.JsonNode.Parse extra |> Option.ofObj |> Option.get
+
+                    extra["axol_contract_id"] <- System.Text.Json.Nodes.JsonValue.Create contract.Id
+                    extra["axol_geometry_id"] <- System.Text.Json.Nodes.JsonValue.Create contract.GeometryId
+                    extra["axol_observation_id"] <- System.Text.Json.Nodes.JsonValue.Create id
+                    extra["axol_capture_time_s"] <- System.Text.Json.Nodes.JsonValue.Create seen
+
+                    let prompt =
+                        if contract.Representation = AnchoredToolActions then
+                            prepared.Prompt.Replace(
+                                "Actions: left seven absolute joints and gripper, then right seven joints and gripper.",
+                                "Actions: left tool position, orientation and gripper, then right tool position, orientation and gripper; poses relative to each observed tool frame."
+                            )
+                        else
+                            prepared.Prompt
+
+                    extra.ToJsonString(), prompt
+                | None, None -> extra, prepared.Prompt
+                | _ -> invalidOp "Versioned inference requires its measured observation"
+
+            match observation with
+            | Some observed when
+                (match observed.TryGetProperty "execution_strategy" with
+                 | true, s -> s.GetString() = "observe_move_hold_v1"
+                 | _ -> false)
+                ->
+                let cycle = observed.GetProperty("id").GetGuid()
+
+                do!
+                    System.Threading.Tasks.Task.Run(fun () ->
+                        use parameters = JsonDocument.Parse extra
+
+                        CycleRecording.json
+                            cycle
+                            "serving-input.json"
+                            {| model = model
+                               prompt = prompt
+                               extra_params = parameters.RootElement
+                               contract = contract |> Option.map _.Json |})
+            | _ -> ()
+
             for name, value in
-                [ "model", PolicyEndpoint.servedModel
-                  "prompt", prepared.Prompt
+                [ "model", model
+                  "prompt", prompt
                   "num_frames", "33"
                   "fps", "15"
                   "size", "320x192"
@@ -231,5 +342,96 @@ module PolicyVllm =
             then
                 failwith "Invalid vLLM job identity"
 
-            return! poll http root id token initial
+            return! poll model width http root id token initial
         }
+
+    let predictWithClient http endpoint state prepared token =
+        predictCore None None http endpoint state prepared token
+
+    let private predictVersioned
+        execute
+        (http: HttpClient)
+        endpoint
+        (observation: JsonElement)
+        (state: float list)
+        prepared
+        token
+        =
+        task {
+            let! contract = previewContract http endpoint token
+
+            match contract with
+            | None ->
+                let! rows = predictWithClient http endpoint state prepared token
+
+                return
+                    { InputState = state
+                      Actions = rows
+                      Cartesian = None }
+            | Some contract ->
+                let id, seen = PolicyContract.binding contract observation
+
+                if execute then
+                    if contract.Execution = PreviewOnly then
+                        invalidOp "This policy supports Preview only"
+
+                    let matches name expected =
+                        match observation.TryGetProperty(name: string) with
+                        | true, value -> value.GetRawText() = expected
+                        | _ -> false
+
+                    if
+                        not (
+                            matches "cartesian_execution_version" "1"
+                            && matches "desktop_plan_version" "1"
+                            && (matches "execution_intent" "\"one_chunk\""
+                                || (contract.Execution = ContinuousChunks
+                                    && matches "execution_intent" "\"continuous\""
+                                    && (matches "execution_strategy" "\"observe_move_hold_v1\""
+                                        || (matches "continuity_version" "1"
+                                            && matches "cartesian_continuity_version" "1"))))
+                        )
+                    then
+                        invalidOp "Cartesian task mode requires matching model and robot adapter support"
+
+                if contract.Representation = AnchoredToolActions && not execute then
+                    match observation.TryGetProperty "cartesian_preview_version" with
+                    | true, version when version.GetInt32() = 1 -> ()
+                    | _ -> invalidOp "Reconnect the matching adapter for read-only Cartesian Preview"
+
+                let input =
+                    if contract.Representation = AnchoredToolActions then
+                        PolicyContract.toolState contract.GeometryId state
+                    else
+                        state
+
+                let! rows = predictCore (Some contract) (Some observation) http endpoint input prepared token
+
+                let binding =
+                    if contract.Representation = AnchoredToolActions then
+                        Some(
+                            JsonSerializer.SerializeToElement
+                                {| version = 1
+                                   contract_id = contract.Id
+                                   representation = "axol_cartesian_tools_v1"
+                                   geometry_id = MotionJson.text (observation.GetProperty "model_id")
+                                   training_geometry_id = contract.GeometryId
+                                   observation_id = id
+                                   capture_time_s = seen
+                                   anchor = input
+                                   actions = rows |}
+                        )
+                    else
+                        None
+
+                return
+                    { InputState = input
+                      Actions = rows
+                      Cartesian = binding }
+        }
+
+    let predictPreview http endpoint observation state prepared token =
+        predictVersioned false http endpoint observation state prepared token
+
+    let predictTask http endpoint observation state prepared token =
+        predictVersioned true http endpoint observation state prepared token

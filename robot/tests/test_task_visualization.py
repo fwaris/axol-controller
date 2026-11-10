@@ -48,8 +48,8 @@ class VisualizationTests(unittest.IsolatedAsyncioTestCase):
             sequence=self.sequence, kind=kind, can_move=False, age_ms=999,
             request_id=self.request, **fields))
 
-    async def observe(self):
-        reply = await self.send("task_visualize_observe", cameras=self.cameras)
+    async def observe(self, **fields):
+        reply = await self.send("task_visualize_observe", cameras=self.cameras, **fields)
         self.assertTrue(reply["ok"], reply["error"])
         return reply["policy"]["observation"]
 
@@ -88,6 +88,48 @@ class VisualizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(reply["ok"])
         self.assertIsNone(self.controller.state.plan)
         self.assertFalse(self.backend.enabled)
+
+    async def test_cartesian_preview_crosses_fsharp_and_independent_audit_without_authority(self):
+        observation=await self.observe(preview_strategy='observe_move_hold_v1')
+        def tools(row):
+            frames=self.backend.model.transforms(np.r_[row[:7],row[8:15]])
+            return [frames[side+'_gripper'] for side in ('left','right')]
+        anchors=tools(observation['state'])
+        def encode(frames,row):
+            return [v for t,jaw in zip(frames,(row[7],row[15])) for v in [*t[:3,3],*t[:3,0],*t[:3,1],jaw]]
+        rows=[encode([np.linalg.inv(a)@b for a,b in zip(anchors,tools(row))],row)
+              for row in self.actions(observation)]
+        binding=dict(version=1,representation='axol_cartesian_tools_v1',contract_id='a'*64,
+            geometry_id=self.backend.model.id,observation_id=observation['id'],capture_time_s=observation['seen'],
+            anchor=encode(anchors,observation['state']),actions=rows)
+        reply=await self.send('task_visualize_predict',observation_id=observation['id'],actions=rows,cartesian=binding)
+        self.assertTrue(reply['ok'],reply['error'])
+        await self.controller.tasks.visualization_job
+        event=self.controller.policy_delivery
+        self.assertEqual('task_visualization_ready',event['kind'],event)
+        self.assertEqual('preview_only',event['preview']['cartesian_ik']['execution'])
+        self.assertEqual('measured',event['preview']['cartesian_ik']['ik_reference'])
+        self.assertTrue(event['preview']['cartesian_validation']['accepted'],event['preview']['cartesian_validation'])
+        self.assertLessEqual(event['preview']['duration'],4.)
+        self.assertIn('cartesian_validation',event['preview'])
+        self.assertFalse(self.backend.enabled)
+        self.assertIsNone(self.controller.state.plan)
+        self.assertIsNone(self.controller.tasks.run)
+
+    async def test_unknown_preview_strategy_rejects_without_authority(self):
+        reply=await self.send('task_visualize_observe', cameras=self.cameras, preview_strategy='unknown')
+        self.assertFalse(reply['ok'])
+        self.assertFalse(self.backend.enabled)
+        self.assertIsNone(self.controller.state.plan)
+        self.assertIsNone(self.controller.tasks.run)
+
+    async def test_measured_preview_rejects_unbound_table_without_enabling(self):
+        reply = await self.send('task_visualize_observe', cameras=self.cameras,
+            table_mode='measured', workspace=dict(height=.5,near=.3,far=.8,right=-.5,left=.5))
+        self.assertFalse(reply['ok'])
+        self.assertIn('fresh table measurements',reply['error'])
+        self.assertFalse(self.backend.enabled)
+        self.assertIsNone(self.controller.state.plan)
 
     async def test_missing_or_stale_cameras_never_enable_or_change_epoch(self):
         epoch = self.controller.state.epoch

@@ -175,15 +175,18 @@ def scene_default_pose_target(profile, model, action):
 
     tabletop = action["table_ready_goal_height"]
     effective = height_floor(action)
+    from pose_scene_override import POLICY as OVERRIDE_POLICY
+    bound = (action.get("pose_scene_override_policy") == OVERRIDE_POLICY if effective is None else
+             type(tabletop) in (int, float) and (abs(tabletop - effective) <= 1e-9 or abs(tabletop - effective - .008) <= 1e-9))
     if (profile != DEFAULT_DESTINATIONS["table_ready_splayed"] or action.get("operator_direct") is not True
-            or type(tabletop) not in (int, float) or not np.isfinite(tabletop) or effective is None
-            or (abs(tabletop - effective) > 1e-9 and abs(tabletop - effective - .008) > 1e-9)):
+            or type(tabletop) not in (int, float) or not np.isfinite(tabletop) or not -1. < tabletop < 2.
+            or not bound):
         raise ValueError("Invalid tabletop binding for splayed Table ready")
 
     levels = asset("training_ready_pose.json", model.id).get("table_ready_splayed_levels", [])
     if not isinstance(levels, list) or len(levels) > 12:
         raise ValueError("Invalid splayed Table ready calibrations")
-    minimum = tabletop + MARGIN + .008
+    minimum = tabletop + MARGIN + .015
     for candidate in [baseline] + [vector(level, 14) for level in levels]:
         if min(z for _, z in lows(model, model.transforms(candidate))) >= minimum:
             return candidate

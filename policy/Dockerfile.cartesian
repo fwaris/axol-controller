@@ -1,0 +1,4 @@
+# Reuse the pinned GPU runtime and framework; only the in-process extension changes.
+FROM axol-policy-vllm:0.30.0-direct.1
+COPY axol_extension.py axol_rtc.py cartesian_contract.py axol_contract_api.py sitecustomize.py /opt/axol-policy/
+LABEL bot.almond.axol.policy.contract="cartesian-continuous-v1"

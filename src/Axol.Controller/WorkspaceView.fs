@@ -85,6 +85,9 @@ module WorkspaceView =
         | NotChecked -> name + " · not checked"
         | CheckingService -> name + " · checking"
         | ServiceReady -> name + " · ready"
+        | ServiceSingleChunk -> "Cartesian · One chunk ready"
+        | ServiceCartesianContinuous -> "Cartesian · Continuous ready"
+        | ServicePreviewOnly reason -> reason
         | ServiceUnavailable _ -> name + " · unavailable"
 
     let private details name (title: string) children (model: Model) dispatch : IView =
@@ -104,6 +107,13 @@ module WorkspaceView =
         let work = model.Workspace
         let available = work.Run.IsNone
 
+        let canStart =
+            available
+            && (match work.MotionReady, model.Operator.Stage with
+                | ServicePreviewOnly _, _
+                | _, OperatorCheckingModels _ -> false
+                | _ -> true)
+
         scroll (
             stack
                 [ label
@@ -120,6 +130,12 @@ module WorkspaceView =
                            | Error _ -> "Set tabletop estimate in Setup")
                           12.
                           true
+                  match work.MotionReady with
+                  | ServiceSingleChunk ->
+                      label "Cartesian model · One chunk trial; returns to hold after each Start." 13. true
+                  | ServiceCartesianContinuous -> label "Cartesian model · One chunk or Continuous." 13. true
+                  | ServicePreviewOnly reason -> label reason 13. true
+                  | _ -> ()
                   field "TaskComposer" "What should Axol do?" work.Draft available (TaskDraftChanged >> Work) dispatch
                   row
                       [ button
@@ -158,7 +174,9 @@ module WorkspaceView =
                                  "Start"
                              else
                                  "Initialize grippers & Start")
-                            (available && not (String.IsNullOrWhiteSpace work.Draft))
+                            (canStart
+                             && not (String.IsNullOrWhiteSpace work.Draft)
+                             && (work.MotionReady <> ServiceSingleChunk || work.DraftMode = ReviewInference))
                             "#285C57"
                             (Operator StartOperatorDraft)
                             dispatch
@@ -169,7 +187,7 @@ module WorkspaceView =
                             "#24364D"
                             (PoseControls(OpenPosePanel(Some PosesTab)))
                             dispatch ]
-                  if not model.Operator.GrippersInitialized then
+                  if canStart && not model.Operator.GrippersInitialized then
                       label "First task start may calibrate and open cold grippers." 12. true
                   details
                       "TaskOptions"
@@ -231,7 +249,8 @@ module WorkspaceView =
                                            "Start"
                                        else
                                            "Initialize grippers & Start")
-                                      available
+                                      (canStart
+                                       && (work.MotionReady <> ServiceSingleChunk || item.Mode = ReviewInference))
                                       (StartSingleTask item.Id)
                                       dispatch
                                   action ("EditTask-" + string item.Id) "Edit" available (EditTask item.Id) dispatch ] ]
@@ -351,7 +370,20 @@ module WorkspaceView =
                         details
                             "SetupModels"
                             "Models"
-                            [ label "Continuous completion" 12. true
+                            [ label "Cartesian execution" 12. true
+                              ComboBox.create
+                                  [ ComboBox.name "CartesianExecutionStrategy"
+                                    ComboBox.dataItems [ "Observe → Move → Hold"; "Streaming handoffs (experimental)" ]
+                                    ComboBox.selectedIndex (if work.CartesianStrategy = ObserveMoveHold then 0 else 1)
+                                    ComboBox.isEnabled (work.Run.IsNone && editable)
+                                    ComboBox.onSelectedIndexChanged (fun index ->
+                                        if index >= 0 then
+                                            let strategy = if index = 0 then ObserveMoveHold else ExperimentalStreaming
+
+                                            if strategy <> work.CartesianStrategy then
+                                                dispatch (Work(TaskStrategyChanged strategy))) ]
+                              :> IView
+                              label "Continuous completion" 12. true
                               ComboBox.create
                                   [ ComboBox.name "TaskCompletionMode"
                                     ComboBox.dataItems [ "Stop / time limit"; "Automatic goal detection" ]
@@ -454,6 +486,11 @@ module WorkspaceView =
                                   12.
                                   true
                               button "CopyArmDiagnostics" "Copy diagnostics" true "#24364D" CopyArmDiagnostics dispatch
+                              label work.CycleReport 12. true
+                              label
+                                  "Cycle evidence: D:\\s\\diagnostics\\axol-cycles · 100 cycles / 500 MiB maximum"
+                                  12.
+                                  true
                               label (ControllerState.armDiagnostics model) 12. true ]
                             model
                             dispatch ]

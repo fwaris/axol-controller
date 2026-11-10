@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/Axol.LiveKit/Axol.LiveKit.fsproj" />
     <Project Path="src/Axol.MathNetPlanner/Axol.MathNetPlanner.fsproj" />
     <Project Path="src/Axol.Client/Axol.Client.fsproj" />
     <Project Path="src/Axol.Controller/Axol.Controller.fsproj" />

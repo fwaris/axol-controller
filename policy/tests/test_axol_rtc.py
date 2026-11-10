@@ -21,6 +21,30 @@ class FlowUniPCMultistepScheduler:
 
 
 class AxolRtcTests(unittest.TestCase):
+    def test_cartesian_contract_normalizes_twenty_channels_and_rejects_mismatch(self):
+        row = [0., .1, .2, 1., 0., 0., 0., 1., 0., .4] * 2
+        contract = {"contract_id": "verified-model", "raw_action_dim": 20, "normalization": {
+            "action": {"mean": [.2] * 20, "scale": [.1] * 20}}}
+        value = dict(version=2, reference=[row] * 3, committed_steps=1,
+                     contract_id="verified-model")
+        prefix = RtcPrefix.parse(value, contract)
+        self.assertEqual(20, len(prefix.rows[0]))
+        self.assertAlmostEqual(8., prefix.rows[0][3])
+        scheduler = RtcScheduler(FlowUniPCMultistepScheduler(), prefix,
+                                 torch.zeros(1, 2), torch.zeros(1, 33, 64))
+        sample = torch.zeros(1, 2 + 33 * 64)
+        guided, _ = scheduler.step(torch.zeros_like(sample), 500, sample, return_dict=False)
+        actions = guided[:, 2:].reshape(1, 33, 64)
+        self.assertTrue(torch.all(actions[:, :, 20:] == 0))
+        self.assertTrue(torch.all(actions[:, 0] == 0))
+        self.assertNotEqual(0., float(actions[0, 1, 19]))
+        for replacement in ({"version": 1}, {"contract_id": "different"},
+                            {"reference": [[0.] * 20] * 3}):
+            with self.assertRaises(ValueError):
+                RtcPrefix.parse(value | replacement, contract)
+        with self.assertRaises(ValueError):
+            RtcPrefix.parse(value)
+
     def test_reference_validation_and_exp_taper(self):
         valid = {"version": 1, "reference": [[0.] * 16 for _ in range(5)], "committed_steps": 2}
         weights = RtcPrefix.parse(valid).weights()

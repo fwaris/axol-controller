@@ -117,7 +117,15 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             raise ValueError('Display geometry must carry no executable plan')
         if links.shape!=(33,18,3) or not np.isfinite(links).all() or np.abs(links).max()>3:
             raise ValueError('Invalid app display geometry')
-        states=[vector(action['state'],16)]+[vector(row,16) for row in action['actions']]
+        display_actions=action['actions']
+        if action.get('cartesian') is not None:
+            from cartesian_preview import audit
+            binding=action['cartesian']
+            observation=dict(id=binding.get('observation_id'),seen=binding.get('capture_time_s'),state=action['state'])
+            if display_actions!=binding['actions']:raise ValueError('Cartesian preview actions changed')
+            audit(plan.get('cartesian_ik'),binding,observation,model)
+            display_actions=plan['cartesian_ik']['resolved_actions']
+        states=[vector(action['state'],16)]+[vector(row,16) for row in display_actions]
         if len(states)!=33 or any(np.abs(row).max()>100. for row in states):raise ValueError('Invalid original display values')
         expected=[]
         for row in states:
@@ -128,6 +136,19 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     if plan.get('planner')!='fsharp' or plan.get('collision_profile')!=profile:
         raise ValueError('App collision profile mismatch')
     if plan.get('digest')!=digest(request_text,profile,plan):raise ValueError('App plan/request integrity mismatch')
+    cartesian=action.get('cartesian')
+    if cartesian is not None:
+        from cartesian_preview import audit, execution_mode
+        if (kind!='task_policy'
+                or action.get('observation_id')!=cartesian.get('observation_id')
+                or action['actions']!=cartesian['actions']):
+            raise ValueError('Cartesian execution requires a bound observation')
+        audit(plan.get('cartesian_ik'),cartesian,
+              dict(id=action['observation_id'],seen=cartesian['capture_time_s'],state=action['state']),
+              model,execution_mode(action))
+        action=dict(action,actions=plan['cartesian_ik']['resolved_actions'])
+    elif plan.get('cartesian_ik') is not None:
+        raise ValueError('Unexpected Cartesian execution metadata')
     from preparation_geometry import DEFAULT_POSE_POLICY, DEFAULT_PROFILES, TABLE_PROFILES, scene_default_pose_target, gripper_bottoms
     default=kind in DEFAULT_PROFILES
     preparation=kind in ('preparation_raise','preparation_unfold') or default
@@ -276,6 +297,15 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                 predictions=np.asarray([policy_commands(row) if bounded and 'task_prefix' in plan else policy_target(model,row) for row in action['actions']])
             approach_start = source if bounded and action.get('splice') is None else None
             predictions=verify_repair(model,predictions,plan,height_floor(action),approach_start,action)
+            if cartesian is not None:
+                from cartesian_preview import audit_rows
+                repair=plan.get('surface_repair',{})
+                count=repair.get('accepted_steps',32)
+                if type(count) is not int or not 1<=count<=32:
+                    raise ValueError('Invalid Cartesian correction prefix')
+                audit_rows(predictions[:count],cartesian,model,repair.get('approach_scale'),
+                           target_steps=plan['cartesian_ik'].get('resolved_steps',32),
+                           approach_origin=(action.get('splice') or {}).get('q'))
             if operator_task:
                 import uuid
                 uuid.UUID(action.get('operator_token',''))
@@ -283,6 +313,9 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                 raise ValueError('Prediction must leave the right arm and gripper parked')
             if action.get('task_execution_policy') is not None and not bounded:
                 raise ValueError('Explicit matching bounded task intent required')
+            from sequential_cycle import strategy
+            sequential=strategy(action)
+            if sequential != strategy(plan): raise ValueError('Sequential strategy binding mismatch')
             continuous=action.get('continuity_version') is not None
             if continuous and not bounded:raise ValueError('Continuous trajectory requires explicit bounded intent')
             if bounded:
@@ -305,8 +338,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                 if plan['duration']>window+1e-9:
                     raise ValueError('Trajectory exceeds the observation planning window')
             elif 'observation_budget' in plan:raise ValueError('Unexpected observation execution budget')
-            if continuous:
-                if plan.get('fresh_after_hold') is not False:raise ValueError('Continuous handoff metadata required')
+            if continuous or sequential:
+                if plan.get('fresh_after_hold') is not sequential:raise ValueError('Continuous handoff metadata required')
                 from continuous_trajectory import accept
                 expected_end=accept(model,source,predictions,action,plan)
             else:
@@ -394,6 +427,10 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             validate_translation_path(plan['path'],model,start,action,request.get('extra_checks',True))
     if kind=='rest':sdk_validate_rest(solver,path)
     else:sdk_validate(solver,path)
+    if kind=='task_policy':
+        from task_surface_retarget import progress_summary
+        progress=progress_summary(model,action,plan)
+        if progress is not None:plan['approach_progress']=progress
     return plan
 
 

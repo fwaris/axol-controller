@@ -108,9 +108,13 @@ module MotionPlanning =
             | "preparation_unfold"
             | "preparation_default_vr" ->
                 return! PreparationPlanner.plan options model request input context report token
+            | "task_policy" when MotionJson.optional "cartesian" action |> Option.isSome ->
+                return CartesianPlanner.plan model request input token
             | "task_policy"
             | "task_return" -> return TaskPlanner.plan model request input token
             | "policy" -> return TaskPlanner.policyPrefix model request input token
+            | "task_visualization" when MotionJson.optional "cartesian" action |> Option.isSome ->
+                return CartesianPlanner.preview model input token
             | "task_visualization" -> return SurfacePreview.create model input token
             | "hold"
             | "rest"

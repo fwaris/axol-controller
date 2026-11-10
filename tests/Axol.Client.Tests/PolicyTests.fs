@@ -12,6 +12,25 @@ open Axol.Client
 open SkiaSharp
 open Xunit
 
+module DesktopTaskBudgetTests =
+    [<Fact>]
+    let ``Desktop transfer allowance remains bounded and supports older adapters`` () =
+        use legacy = JsonDocument.Parse "{}"
+        Assert.Equal(12., TaskPlanningBudget.seconds legacy.RootElement)
+
+        for value in [ 0.25; 12.; 20. ] do
+            let response =
+                JsonSerializer.SerializeToElement {| planning_budget_seconds = value |}
+
+            Assert.Equal(value, TaskPlanningBudget.seconds response)
+
+        for value in [ 0.; -1.; 20.001 ] do
+            let response =
+                JsonSerializer.SerializeToElement {| planning_budget_seconds = value |}
+
+            Assert.Throws<InvalidOperationException>(fun () -> TaskPlanningBudget.seconds response |> ignore)
+            |> ignore
+
 module PolicyFixtures =
     let png width height (pixel: int -> int -> int -> byte) =
         use bitmap =
@@ -334,7 +353,291 @@ module PolicyTests =
         Assert.Equal(original.Prompt, decoded.Prompt)
 
 
+module VersionedPolicyTests =
+    let contract () =
+        let geometry = "9451ddfb18721f2027b77430fcbc8935d4928d989e2faba21741cf7fed792664"
+
+        let stats =
+            {| mean = List.replicate 20 0.
+               scale = List.replicate 20 1. |}
+
+        JsonSerializer.SerializeToElement
+            {| version = 1
+               model = "axol-cartesian-v1-aaaaaaaaaaaa-iter-1000"
+               execution = "preview_only"
+               contract =
+                {| contract_id = String.replicate 64 "a"
+                   representation = "axol_cartesian_tools_v1"
+                   raw_action_dim = 20
+                   action_chunk_size = 32
+                   fps = 15.
+                   domain_id = 33
+                   tool_frames = [ "left_gripper"; "right_gripper" ]
+                   root_frame = "root"
+                   gripper = "0_closed_1_open"
+                   position_unit = "metre"
+                   image_preprocessing = "native_mosaic_bicubic_307x192_reflect_320x192_v1"
+                   action_start_offset_seconds = 0.
+                   action_frame = "observation_tool_anchored"
+                   state_frame = "robot_root_absolute"
+                   rotation = "rot6d_columns"
+                   geometry = {| model_id = geometry |}
+                   normalization = {| state = stats; action = stats |} |} |}
+
+    [<Fact>]
+    let ``Cartesian preview contract and measured FK are bound to the robot geometry`` () =
+        let contract = contract () |> PolicyContract.parse
+        Assert.Equal(AnchoredToolActions, contract.Representation)
+        let tools = PolicyContract.toolState contract.GeometryId (List.replicate 16 0.)
+        Assert.Equal(20, tools.Length)
+
+        Assert.Throws<InvalidOperationException>(fun () ->
+            PolicyContract.toolState (String.replicate 64 "b") (List.replicate 16 0.)
+            |> ignore)
+        |> ignore
+
+        let observed =
+            JsonSerializer.SerializeToElement
+                {| id = "capture"
+                   seen = 3.
+                   model_id = contract.GeometryId |}
+
+        Assert.Equal(("capture", 3.), PolicyContract.binding contract observed)
+
+        let sdk =
+            JsonSerializer.SerializeToElement
+                {| id = "capture"
+                   seen = 3.
+                   model_id = "9372aebf549b8b54e6bdc24646a9b972f0b09507fcde9be1dc86be4dd26e1a0a" |}
+
+        Assert.Equal(("capture", 3.), PolicyContract.binding contract sdk)
+
+        let unknown =
+            JsonSerializer.SerializeToElement
+                {| id = "capture"
+                   seen = 3.
+                   model_id = String.replicate 64 "b" |}
+
+        Assert.Throws<InvalidOperationException>(fun () -> PolicyContract.binding contract unknown |> ignore)
+        |> ignore
+
+    [<Fact>]
+    let ``Experimental preview server never satisfies production motion readiness`` () =
+        task {
+            use handler =
+                new PolicyFixtures.Handler(fun request _ ->
+                    Task.FromResult(
+                        PolicyFixtures.response
+                            HttpStatusCode.OK
+                            (if
+                                 (request.RequestUri |> Option.ofObj |> Option.get).AbsolutePath = "/v1/axol/contract"
+                             then
+                                 (contract ()).GetRawText()
+                             else
+                                 """{"data":[{"id":"axol-cartesian-v1-aaaaaaaaaaaa-iter-1000"}]}""")
+                    ))
+
+            use http = new HttpClient(handler)
+            let! result = PolicyVllm.probeWithClient http "http://127.0.0.1:8010" CancellationToken.None
+            Assert.True(Result.isError result)
+
+            match result with
+            | Error reason -> Assert.Contains("Preview only", reason)
+            | Ok() -> failwith "Preview-only model cannot authorize execution"
+
+            let! readiness = PolicyVllm.readinessWithClient http "http://127.0.0.1:8010" CancellationToken.None
+
+            match readiness with
+            | ServicePreviewOnly reason -> Assert.Contains("Cartesian", reason)
+            | other -> failwithf "Expected preview-only readiness, got %A" other
+        }
+
+    [<Theory>]
+    [<InlineData("single_chunk_v1", false)>]
+    [<InlineData("continuous_v1", true)>]
+    let ``Execution contract negotiates its supported task modes`` execution continuous =
+        task {
+            let value = (contract ()).GetRawText().Replace("preview_only", execution)
+            use doc = JsonDocument.Parse value
+
+            Assert.Equal(
+                (if continuous then ContinuousChunks else SingleChunk),
+                (PolicyContract.parse doc.RootElement).Execution
+            )
+
+            use handler =
+                new PolicyFixtures.Handler(fun request _ ->
+                    Task.FromResult(
+                        PolicyFixtures.response
+                            HttpStatusCode.OK
+                            (if
+                                 (request.RequestUri |> Option.ofObj |> Option.get).AbsolutePath = "/v1/axol/contract"
+                             then
+                                 value
+                             else
+                                 """{"data":[{"id":"axol-cartesian-v1-aaaaaaaaaaaa-iter-1000"}]}""")
+                    ))
+
+            use http = new HttpClient(handler)
+            let! readiness = PolicyVllm.readinessWithClient http "http://127.0.0.1:8010" CancellationToken.None
+
+            Assert.Equal(
+                (if continuous then
+                     ServiceCartesianContinuous
+                 else
+                     ServiceSingleChunk),
+                readiness
+            )
+        }
+
+    [<Fact>]
+    let ``Original joint server remains executable without experimental contract endpoint`` () =
+        task {
+            use handler =
+                new PolicyFixtures.Handler(fun request _ ->
+                    Task.FromResult(
+                        if (request.RequestUri |> Option.ofObj |> Option.get).AbsolutePath = "/v1/axol/contract" then
+                            PolicyFixtures.response HttpStatusCode.NotFound "{}"
+                        else
+                            PolicyFixtures.response HttpStatusCode.OK PolicyFixtures.models
+                    ))
+
+            use http = new HttpClient(handler)
+            let! result = PolicyVllm.readinessWithClient http "http://127.0.0.1:8009" CancellationToken.None
+            Assert.Equal(ServiceReady, result)
+        }
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``Cartesian preview and continuous inference retain twenty channels and fixed anchors`` execute =
+        task {
+            use document =
+                JsonDocument.Parse(
+                    (contract ())
+                        .GetRawText()
+                        .Replace("preview_only", if execute then "continuous_v1" else "preview_only")
+                )
+
+            let contract = document.RootElement.Clone()
+            let parsed = PolicyContract.parse contract
+
+            let observation =
+                JsonSerializer.SerializeToElement
+                    {| id = "capture"
+                       seen = 3.
+                       model_id = parsed.GeometryId
+                       cartesian_preview_version = 1
+                       desktop_plan_version = 1
+                       cartesian_execution_version = 1
+                       cartesian_continuity_version = 1
+                       continuity_version = 1
+                       execution_intent = "continuous" |}
+
+            let mutable posts = 0
+
+            use handler =
+                new PolicyFixtures.Handler(fun request token ->
+                    task {
+                        let path = (request.RequestUri |> Option.ofObj |> Option.get).AbsolutePath
+
+                        let reply =
+                            match path with
+                            | "/v1/axol/contract" -> contract.GetRawText()
+                            | "/v1/models" -> JsonSerializer.Serialize {| data = [ {| id = parsed.ServedModel |} ] |}
+                            | "/v1/videos" ->
+                                posts <- posts + 1
+
+                                JsonSerializer.Serialize
+                                    {| id = "preview"
+                                       model = parsed.ServedModel
+                                       status = "completed"
+                                       action =
+                                        {| shape = [ 1; 32; 20 ]
+                                           data = List.replicate 32 (List.replicate 20 0.1) |} |}
+                            | _ -> failwith path
+
+                        if path = "/v1/videos" then
+                            let! body = (request.Content |> Option.ofObj |> Option.get).ReadAsStringAsync token
+                            Assert.Contains("axol_contract_id", body)
+                            Assert.Contains("axol_capture_time_s", body)
+                            Assert.Contains("relative to each observed tool frame", body)
+
+                        return PolicyFixtures.response HttpStatusCode.OK reply
+                    })
+
+            use http = new HttpClient(handler)
+
+            let prepared =
+                { PolicyFixtures.prepared with
+                    Prompt = "Actions: left seven absolute joints and gripper, then right seven joints and gripper." }
+
+            let! result =
+                (if execute then
+                     PolicyVllm.predictTask
+                 else
+                     PolicyVllm.predictPreview)
+                    http
+                    "http://127.0.0.1:8010"
+                    observation
+                    (List.replicate 16 0.)
+                    prepared
+                    CancellationToken.None
+
+            Assert.Equal(1, posts)
+            Assert.Equal(20, result.InputState.Length)
+            Assert.Equal(32, result.Actions.Length)
+            Assert.True(result.Cartesian.IsSome)
+            Assert.Equal("capture", result.Cartesian.Value.GetProperty("observation_id").GetString())
+        }
+
 module PredictionDiagnosticsTests =
+    [<Fact>]
+    let ``Cartesian replay preserves measured inputs and excludes authority fields`` () =
+        let folder =
+            System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(),
+                "Axol.CartesianReplay",
+                System.Guid.NewGuid().ToString("N")
+            )
+
+        try
+            let state = List.replicate 16 0.123456789123456
+            let actions = List.replicate 32 (List.replicate 20 0.987654321987654)
+
+            let binding =
+                System.Text.Json.JsonSerializer.SerializeToElement
+                    {| version = 1
+                       contract_id = String.replicate 64 "a"
+                       geometry_id = String.replicate 64 "b"
+                       representation = "axol_cartesian_tools_v1"
+                       observation_id = "capture-123"
+                       capture_time_s = 456.
+                       anchor = List.replicate 20 0.25
+                       actions = actions
+                       operator_token = "must-not-be-recorded" |}
+
+            for _ in 1..12 do
+                Axol.Client.PredictionDiagnostics.saveCartesian folder state binding
+
+            let files = System.IO.Directory.GetFiles(folder, "cartesian-*.json")
+            Assert.Equal(8, files.Length)
+
+            for file in files do
+                let text = System.IO.File.ReadAllText file
+                Assert.DoesNotContain("operator_token", text)
+                Assert.DoesNotContain("must-not-be-recorded", text)
+                use doc = System.Text.Json.JsonDocument.Parse text
+                let savedState = doc.RootElement.GetProperty "state"
+                let savedActions = doc.RootElement.GetProperty("cartesian").GetProperty "actions"
+                let savedRow = savedActions[0]
+                Assert.Equal(state.Head, savedState[0].GetDouble())
+                Assert.Equal(actions.Head.Head, savedRow[0].GetDouble())
+                Assert.True(System.IO.FileInfo(file).Length <= 65536L)
+        finally
+            if System.IO.Directory.Exists folder then
+                System.IO.Directory.Delete(folder, true)
+
     [<Fact>]
     let ``Numeric replay records rotate without losing exact values`` () =
         let folder =

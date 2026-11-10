@@ -24,10 +24,23 @@ LOCK = Path("/run/axol-controller.lock")
 STATE = Path("/run/axol-controller-state.json")
 
 
-def authorize_stdin(stream, output, planning=None):
+def authorize_stdin(stream, output, planning=None, livekit=None):
     "No ownership or service changes until the authenticated app says START."
     print("SESSION_AUTHENTICATED", file=output, flush=True)
     line=stream.readline(4096).strip()
+    if line.startswith('AXOL_LIVEKIT '):
+        data=json.loads(line[len('AXOL_LIVEKIT '):])
+        from urllib.parse import urlparse
+        import ipaddress
+        endpoint=urlparse(data.get('server',''))
+        address=ipaddress.ip_address(endpoint.hostname or '')
+        if (data.get('version')!=1 or endpoint.scheme!='ws' or endpoint.username or endpoint.password
+            or not (address.is_loopback or address in ipaddress.ip_network('100.64.0.0/10'))
+            or not re.fullmatch('[0-9a-f]{32}',data.get('session',''))
+            or set(data.get('robot_tokens',{}))!={'control','media','bulk'}):
+            raise ValueError('Invalid LiveKit session bootstrap')
+        if livekit is not None:livekit.update(data)
+        line=stream.readline(4096).strip()
     if line.startswith("AXOL_APP_PLANNER "):
         data=json.loads(line[len("AXOL_APP_PLANNER "):])
         if (not isinstance(data,dict) or set(data)!={"port","token"}
@@ -121,7 +134,7 @@ def session_workers():
     for path in Path("/proc").glob("[0-9]*/cmdline"):
         try:
             args = path.read_bytes().replace(b"\0", b" ").decode(errors="replace")
-            if directory in args and any(name in args for name in ("adapter.py", "arm_server.py", "arm_planner.py", "planning_worker.py", "video_server.py")):
+            if directory in args and any(name in args for name in ("adapter.py", "arm_server.py", "arm_planner.py", "planning_worker.py", "video_server.py", "livekit_bridge.py")):
                 workers.append(int(path.parent.name))
         except (OSError, ValueError):
             pass
@@ -273,6 +286,7 @@ def run_session(args):
         child = None
         video = None
         arms = None
+        bridges = []
         interrupted = False
         signalled = set()
         def request_stop(process):
@@ -285,7 +299,7 @@ def run_session(args):
         def interrupt(_signal, _frame):
             nonlocal interrupted
             interrupted = True
-            for process in (child, video, arms):
+            for process in (child, video, arms, *bridges):
                 request_stop(process)
         previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
@@ -300,6 +314,22 @@ def run_session(args):
                 raise RuntimeError("A Rust controller remained after service stop")
             environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1", AXOL_CONTROLLER_INTERLOCK=str(interlock),
                                AXOL_CONTROLLER_REMOTE_TIMEOUT_MS=str(getattr(args,'remote_timeout_ms',DEFAULT_TIMEOUT_MS)))
+            if isinstance(getattr(args,'livekit',None),dict):
+                root=Path(__file__).parent
+                interpreter=root/'livekit-venv/bin/python'
+                native=root/'liblivekit_ffi-0.13.4.so'
+                if not interpreter.is_file() or not native.is_file():
+                    raise RuntimeError('LiveKit runtime missing; run scripts/Install-RobotLiveKit.fsx before connecting')
+                import select
+                for purpose in ('bulk','control','media'):
+                    bridge=subprocess.Popen([str(interpreter),'-u',str(root/'livekit_bridge.py'),'--purpose',purpose,'--base-port',str(args.port)],
+                        env=dict(environment,LIVEKIT_LIB_PATH=str(native)),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=sys.stderr,start_new_session=True)
+                    bridges.append(bridge)
+                    bridge.stdin.write((json.dumps(args.livekit)+'\n').encode());bridge.stdin.flush()
+                    if not select.select([bridge.stdout],[],[],15)[0]:raise RuntimeError('LiveKit bridge startup timed out')
+                    line=bridge.stdout.readline(4096).decode().strip()
+                    if not line.startswith('LIVEKIT_READY '):raise RuntimeError('LiveKit bridge did not join its room')
+                    if purpose=='bulk':args.app_planning['port']=json.loads(line[len('LIVEKIT_READY '):])['planner_port']
             if args.port <= 65533:
                 arm_token = secrets.token_hex(32)
                 arms = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("arm_server.py")), "--port", str(args.port + 2)],
@@ -330,6 +360,12 @@ def run_session(args):
                                      env=environment, start_new_session=True, pass_fds=(descriptor,))
             if interrupted:
                 request_stop(child)
+            while child.poll() is None and not interrupted:
+                for purpose,bridge in zip(('bulk','control','media'),bridges):
+                    code=bridge.poll()
+                    if code is not None:
+                        raise RuntimeError(f'LiveKit {purpose} transport ended (exit {code}); reconnect explicitly')
+                time.sleep(.05)
             result = child.wait()
             if result and not interrupted:
                 raise RuntimeError(f"Adapter exited with status {result}")
@@ -346,6 +382,11 @@ def run_session(args):
                 stop_camera_group(video)
             if arms is not None:
                 stop_arm_group(arms, already_signalled=arms.pid in signalled)
+            for bridge in bridges:
+                request_stop(bridge)
+                try:bridge.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(bridge.pid,signal.SIGKILL);bridge.wait()
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             restore_saved_service()
@@ -372,9 +413,10 @@ def main():
         with ownership():
             restore_saved_service()
     else:
-        planning={}
-        if not args.stdin_control or authorize_stdin(sys.stdin, sys.stdout, planning):
+        planning={};livekit={}
+        if not args.stdin_control or authorize_stdin(sys.stdin, sys.stdout, planning,livekit):
             args.app_planning=planning
+            args.livekit=livekit or None
             run_session(args)
 
 

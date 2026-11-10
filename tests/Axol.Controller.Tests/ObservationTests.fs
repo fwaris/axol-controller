@@ -137,6 +137,11 @@ module ObservationTests =
               Instruction = initial.Workspace.Cards.Head.Instruction
               Endpoint = initial.Policy.Endpoint
               MinimumTipHeight = None
+              Strategy = initial.Workspace.CartesianStrategy
+              TableMode = initial.Workspace.TableMode
+              Table =
+                TaskTableMode.workspace initial.Workspace.TableMode initial.Policy
+                |> Result.defaultValue None
               Started = Stopwatch.GetTimestamp() }
 
         let observation = Guid.NewGuid()
@@ -440,5 +445,24 @@ module ObservationUiTests =
                     |> Seq.toList
 
                 Assert.Equal(33 * 16, cells.Length)
+
+                chunk <-
+                    { chunk with
+                        InputState = List.init 20 float
+                        Actions = List.init 32 (fun step -> List.init 20 (fun channel -> float (100 * step + channel))) }
+
+                render true true true TasksPage
+                Assert.Equal(21, (table :?> Grid).ColumnDefinitions.Count)
+                Assert.Contains("32 × 20", (control "RawActionHeading" :?> TextBlock).Text)
+                Assert.Contains("Preview only", (control "RawActionHeading" :?> TextBlock).Text)
+                Assert.Equal("Input (root)", (control "RawActionStep-0" :?> SelectableTextBlock).Text)
+                Assert.Equal("31 (anchor)", (control "RawActionStep-32" :?> SelectableTextBlock).Text)
+                Assert.Equal("3119", (control "RawActionValue-32-19" :?> SelectableTextBlock).Text)
+                Assert.Contains("right_gripper", (control "RawActionColumn-19" :?> SelectableTextBlock).Text)
+                assertVisible (control "RawActionScroll")
+                Assert.Equal<Avalonia.Visual list>(canvasParents, canvas.GetVisualAncestors() |> Seq.toList)
+                Assert.Equal<Avalonia.Visual list>(cameraParents, cameras.GetVisualAncestors() |> Seq.toList)
+                use cartesianFrame = window.CaptureRenderedFrame() |> Option.ofObj |> Option.get
+                cartesianFrame.Save(Path.Combine(directory, $"cartesian-actions-{int width}.png"))
             finally
                 window.Close()

@@ -20,6 +20,46 @@ module DesktopLogTests =
                 Directory.Delete directory
 
     [<Fact>]
+    let ``Authority and desktop transfer failures are recorded at default verbosity`` () =
+        withDirectory (fun directory ->
+            let log = DesktopLog directory
+            let record = DesktopDiagnostics.robotPolicy log
+            let arm = (TaskFixtures.ready ReviewInference).Arms.Telemetry.Value
+
+            record
+                arm
+                """{"kind":"task_feedback","diagnostics":[{"at":1.0,"kind":"authority_packet","outcome":"expired","ui_age_ms":12.0,"receive_gap_ms":610.0,"token":"private-data"},{"at":2.0,"kind":"desktop_exchange_failed","stage":"upload","seconds":12.0,"code":"timeout","images":["private-data"]}]}"""
+
+            log.CloseAsync().GetAwaiter().GetResult()
+            let lines = File.ReadAllLines(Path.Combine(directory, "desktop.jsonl"))
+            Assert.Equal(2, lines.Length)
+            Assert.Contains("receive_gap_ms", lines[0])
+            Assert.Contains("610", lines[0])
+            Assert.Contains("upload", lines[1])
+            Assert.Contains("timeout", lines[1])
+            Assert.All(lines, fun line -> Assert.DoesNotContain("private-data", line)))
+
+    [<Fact>]
+    let ``Observation retries record exact timing and machine code without image payloads`` () =
+        withDirectory (fun directory ->
+            let log = DesktopLog directory
+            let record = DesktopDiagnostics.robotPolicy log
+            let arm = (TaskFixtures.ready ReviewInference).Arms.Telemetry.Value
+
+            record
+                arm
+                """{"kind":"task_observation_retry","version":1,"code":"history_gap","capture_age_ms":320.5,"sample_gap_ms":212.0,"before_exposure_ms":110.0,"after_exposure_ms":102.0,"history_count":34,"images":["private-data"],"token":"private-data"}"""
+
+            log.CloseAsync().GetAwaiter().GetResult()
+            let raw = File.ReadAllText(Path.Combine(directory, "desktop.jsonl"))
+            Assert.Contains("history_gap", raw)
+            Assert.Contains("320.5", raw)
+            Assert.Contains("sample_gap_ms", raw)
+            Assert.Contains("before_exposure_ms", raw)
+            Assert.Contains("history_count", raw)
+            Assert.DoesNotContain("private-data", raw))
+
+    [<Fact>]
     let ``Rolling files keep only the newest entries within the configured byte cap`` () =
         withDirectory (fun directory ->
             let log = DesktopLog(directory, fileBytes = 2048, fileCount = 3)

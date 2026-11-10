@@ -104,7 +104,15 @@ module PosePlanner =
 
 
 
-    let plan options (model: MotionModel) request (input: JsonElement) context report (token: CancellationToken) =
+    let private planRoute
+        options
+        (model: MotionModel)
+        request
+        (input: JsonElement)
+        context
+        report
+        (token: CancellationToken)
+        =
         async {
             let action = input.GetProperty "action"
             let start = MotionJson.numbers 14 (input.GetProperty "start")
@@ -249,4 +257,95 @@ module PosePlanner =
                          @ [ "preparation_preview", preview
                              "pose_retraction", metadata
                              "rest_contact_threshold", MotionResult.value threshold ])
+        }
+
+    /// A scene override removes estimated-scene enforcement, not the preference
+    /// for a route that clears the operator's tabletop. Keep the original request
+    /// and override binding; never grant task authority through this preference.
+    let plan options (model: MotionModel) request (input: JsonElement) context report (token: CancellationToken) =
+        async {
+            let action = input.GetProperty "action"
+
+            let preferredHeight =
+                if
+                    PoseSceneOverride.enabled action
+                    && MotionJson.text (action.GetProperty "kind") = DefaultPose.profile TableReadySplayed
+                then
+                    MotionJson.optional "table_ready_goal_height" action
+                    |> Option.map MotionJson.number
+                else
+                    None
+
+            let! preferred =
+                async {
+                    match preferredHeight with
+                    | None -> return None
+                    | Some height ->
+                        let guardedInput = MotionResult.raw input
+                        let guardedAction = (nonNull guardedInput["action"]).AsObject()
+                        guardedAction.Remove "pose_scene_override_policy" |> ignore
+                        guardedAction["minimum_tip_height"] <- MotionResult.value height
+                        guardedAction["pose_retraction_policy"] <- MotionResult.value SurfaceRecovery.retractionPolicy
+                        guardedAction["tip_height_version"] <- MotionResult.value SurfacePolicy.Version
+                        guardedAction["gripper_surface_margin"] <- MotionResult.value SurfacePolicy.Margin
+                        guardedAction["gripper_surface_geometry"] <- MotionResult.value SurfacePolicy.GeometryId
+
+                        let guardedModel =
+                            { model with
+                                MinimumTipHeight = Some height
+                                DepthScene = None }
+
+                        try
+                            let! route =
+                                planRoute
+                                    options
+                                    guardedModel
+                                    (guardedInput.ToJsonString())
+                                    (MotionResult.element guardedInput)
+                                    context
+                                    report
+                                    token
+
+                            token.ThrowIfCancellationRequested()
+                            let result = MotionResult.raw route
+                            let preview = (nonNull result["preparation_preview"]).AsObject()
+
+                            // The public plan still describes the explicitly selected
+                            // override. Internal recovery metadata must not masquerade
+                            // as runtime height enforcement under that override.
+                            for name in
+                                [ "minimum_tip_height"
+                                  "tip_height_version"
+                                  "gripper_surface_margin"
+                                  "gripper_surface_geometry"
+                                  "pose_retraction" ] do
+                                result.AsObject().Remove name |> ignore
+
+                            preview.Remove "pose_retraction" |> ignore
+                            result["pose_scene_override_policy"] <- MotionResult.value PoseSceneOverride.policy
+                            preview["pose_scene_override_policy"] <- MotionResult.value PoseSceneOverride.policy
+                            result["preferred_scene_height"] <- MotionResult.value height
+
+                            let path =
+                                route.GetProperty("path").EnumerateArray()
+                                |> Seq.map (MotionJson.numbers 14)
+                                |> Seq.toList
+
+                            let digest = MotionResult.digest request model.ProfileId [ path ]
+                            result["digest"] <- MotionResult.value digest
+                            preview["digest"] <- MotionResult.value digest
+                            return Some(MotionResult.element result)
+                        with
+                        | :? InvalidOperationException
+                        | SurfaceRejected _
+                        | SurfaceReserveRejected _ ->
+                            // Preserve the existing explicit override when no
+                            // height-constrained route is feasible. Robot constraints
+                            // and independent acceptance still apply to that route.
+                            return None
+                }
+
+            match preferred with
+            | Some route -> return route
+            | None -> return! planRoute options model request input context report token
         }

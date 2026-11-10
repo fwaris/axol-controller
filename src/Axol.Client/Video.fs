@@ -212,7 +212,7 @@ type private VideoMessage =
     | ReadVideo of AsyncReplyChannel<Guid option * VideoState>
 
 module private VideoTransport =
-    let receive (socket: ClientWebSocket) token =
+    let receive (socket: Axol.LiveKit.SessionSocket) token =
         task {
             use message = new MemoryStream()
             let buffer = Array.zeroCreate<byte> 65536
@@ -246,7 +246,7 @@ module private VideoTransport =
         task {
             let token = job.Cancellation.Token
 
-            use socket = new ClientWebSocket()
+            use socket = new Axol.LiveKit.SessionSocket()
             socket.Options.KeepAliveInterval <- TimeSpan.FromSeconds 2.0
             do! socket.ConnectAsync(access.Endpoint, token)
 
@@ -295,7 +295,7 @@ module private VideoTransport =
     let run access job report =
         task {
             let token = job.Cancellation.Token
-            use socket = new ClientWebSocket()
+            use socket = new Axol.LiveKit.SessionSocket()
             let endpoint = UriBuilder(access.Endpoint, Path = "/stream").Uri
             use connectionBudget = CancellationTokenSource.CreateLinkedTokenSource token
             connectionBudget.CancelAfter(TimeSpan.FromSeconds 2.)

@@ -19,7 +19,8 @@ class PoseSceneOverrideTests(unittest.TestCase):
             self.assertIsNone(effective['workspace'])
             self.assertFalse(effective['pose_depth_observation'])
             self.assertEqual('model_led',effective['table_mode'])
-            self.assertNotIn('table_ready_goal_height',effective)
+            if destination == 'table_ready_splayed':self.assertEqual(.58,effective['table_ready_goal_height'])
+            else:self.assertNotIn('table_ready_goal_height',effective)
             self.assertEqual('identity',effective['operator_token'])
             self.assertEqual(.58,message['minimum_tip_height'])
         for kind,destination,policy in [('task_start','table_ready',POLICY),('task_operator_pose','fold',POLICY),('task_operator_pose','table_ready','old')]:
@@ -52,3 +53,59 @@ class PoseSceneOverrideTests(unittest.TestCase):
             self.assertEqual(POLICY,result['pose_scene_override_policy'])
             self.assertNotIn('path16',result)
             self.assertIsNone(result.get('minimum_tip_height'))
+
+
+    def test_high_splayed_start_and_successive_predictions_pass_independent_validation(self):
+        import json, tempfile
+        from test_raised_ready import sdk_fixture, plan_sdk
+        from preparation_geometry import scene_default_pose_target, DEFAULT_POSE_POLICY
+        from tip_height import check_path, lows
+        request=json.loads((Path(__file__).resolve().parents[2]/'tests/Axol.Motion.Tests/splayed-task-entry-request.json').read_text())
+        with tempfile.TemporaryDirectory() as folder:
+            model,bundle=sdk_fixture(folder)
+            action=dict(model_id=model.id,kind='preparation_default_table_splayed',operator_direct=True,table_ready_goal_height=.570,
+                pose_scene_override_policy=POLICY,default_pose_policy=DEFAULT_POSE_POLICY,
+                preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY,location='unmodeled_scene'))
+            high=scene_default_pose_target(action['kind'],model,action)
+            self.assertGreaterEqual(min(z for _,z in lows(model,model.transforms(high))),.595)
+            with self.assertRaises(ValueError):check_path(model,[request['start']],.570)
+            pose=plan_sdk(model,bundle,dict(start=request['start'],action=action))
+            np.testing.assert_allclose(pose['target'],high,atol=1e-10,rtol=0)
+            self.assertNotIn('path16',pose)
+            q=high
+            for _ in range(3):
+                request['start']=q.tolist()
+                request['action']['state']=q[:7].tolist()+[1.]+q[7:].tolist()+[1.]
+                result=plan_sdk(model,bundle,request)
+                check_path(model,np.asarray(result['path']),.570)
+                self.assertGreater(np.max(np.abs(np.asarray(result['target'])-q)),.001)
+                q=np.asarray(result['target'])
+            for marker in (None,'set_pose_scene_override_v1'):
+                with self.assertRaises(ValueError):scene_default_pose_target(action['kind'],model,dict(action,pose_scene_override_policy=marker))
+
+    def test_override_prefers_height_clear_lift_first_route_from_reported_hold(self):
+        import tempfile
+        from test_raised_ready import sdk_fixture, plan_sdk
+        from preparation_geometry import DEFAULT_POSE_POLICY, scene_default_pose_target
+        from tip_height import check_path
+        from surface_recovery import _validate_path
+        from pose_retraction import POLICY as RETRACTION, ENTRY_MARGIN
+        start=[-.4542659521,-1.083460093,-.7165840864,2.470541954,-.01211357117,.8438947201,-.2852729559,
+               -.4856673479,.8886472583,1.638809919,-2.454818964,.7322402,-1.32150209,1.047842622]
+        with tempfile.TemporaryDirectory() as folder:
+            model,bundle=sdk_fixture(folder)
+            action=dict(kind='preparation_default_table_splayed',model_id=model.id,operator_direct=True,
+                table_ready_goal_height=.570,pose_scene_override_policy=POLICY,default_pose_policy=DEFAULT_POSE_POLICY,
+                preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY,location='unmodeled_scene'))
+            route=plan_sdk(model,bundle,dict(start=start,action=action))
+            self.assertEqual(.570,route['preferred_scene_height'])
+            rows=np.asarray(route['path'])
+            count=round(route['preparation_preview']['stages'][0]*120)+1
+            source=dict(minimum_tip_height=.570,tip_height_version=VERSION,gripper_surface_margin=MARGIN,
+                        gripper_surface_geometry=GEOMETRY_ID,surface_recovery_policy=RETRACTION)
+            _validate_path(model,rows[:count],source,RETRACTION,ENTRY_MARGIN,.030)
+            check_path(model,rows[count-1:],.570)
+            np.testing.assert_allclose(rows[-1],scene_default_pose_target(action['kind'],model,action),atol=1e-10,rtol=0)
+            self.assertNotIn('pose_retraction',route)
+            self.assertNotIn('minimum_tip_height',route)
+            self.assertEqual(POLICY,route['pose_scene_override_policy'])

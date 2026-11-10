@@ -4,6 +4,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="PolicyTests.fs" />
+    <Compile Include="CycleRecordingTests.fs" />
+    <Compile Include="LiveKitTests.fs" />
     <Compile Include="DomainTests.fs" />
     <Compile Include="RuntimeTests.fs" />
     <Compile Include="SettingsTests.fs" />

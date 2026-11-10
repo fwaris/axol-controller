@@ -43,6 +43,11 @@ module ObservationLayout =
           Sections = sections }
 
 module ActionTable =
+    let toolColumns =
+        [ for side in [ "left"; "right" ] do
+              for name in [ "x"; "y"; "z"; "r00"; "r10"; "r20"; "r01"; "r11"; "r21"; "gripper" ] do
+                  yield side + "_" + name ]
+
     let columns: string list =
         [ for side in [ "left"; "right" ] do
               for joint in ArmJoint.all do
@@ -193,7 +198,9 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
             match chunk with
             | None -> ()
             | Some chunk ->
-                for _ in 0..16 do
+                let tools = chunk.InputState.Length = 20
+
+                for _ in 0 .. chunk.InputState.Length do
                     table.ColumnDefinitions.Add(ColumnDefinition(GridLength.Auto))
 
                 for _ in 0..33 do
@@ -209,7 +216,7 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                             Foreground =
                                 brush (
                                     if column = 0 then "#B4C6D9"
-                                    elif column <= 8 then "#60D9C7"
+                                    elif column <= (if tools then 10 else 8) then "#60D9C7"
                                     else "#DBB77D"
                                 ),
                             Margin = Thickness(7., 4.)
@@ -222,11 +229,19 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
 
                 cell 0 0 "RawActionStepHeader" "Step" "#1B2B3F"
 
-                ActionTable.columns
+                (if tools then
+                     ActionTable.toolColumns
+                 else
+                     ActionTable.columns)
                 |> List.iteri (fun column name ->
                     let unit =
                         if name.EndsWith("_gripper", StringComparison.Ordinal) then
                             "0 closed / 1 open"
+                        elif tools then
+                            if name.EndsWith("_x") || name.EndsWith("_y") || name.EndsWith("_z") then
+                                "m"
+                            else
+                                "rot6d"
                         else
                             "rad"
 
@@ -240,7 +255,13 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                         row
                         0
                         ("RawActionStep-" + string index)
-                        (if index = 0 then "Input state" else string (index - 1))
+                        (if index = 0 then
+                             (if tools then "Input (root)" else "Input state")
+                         else
+                             (if tools then
+                                  string (index - 1) + " (anchor)"
+                              else
+                                  string (index - 1)))
                         background
 
                     values
@@ -407,6 +428,9 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                     match work.Preparation.Plan with
                     | Some plan when obj.ReferenceEquals(plan.Links, value.Links) ->
                         "Front +X · arrows: fingers · outline: target"
+                    | _ when work.ActionChunk |> Option.exists (fun chunk -> chunk.InputState.Length = 20) ->
+                        work.Notice
+                        + "\nRaw actions: observation-anchored tool poses; input state: robot-root tool poses. Execution disabled."
                     | _ ->
                         match value.SurfaceAudit with
                         | Some audit ->
@@ -469,6 +493,8 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                 match work.ActionChunk with
                 | None -> "RAW ACTION CHUNK\n" + status ()
                 | Some chunk ->
+                    let tools = chunk.InputState.Length = 20
+
                     let measurement =
                         match chunk.GrippersMeasured with
                         | Some false -> "\nInput grippers are assumed open, not measured."
@@ -477,7 +503,9 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
 
                     let boundedGrippers =
                         chunk.Actions
-                        |> List.exists (fun row -> row[7] < 0. || row[7] > 1. || row[15] < 0. || row[15] > 1.)
+                        |> List.exists (fun row ->
+                            let left, right = if tools then 9, 19 else 7, 15
+                            row[left] < 0. || row[left] > 1. || row[right] < 0. || row[right] > 1.)
 
                     let commands =
                         if boundedGrippers then
@@ -497,7 +525,13 @@ type ObservationPanel(cameras: Control, canvas: Control) as this =
                             $"\nExecution uses a short prefix toward step {step}; this table preserves the full prediction."
                         | _ -> ""
 
-                    $"RAW ACTION CHUNK · {chunk.Actions.Length} × 16\nNative joint targets in radians · grippers: 0 closed / 1 open\nObservation: {chunk.ObservationId}{commands}"
+                    let description =
+                        if tools then
+                            "Tool positions in metres · 6D orientation · observation anchors · Preview only"
+                        else
+                            "Native joint targets in radians"
+
+                    $"RAW ACTION CHUNK · {chunk.Actions.Length} × {chunk.InputState.Length}\n{description} · grippers: 0 closed / 1 open\nObservation: {chunk.ObservationId}{commands}"
                     + measurement
                     + jointCommands
                     + execution

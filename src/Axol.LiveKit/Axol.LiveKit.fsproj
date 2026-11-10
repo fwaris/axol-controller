@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="Domain.fs" />
+    <Compile Include="Wire.fs" />
+    <Compile Include="HevcMetadata.fs" />
+    <Compile Include="RoomLink.fs" />
+    <Compile Include="MediaPeer.fs" />
+    <Compile Include="SessionSocket.fs" />
+    <Compile Include="LocalServer.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Livekit.Rtc.Dotnet" />
+    <PackageReference Include="SIPSorcery" />
+    <PackageReference Include="Livekit.Server.Sdk.Dotnet" />
+  </ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="Axol.Client.Tests" /></ItemGroup>
+</Project>

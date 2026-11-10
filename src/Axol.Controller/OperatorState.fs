@@ -166,6 +166,7 @@ module OperatorControls =
             | OperatorParking _
             | OperatorPreparing _
             | OperatorAwaitSupport _
+            | OperatorCheckingModels _
             | OperatorWaitingNeutral _ -> false
             | _ -> true)
         && (model.Arms.Telemetry
@@ -238,6 +239,40 @@ module OperatorControls =
                     Preparation = Preparation.empty }
             Error = None },
         [ CancelTaskRequests; ParkForOperator token ]
+
+    let private checkTaskModels id (model: Model) =
+        match model.Workspace.Cards |> List.tryFind (fun card -> card.Id = id) with
+        | None -> fail "Task changed before Start. Start the current task again." model
+        | Some card ->
+            let request = Guid.NewGuid()
+
+            let needsVerifier =
+                TaskWorkspace.requiresVerifier card.Mode model.Workspace.CompletionMode
+
+            { model with
+                Error = None
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorCheckingModels card
+                        Token = None
+                        Request = Some request
+                        Intent = Some(StartOperatorTask id)
+                        Notice = "Checking models before preparing…" }
+                Workspace =
+                    { model.Workspace with
+                        MotionReady = CheckingService
+                        VerifierReady =
+                            if needsVerifier then
+                                CheckingService
+                            else
+                                model.Workspace.VerifierReady } },
+            [ ProbeOperatorModels(
+                  request,
+                  model.Policy.Endpoint,
+                  model.Workspace.VerifierUrl,
+                  model.Workspace.VerifierModel,
+                  needsVerifier
+              ) ]
 
     let stereoDepth (model: Model) =
         match model.Workspace.Visualization with
@@ -367,7 +402,16 @@ module OperatorControls =
                 { model with
                     Operator = { model.Operator with Intent = None } },
                 [ DispatchWorkspace(StartPreparedTask id) ]
+            | ServiceSingleChunk, _ ->
+                { model with
+                    Operator = { model.Operator with Intent = None } },
+                [ DispatchWorkspace(StartPreparedTask id) ]
+            | ServiceCartesianContinuous, vision when not needsVerifier || vision = ServiceReady ->
+                { model with
+                    Operator = { model.Operator with Intent = None } },
+                [ DispatchWorkspace(StartPreparedTask id) ]
             | ServiceUnavailable reason, _ -> fail reason model
+            | ServicePreviewOnly reason, _ -> fail reason model
             | _, ServiceUnavailable reason when needsVerifier -> fail reason model
             | NotChecked, _
             | _, NotChecked when needsVerifier -> model, [ DispatchWorkspace CheckTaskServices ]
@@ -382,6 +426,81 @@ module OperatorControls =
 
     let update message (model: Model) : Model * WorkspaceEffect list =
         match message with
+        | OperatorModelsChecked(request, endpoint, visionUrl, visionModel, motion, vision) when
+            model.Session.Stage = Ready
+            && model.Operator.Request = Some request
+            && endpoint = model.Policy.Endpoint
+            && visionUrl = model.Workspace.VerifierUrl
+            && visionModel = model.Workspace.VerifierModel
+            ->
+            match model.Operator.Stage, model.Operator.Intent with
+            | OperatorCheckingModels card, Some(StartOperatorTask id) when
+                card.Id = id && model.Workspace.Cards |> List.contains card
+                ->
+                let needsVerifier =
+                    TaskWorkspace.requiresVerifier card.Mode model.Workspace.CompletionMode
+
+                let checkedModel =
+                    { model with
+                        Operator = { model.Operator with Request = None }
+                        Workspace =
+                            { model.Workspace with
+                                MotionReady = motion
+                                VerifierReady =
+                                    if
+                                        needsVerifier && (motion = ServiceReady || motion = ServiceCartesianContinuous)
+                                    then
+                                        match vision with
+                                        | Ok() -> ServiceReady
+                                        | Error reason -> ServiceUnavailable reason
+                                    elif needsVerifier then
+                                        NotChecked
+                                    else
+                                        model.Workspace.VerifierReady } }
+
+                match motion, vision with
+                | ServiceSingleChunk, _ when card.Mode <> ReviewInference ->
+                    fail
+                        "Select One chunk for the Cartesian model. Continuous execution is not enabled yet."
+                        checkedModel
+                | ServiceSingleChunk, _ when not model.Workspace.CartesianSupported ->
+                    fail "Reconnect the matching robot adapter for Cartesian execution." checkedModel
+                | ServiceCartesianContinuous, _ when
+                    not model.Workspace.CartesianSupported
+                    || (model.Workspace.CartesianStrategy = ObserveMoveHold
+                        && not model.Workspace.SequentialSupported)
+                    || (model.Workspace.CartesianStrategy = ExperimentalStreaming
+                        && card.Mode = ContinuousTask
+                        && not model.Workspace.CartesianContinuitySupported)
+                    ->
+                    fail "Reconnect the matching robot adapter for continuous Cartesian execution." checkedModel
+                | ServiceCartesianContinuous, Ok()
+                | ServiceSingleChunk, Ok()
+                | ServiceReady, Ok() ->
+                    if model.Operator.Supported then
+                        park (StartOperatorTask id) checkedModel
+                    else
+                        { checkedModel with
+                            Operator =
+                                { checkedModel.Operator with
+                                    Stage = OperatorAwaitSupport ArmsMode
+                                    Notice = "Checking adapter support…" } },
+                        []
+                | ServicePreviewOnly reason, _
+                | ServiceUnavailable reason, _ -> fail reason checkedModel
+                | _, Error reason -> fail reason checkedModel
+                | _ -> fail "Model check did not complete. Retry Start." checkedModel
+            | OperatorCheckingModels _, _ -> fail "Task changed while checking models. Start again." model
+            | _ -> model, []
+        | OperatorModelsChecked _ -> model, []
+        | RequestOperator(StartOperatorTask _) when
+            (match model.Workspace.MotionReady with
+             | ServicePreviewOnly _ -> true
+             | _ -> false)
+            ->
+            match model.Workspace.MotionReady with
+            | ServicePreviewOnly reason -> fail reason model
+            | _ -> model, []
         | OperatorTransportFailed(id, reason) when
             id = Guid.Empty
             || model.Operator.Request = Some id
@@ -559,9 +678,10 @@ module OperatorControls =
                         Page = (if mode = WheelsMode then ManualPage else TasksPage) } },
             []
         | RequestOperator intent when model.Session.Stage = Ready ->
-            if model.Operator.Supported then
-                park intent model
-            else
+            match intent with
+            | StartOperatorTask id -> checkTaskModels id model
+            | _ when model.Operator.Supported -> park intent model
+            | _ ->
                 { model with
                     Operator =
                         { model.Operator with
@@ -573,6 +693,7 @@ module OperatorControls =
         | OperatorRetry when not model.Operator.Supported -> fail "Reconnect the matching app and adapter." model
         | OperatorRetry ->
             match model.Operator.Intent with
+            | Some(StartOperatorTask id) -> checkTaskModels id model
             | Some intent -> park intent model
             | _ -> model, []
         | OperatorParked(token, result) when model.Operator.Token = Some token ->
@@ -702,7 +823,7 @@ module OperatorControls =
                                         $" · upward detour ≤ {lift:F1} mm"
                                     | _ ->
                                         match root.GetProperty("preview").TryGetProperty "table_ready_surface" with
-                                        | true, value -> $" · lowest planned surface {value.GetDouble():F3} m"
+                                        | true, value -> $" · lowest target surface {value.GetDouble():F3} m"
                                         | _ -> ""
 
                                 let adjustment =
@@ -999,6 +1120,16 @@ module OperatorControls =
                         Request = None
                         Notice = "Holding · select a mode to reactivate" } },
             []
+        | ControlStopObserved(WindowDeactivated | TextEntryFocused), OperatorCheckingModels _ ->
+            { model with
+                Operator =
+                    { model.Operator with
+                        Stage = OperatorInactive
+                        Token = None
+                        Request = None
+                        Intent = None
+                        Notice = "Start cancelled while checking models · Start again when ready" } },
+            []
         | ControlStopObserved(WindowDeactivated | TextEntryFocused),
           (OperatorReady WheelsMode | OperatorWaitingNeutral _ | OperatorAdjustingHeight _) ->
             { model with
@@ -1096,4 +1227,14 @@ module OperatorControls =
                         Token = None
                         Notice = "Wheels stopped · select Wheels to reactivate" } },
             []
+        | _, _ when
+            model.Session.Stage = Ready
+            && model.Workspace.Run.IsNone
+            && model.Workspace.MotionReady = NotChecked
+            ->
+            { model with
+                Workspace =
+                    { model.Workspace with
+                        MotionReady = CheckingService } },
+            [ ProbeTaskMotion model.Policy.Endpoint ]
         | _, _ -> model, []

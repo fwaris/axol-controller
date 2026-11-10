@@ -153,7 +153,9 @@ class AuthorityWireTests(unittest.IsolatedAsyncioTestCase):
         self.controller.stop=stop
         self.hello=dict(version=1,kind='authority_hello',token='simulation',generation=self.generation)
         self.socket=FakeSocket(self.hello)
-        self.server=asyncio.create_task(serve_authority(self.socket,self.controller,'simulation',lambda:True))
+        self.trace=[]
+        self.server=asyncio.create_task(serve_authority(self.socket,self.controller,'simulation',lambda:True,
+            lambda kind,**fields:self.trace.append(dict(kind=kind,**fields))))
         await self.until(lambda:bool(self.socket.sent))
         self.identifier=str(uuid.uuid4())
     async def asyncTearDown(self):
@@ -219,6 +221,18 @@ class AuthorityWireTests(unittest.IsolatedAsyncioTestCase):
         await self.socket.incoming.put(self.message(1))
         await self.until(lambda:bool(self.stops))
         self.assertIn('500 ms input deadline',self.stops[0])
+
+    async def test_delivery_gap_is_distinct_from_stale_ui_input(self):
+        self.begin();self.now+=.02
+        await self.socket.incoming.put(self.message(1))
+        await self.until(lambda:self.controller.remote_authority.lease.deadline==self.now+.5)
+        self.now+=.510
+        await self.socket.incoming.put(self.message(2))
+        await self.until(lambda:bool(self.stops))
+        sample=next(value for value in self.trace if value['kind']=='authority_packet')
+        self.assertEqual('expired',sample['outcome'])
+        self.assertEqual(0,sample['ui_age_ms'])
+        self.assertAlmostEqual(510.,sample['receive_gap_ms'])
 
     async def test_explicit_revocation_is_distinct_from_expiry(self):
         self.begin()

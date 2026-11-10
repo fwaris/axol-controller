@@ -4,6 +4,9 @@
     <FsIKPackageVersion>0.1.0-local.7</FsIKPackageVersion>
   </PropertyGroup>
   <ItemGroup>
+    <PackageVersion Include="Livekit.Rtc.Dotnet" Version="0.1.7-axol.2" />
+    <PackageVersion Include="SIPSorcery" Version="10.0.17" />
+    <PackageVersion Include="Livekit.Server.Sdk.Dotnet" Version="1.2.3" />
     <PackageVersion Include="MathNet.Numerics" Version="5.0.0" />
     <PackageVersion Include="FsIK" Version="$(FsIKPackageVersion)" />
     <PackageVersion Include="FsMotion" Version="0.1.0-local.4" />

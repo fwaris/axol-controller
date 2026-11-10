@@ -194,6 +194,59 @@ module PreparationUiTests =
                 Assert.Equal("Move to Table ready", string (button "MoveOperatorPose").Content)
                 (button "MoveOperatorPose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
                 Assert.Contains(Operator(RequestOperator(MoveOperatorPose Axol.Motion.TableReadySplayed)), messages)
+                // Follow the message emitted by the rendered Move button through
+                // parking and preparation. It must never initialize task grippers
+                // or become a task Start after task-page navigation/VDOM updates.
+                let poseModel, _ =
+                    ControllerState.updateCore (PoseControls(SetPoseSceneChecks OverridePoseScene)) model
+
+                let intent =
+                    match Assert.Single messages with
+                    | Operator action -> action
+                    | other -> failwithf "Unexpected Move event %A" other
+
+                let parking, effects = OperatorControls.update intent poseModel
+                let token = parking.Operator.Token.Value
+                Assert.Contains(ParkForOperator token, effects)
+                Assert.Equal(Some(MoveOperatorPose Axol.Motion.TableReadySplayed), parking.Operator.Intent)
+
+                let preparing, effects =
+                    OperatorControls.update (OperatorParked(token, Ok model.Runtime.Robot.Value)) parking
+
+                match Assert.Single effects with
+                | SendTaskCommand(_, "task_operator_prepare", raw) ->
+                    use doc = System.Text.Json.JsonDocument.Parse raw
+                    Assert.False(doc.RootElement.GetProperty("initialize_grippers").GetBoolean())
+
+                    Assert.Equal(
+                        System.Text.Json.JsonValueKind.Null,
+                        doc.RootElement.GetProperty("minimum_tip_height").ValueKind
+                    )
+                | other -> failwithf "Move must prepare pose-only hold: %A" other
+
+                let ready =
+                    System.Text.Json.JsonSerializer.Serialize
+                        {| stage = "ready"
+                           mode = "arms"
+                           token = token
+                           grippers_initialized = false |}
+
+                let _, effects = OperatorControls.update (OperatorWire ready) preparing
+
+                match Assert.Single effects with
+                | SendTaskCommand(_, "task_operator_pose", raw) ->
+                    use doc = System.Text.Json.JsonDocument.Parse raw
+                    let root = doc.RootElement
+                    Assert.Equal("table_ready_splayed", root.GetProperty("destination").GetString())
+
+                    Assert.Equal(
+                        Axol.Motion.PoseSceneOverride.policy,
+                        root.GetProperty("pose_scene_override_policy").GetString()
+                    )
+
+                    Assert.Equal(0.451, root.GetProperty("minimum_tip_height").GetDouble())
+                | other -> failwithf "Move must dispatch the selected pose: %A" other
+
                 save (sprintf "poses-%dx%d" (int width) (int height))
 
                 let online = model

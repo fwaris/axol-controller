@@ -127,14 +127,33 @@ module SettingsTests =
             |> Option.get
 
         json.AsObject().Remove("RemoteTimeoutMilliseconds") |> ignore
+        json.AsObject().Remove("UseLiveKit") |> ignore
         File.WriteAllText(path, json.ToJsonString())
         let restored, _ = repository.Load()
         Assert.Equal(500, restored.RemoteTimeoutMilliseconds)
+        Assert.False restored.UseLiveKit
         json["RemoteTimeoutMilliseconds"] <- System.Text.Json.Nodes.JsonValue.Create(0)
         File.WriteAllText(path, json.ToJsonString())
         let invalid, _ = repository.Load()
         Assert.Equal(0, invalid.RemoteTimeoutMilliseconds)
         Assert.True(RemoteLinkTimeout.create invalid.RemoteTimeoutMilliseconds |> Result.isError)
+
+    [<Fact>]
+    let ``LiveKit preference persists without restoring authority`` () =
+        let path =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString(), "settings.json")
+
+        let repository = SettingsRepository(path, MemoryVault())
+
+        repository.Save(
+            { ConnectionSettings.defaults with
+                UseLiveKit = true },
+            LoginSecrets("", "")
+        )
+
+        let restored, _ = repository.Load()
+        Assert.True restored.UseLiveKit
+        Assert.DoesNotContain("authority", File.ReadAllText path, StringComparison.OrdinalIgnoreCase)
 
     [<Fact>]
     let ``remote timeout bounds and transport allowances are explicit`` () =

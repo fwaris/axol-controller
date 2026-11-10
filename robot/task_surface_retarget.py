@@ -97,10 +97,47 @@ def check_task_path(model, rows, minimum, action, plan):
             or repair.get('trajectory_reserve') != PATH_RESERVE):
         raise ValueError('Matching task execution clearance reserve required')
     try:
-        check_path(model, rows, minimum + PATH_RESERVE)
+        if plan.get('reserve_entry_version') is not None:
+            if (type(plan['reserve_entry_version']) is not int or plan['reserve_entry_version']!=1
+                    or type(action.get('reserve_entry_version')) is not int or action['reserve_entry_version']!=1
+                    or action.get('execution_strategy')!='observe_move_hold_v1' or action.get('splice') is not None
+                    or plan.get('execution_strategy')!='observe_move_hold_v1'):
+                raise ValueError('Matching stationary sequential reserve-entry support required')
+            check_reserve_entry(model,rows,minimum)
+        else:check_path(model, rows, minimum + PATH_RESERVE)
     except ValueError as error:
         raise ValueError(f'Task planning clearance needs {minimum + .010 + PATH_RESERVE:.4f} m '
                          f'({minimum + .010:.4f} m live limit + 5 mm execution reserve): {error}') from error
+
+
+def check_reserve_entry(model,rows,minimum):
+    """Independent monotone entry from above the live floor into full path reserve."""
+    from tip_height import check_path,lows
+    rows=np.asarray(rows,dtype=float)
+    check_path(model,rows,minimum)  # Unchanged live limit, certified between samples.
+    required=minimum+MARGIN+PATH_RESERVE
+    def heights(values):return np.stack([h for _,h in lows(model,transforms(model,values))],axis=-1)
+    values=heights(rows);initial=values[0]
+    if not np.any(initial<required):raise ValueError('Unexpected reserve entry for an already-clear posture')
+    lower=np.where(initial<required,initial-.000001,required)
+    if np.any(values<lower-1e-10):raise ValueError('Clearance entry lowers a part below its starting envelope')
+    affected=initial<required
+    previous=values[:-1,affected]
+    if np.any(values[1:,affected]<np.where(previous>=required,required,previous-.000001)):
+        raise ValueError('Clearance entry must raise low parts monotonically')
+    if np.any(values[-1]<required):raise ValueError('Short move cannot establish full execution reserve')
+    radius=.5+sum(np.linalg.norm(origin[:3,3]) for _,_,origin,_,_ in model.joints)
+    def interval(a,ha,b,hb,depth):
+        bounds=np.where(np.minimum(ha,hb)>=required,required,lower)
+        # Conservative second-derivative chord bound for linearly interpolated
+        # revolute joints: |height''| <= radius * sum(|delta q|)^2.
+        displacement=radius*np.abs(a-b).sum()**2/8.
+        if np.all(np.minimum(ha,hb)-displacement>=bounds):return
+        if depth>=16:raise ValueError('Cannot certify clearance entry between samples')
+        middle=(a+b)*.5;hm=heights(middle[None,:])[0]
+        if np.any(hm<lower-1e-10):raise ValueError('Clearance entry interpolation lowers the envelope')
+        interval(a,ha,middle,hm,depth+1);interval(middle,hm,b,hb,depth+1)
+    for a,ha,b,hb in zip(rows[:-1],values[:-1],rows[1:],values[1:]):interval(a,ha,b,hb,0)
 
 
 def _minimum_lift(model,side,frame,minimum):
@@ -128,3 +165,24 @@ def _rotation(q):
     return np.array([[1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w)],
                      [2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w)],
                      [2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)]])
+
+
+def progress_summary(model, action, plan):
+    """Bounded diagnostics computed in the validation worker, never the motor loop.
+
+    Horizontal progress is separate from required vertical table correction.
+    This describes a planned approach; it is not task completion or authority.
+    """
+    repair=plan.get('surface_repair',{})
+    if repair.get('policy')!=RETARGET_POLICY or repair.get('approach_scale') is None:
+        return None
+    native=np.asarray([plan['path16'][0],plan['path16'][-1],action['actions'][0]],dtype=float)
+    frames=transforms(model,native[:,SLOTS])
+    hands=np.array([frames[side+'_gripper'][:,:3,3] for side in ('left','right')])
+    before=np.linalg.norm(hands[:,0,:2]-hands[:,2,:2],axis=1)
+    after=np.linalg.norm(hands[:,1,:2]-hands[:,2,:2],axis=1)
+    advance=before-after
+    return dict(fraction=repair['approach_scale'],reference_origin=plan.get('task_trajectory',{}).get('reference_origin','observation'),
+                horizontal_remaining_start_m=before.tolist(),horizontal_remaining_end_m=after.tolist(),
+                horizontal_advance_m=advance.tolist(),vertical_change_m=(hands[:,1,2]-hands[:,0,2]).tolist(),
+                limited_progress=bool(advance.max()<.0005),jaw_hold=True)

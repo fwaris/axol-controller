@@ -243,6 +243,15 @@ module DesktopDiagnostics =
               "deadline_remaining_ms"
               "last_renewal_age_ms"
               "loop_gap_ms"
+              "receive_gap_ms"
+              "budget_seconds"
+              "sample_gap_ms"
+              "before_exposure_ms"
+              "after_exposure_ms"
+              "nearest_sample_ms"
+              "capture_age_ms"
+              "before_start_ms"
+              "history_count"
               "budget_ms"
               "robot_model_seconds"
               "app_roundtrip_seconds"
@@ -260,7 +269,7 @@ module DesktopDiagnostics =
                 | _ -> None)
 
         let stageFields =
-            [ "stage"; "outcome"; "joint"; "measured_part"; "target_part" ]
+            [ "stage"; "outcome"; "joint"; "measured_part"; "target_part"; "code" ]
             |> List.choose (fun key -> name key root |> Option.map (fun v -> key, box v))
 
         let timingFields =
@@ -298,6 +307,7 @@ module DesktopDiagnostics =
                                     LogError
                                 elif
                                     kind = "task_operator"
+                                    || kind = "task_observation_retry"
                                     || kind = "task_motion_diagnostics"
                                     || kind = "task_replaced"
                                 then
@@ -336,9 +346,15 @@ module DesktopDiagnostics =
                                             match kind with
                                             | "joint_tracking_failure"
                                             | "authority_deadline_missed"
+                                            | "authority_packet"
+                                            | "authority_channel_lost"
+                                            | "planner_warmup_failed"
                                             | "pose_plan_failed"
                                             | "tip_height_violation" -> LogError
                                             | "stop" -> LogWarning
+                                            | "desktop_exchange_failed" -> LogWarning
+                                            | "planner_warmed"
+                                            | "desktop_exchange" -> LogInformation
                                             | "handoff"
                                             | "validated"
                                             | "buffer_underrun" -> LogInformation

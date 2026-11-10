@@ -32,6 +32,7 @@ module VisualizationTests =
             Workspace =
                 { model.Workspace with
                     RobotReady = false
+                    TableMode = ModelLed
                     MotionReady = NotChecked
                     VerifierReady = NotChecked } }
 
@@ -63,8 +64,17 @@ module VisualizationTests =
         let cameras =
             """{"cameras":[{"slot":"overhead","source_id":"head","sequence":1},{"slot":"left_arm","source_id":"left","sequence":1},{"slot":"right_arm","source_id":"right","sequence":1}]}"""
 
-        let observed, _ =
+        let observed, captureEffects =
             TaskState.update (VisualizationCaptured(request.Id, Ok cameras)) model
+
+        let capture =
+            captureEffects
+            |> List.pick (function
+                | SendTaskCommand(_, "task_visualize_observe", payload) -> Some payload
+                | _ -> None)
+
+        use captured = JsonDocument.Parse capture
+        Assert.Equal("observe_move_hold_v1", captured.RootElement.GetProperty("preview_strategy").GetString())
 
         use metadata = JsonDocument.Parse(PolicyClient.cameraMetadata cameras)
         let observationId = Guid.NewGuid()
@@ -184,6 +194,29 @@ module VisualizationTests =
         )
 
         Assert.Contains(CancelTaskRequests, effects)
+
+    [<Fact>]
+    let ``changing table mode rejects a late versioned prediction without motion`` () =
+        let request, model = start ()
+
+        let changed =
+            { model with
+                Workspace =
+                    { model.Workspace with
+                        TableMode = MeasuredTable
+                        Visualization = PredictingVisualization(request, Guid.NewGuid()) } }
+
+        let prediction =
+            { InputState = List.replicate 20 0.
+              Actions = List.replicate 32 (List.replicate 20 0.)
+              Cartesian = None }
+
+        let unchanged, effects =
+            TaskState.update (VersionedVisualizationPredicted(request.Id, Ok prediction)) changed
+
+        Assert.Equal(changed, unchanged)
+        Assert.Empty effects
+        Assert.True unchanged.Workspace.ActionChunk.IsNone
 
     [<Fact>]
     let ``display parser rejects executable or malformed geometry`` () =

@@ -2,4 +2,6 @@
 !Dockerfile
 !axol_extension.py
 !axol_rtc.py
+!cartesian_contract.py
+!axol_contract_api.py
 !sitecustomize.py

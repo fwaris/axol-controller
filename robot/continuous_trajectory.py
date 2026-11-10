@@ -49,13 +49,19 @@ def reconstruct(source,rows,spans,offset,blend,splice,duration):
     return q,v*speed[:,None],a*speed[:,None]**2+v*accel[:,None]
 
 def accept(model,source,predictions,action,plan):
+    from sequential_cycle import strategy, ordered_rows, validate_bounds
+    sequential = strategy(action)
+    if sequential:
+        if not strategy(plan): raise ValueError('Sequential strategy binding mismatch')
+        predictions = ordered_rows(source, predictions)
+        validate_bounds(model, plan)
     metadata=plan.get('task_trajectory')
-    if type(action.get('continuity_version')) is not int or action['continuity_version']!=VERSION or type(plan.get('continuity_version')) is not int or plan.get('continuity_version')!=VERSION:
+    if not sequential and (type(action.get('continuity_version')) is not int or action['continuity_version']!=VERSION or type(plan.get('continuity_version')) is not int or plan.get('continuity_version')!=VERSION):
         raise ValueError('Matching continuous trajectory support required')
     if not isinstance(metadata,dict) or type(metadata.get('version')) is not int or metadata['version']!=VERSION:
         raise ValueError('Invalid continuous trajectory metadata')
     rows=np.asarray(metadata.get('rows'));spans=np.asarray(metadata.get('segment_seconds'))
-    if rows.shape!=(32,16) or spans.shape!=(32,) or not np.isfinite(rows).all() or not np.isfinite(spans).all() or np.any(spans<=0) or spans.sum()>3600:
+    if rows.shape!=((64 if sequential else 32),16) or spans.shape!=((64 if sequential else 32),) or not np.isfinite(rows).all() or not np.isfinite(spans).all() or np.any(spans<=0) or spans.sum()>3600:
         raise ValueError('Invalid continuous waypoint clock')
     if not np.array_equal(rows[[0,-1]],predictions[[0,-1]]) or not np.array_equal(rows[:,GRIP_SLOTS],predictions[:,GRIP_SLOTS]):
         raise ValueError('Continuous smoothing changed endpoints or grippers')
@@ -72,25 +78,39 @@ def accept(model,source,predictions,action,plan):
     splice=action.get('splice');offset=metadata.get('offset_seconds');blend=metadata.get('blend_seconds')
     if type(offset) not in (float,int) or not math.isfinite(offset) or not 0<=offset<30 or type(blend) not in (float,int) or not math.isfinite(blend):
         raise ValueError('Invalid continuous join timing')
+    # Independently bind a partial approach to the same committed posture used
+    # by Cartesian verification. Its repeated target has no exposure-time phase.
+    from tip_height import RETARGET_POLICY
+    repair=plan.get('surface_repair',{})
+    partial=repair.get('approach_scale') is not None and repair.get('policy')==RETARGET_POLICY
+    handoff_approach=partial and splice is not None
+    expected_origin='handoff_approach' if handoff_approach else 'observation'
+    if metadata.get('reference_origin','observation')!=expected_origin:
+        raise ValueError('Continuous reference origin mismatch')
+    reference_source=np.asarray(splice['q']) if handoff_approach else source
+    elapsed=splice.get('elapsed') if splice is not None else 0.
+    if type(elapsed) not in (int,float) or not math.isfinite(elapsed) or not 0<=elapsed<30:
+        raise ValueError('Invalid observation-to-handoff age')
+    expected_offset=0. if handoff_approach else elapsed
     if splice is None:
         if offset!=0 or blend!=0 or metadata.get('parent_plan_id')!='' or plan.get('start_at') is not None:
             raise ValueError('Unexpected continuous parent binding')
     else:
         import uuid
         uuid.UUID(splice['parent_plan_id'])
-        if metadata.get('parent_plan_id')!=splice['parent_plan_id'] or offset!=splice['elapsed'] or blend<1 or blend+1>=plan['duration'] or plan.get('start_at')!=splice['start_at']:
+        if metadata.get('parent_plan_id')!=splice['parent_plan_id'] or offset!=expected_offset or blend<1 or blend+1>=plan['duration'] or plan.get('start_at')!=splice['start_at']:
             raise ValueError('Continuous parent or handoff mismatch')
     budget=action['observation_budget'];delay=splice['handoff_delay'] if splice else 0.
     if type(delay) not in (int,float) or not math.isfinite(delay) or not 0<=delay<=24 or not 2<=plan['duration']<=min(24.,29.-budget['age_seconds']-delay)+1e-9:
         raise ValueError('Continuous prefix exceeds fresh execution window')
     if splice is not None:
         count=math.ceil(blend*120)
-        nominal=_reference(source,rows,spans)(offset+np.linspace(0.,blend,count+1))[0]
+        nominal=_reference(reference_source,rows,spans)(offset+np.linspace(0.,blend,count+1))[0]
         values=np.vstack((np.asarray(splice['q']),nominal))[:,GRIP_SLOTS]
         changes=np.diff(values,axis=0)
         if np.any(np.any(changes>1e-7,axis=0)&np.any(changes< -1e-7,axis=0)):
             raise ValueError('Continuous join would skip a gripper reversal')
-    expected=reconstruct(source,rows,spans,offset,blend,splice,plan['duration'])
+    expected=reconstruct(reference_source,rows,spans,offset,blend,splice,plan['duration'])
     for key,wanted in zip(('path16','velocity16','acceleration16'),expected):
         actual=np.asarray(plan.get(key))
         if actual.shape!=wanted.shape or not np.allclose(actual,wanted,atol=1e-9,rtol=0.):

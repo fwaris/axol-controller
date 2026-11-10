@@ -20,6 +20,37 @@ authority are unchanged.
 Use Set pose, optional Splay elbows, and Preview/Move. The shared Override
 table/depth checks checkbox remains available and scoped to Set pose.
 
+Splay selects a calibrated endpoint using the scene height even when **Override
+table/depth checks** is selected. The override skips estimated surroundings on
+the route; it no longer discards the endpoint-height request. The endpoint must
+clear the 10 mm scene margin plus 15 mm settling/planning reserve. With a 0.570 m
+scene estimate on SDK 0.2.37, the selected elbow surface is approximately 0.59985 m.
+This leaves 19.85 mm above the 0.580 m live floor. Hands remain mirrored; the
+higher calibration can also raise the wrists slightly.
+
+With Splay and the scene override selected, planning now first tries the existing
+height-aware route, including a non-lowering lift-first entry when the measured
+gripper starts within the permitted retraction band. The original override and
+exact destination remain bound to the public plan. This is a route preference,
+not a claim that estimated-table enforcement is active under override; if that
+route is infeasible, the existing override planner remains available. Cancellation
+does not trigger a fallback. Task-start height checks are unchanged.
+
+For the November 9 captured posture, the preferred route takes 66.0 seconds,
+starting with a 1.9-second upward entry. The former override route took 168.9
+seconds and dipped to 0.5565 m. The new route passes F# geometry and independent
+Python acceptance; its endpoint clears the 0.595 m reserved height. This is
+offline route evidence, not confirmation of physical clearance or task completion.
+
+This fixes a task-start rejection from the lower splayed preset (measured right
+elbow 0.55536 m). Tasks still require a clear measured starting posture: the
+operator must explicitly move to the higher Table-ready pose before Start.
+Task retargeting preserves horizontal wrist goals, orientation and jaw order,
+uses at most 200 mm upward correction, and falls back to validated partial
+approaches. Five offline successive approaches from the new endpoint passed the
+unchanged 5 mm path reserve on the retained November 7 prediction. Replay is not
+physical task completion. Matching scene-override capability version 2 is required.
+
 ---
 
 The following sections describe the earlier calibration and retained legacy workflows.
@@ -104,7 +135,7 @@ while retaining the height as a starting value for the next confirmation.
 ## Raising into the higher splayed pose
 
 With Splay elbows selected, Table ready chooses a calibrated posture for the
-configured tabletop and the normal 10 mm surface margin, plus 8 mm of settling
+configured tabletop and the normal 10 mm surface margin, plus 15 mm of settling
 reserve. At the provisional 0.570 m table setting, the SDK 0.2.37 target has
 elbow-envelope lows of 0.5980/0.5998 m and conservative gripper lows of
 0.6083/0.6668 m. These are robot-model coordinates, not a verified floor-to-table

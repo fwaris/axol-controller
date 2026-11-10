@@ -7,7 +7,7 @@ open MathNet.Numerics.LinearAlgebra
 
 /// Cartesian task retargeting; this module has no transport or movement authority.
 module TaskSurfaceRetarget =
-    let policy = "cartesian_table_retarget_v5"
+    let policy = "cartesian_table_retarget_v6"
     let maximumLift = 0.200
 
     /// Keep tracking room through the complete retimed path, not only its targets.
@@ -167,7 +167,13 @@ module TaskSurfaceRetarget =
         | Geometry reason -> reason
         | SearchBudget reason -> "Cartesian search budget exhausted: " + reason
 
-    let repair (model: MotionModel) (start: float list) (rows: float list list) (token: CancellationToken) : Repaired =
+    let repairWithReserveEntry
+        allowEntry
+        (model: MotionModel)
+        (start: float list)
+        (rows: float list list)
+        (token: CancellationToken)
+        : Repaired =
         let floor =
             SurfaceClearance.minimum model
             |> Option.defaultWith (fun () -> invalidOp "Cartesian table retargeting requires a bound tabletop")
@@ -177,6 +183,12 @@ module TaskSurfaceRetarget =
         let initialFrames = MotionModel.frames model initial
         let began = Diagnostics.Stopwatch.StartNew()
         let geometryModel = { model with MinimumTipHeight = None }
+
+        let checkApproach path =
+            if allowEntry then
+                SurfaceClearance.checkReserveEntryPath pathReserve false model path token
+            else
+                SurfaceClearance.checkPathWithReserve pathReserve model path token
 
         let checkpoint () = token.ThrowIfCancellationRequested()
         let exhausted () = began.Elapsed.TotalSeconds >= 4.
@@ -252,15 +264,21 @@ module TaskSurfaceRetarget =
             let routeMargin arm =
                 let target = inject current offset arm
 
+                let lower =
+                    SurfaceClearance.partHeights model current
+                    |> List.map (fun h ->
+                        if allowEntry then
+                            min h (floor + pathReserve)
+                        else
+                            floor + pathReserve)
+
                 [ 1..16 ]
                 |> List.map (fun step ->
                     checkpoint ()
                     let fraction = float step / 16.
                     let q = List.map2 (fun a b -> a + fraction * (b - a)) current target
 
-                    snd (SurfaceClearance.lowest model (MotionModel.frames model q))
-                    - floor
-                    - pathReserve)
+                    List.map2 (-) (SurfaceClearance.partHeights model q) lower |> List.min)
                 |> List.min
 
             let attempt lift seconds =
@@ -325,7 +343,7 @@ module TaskSurfaceRetarget =
                                 // way there. Reject that IK branch during the search,
                                 // while alternatives and extra wrist lift remain available.
                                 try
-                                    SurfaceClearance.checkPathWithReserve pathReserve model [ current; q ] token
+                                    checkApproach [ current; q ]
                                     Some(q, lift)
                                 with
                                 | SurfaceRejected _
@@ -424,7 +442,7 @@ module TaskSurfaceRetarget =
                     false
                 else
                     try
-                        SurfaceClearance.checkPathWithReserve pathReserve model [ anchor; arms raw ] token
+                        checkApproach [ anchor; arms raw ]
                         true
                     with
                     | SurfaceRejected _
@@ -478,46 +496,99 @@ module TaskSurfaceRetarget =
 
                         let fractions =
                             if nearBoundary then
-                                [ 0.03125; 0.015625; 0.0625; 0.125; 0.25; 0.5; 0.75 ]
+                                [ 0.03125; 0.75; 0.5; 0.25; 0.125; 0.0625; 0.015625 ]
                             else
                                 [ 0.75; 0.5; 0.25; 0.125; 0.0625; 0.03125; 0.015625 ]
 
                         fractions
                         |> List.indexed
-                        |> List.tryPick (fun (index, fraction) ->
-                            let remaining = max 0. (4. - began.Elapsed.TotalSeconds)
-
-                            let slice =
-                                if nearBoundary && index = 0 then
-                                    remaining * 0.7
+                        // Retain a feasible seed, then spend the remaining bounded budget
+                        // on larger advances. A tiny near-floor success is not a reason
+                        // to restart another tiny approach on the next prediction.
+                        |> List.fold
+                            (fun best (index, fraction) ->
+                                if best |> Option.exists (fun found -> found.ApproachScale.Value >= fraction) then
+                                    best
                                 else
-                                    remaining / float (fractions.Length - index)
+                                    let remaining = max 0. (4. - began.Elapsed.TotalSeconds)
 
-                            let deadline = began.Elapsed.TotalSeconds + slice
+                                    let slice =
+                                        if nearBoundary && index = 0 then
+                                            remaining * 0.35
+                                        else
+                                            remaining / float (fractions.Length - index)
 
-                            match solveRow deadline initial raw fraction with
-                            | Error _ -> None
-                            | Ok(q, lifts) ->
-                                let moved = List.map2 (fun a b -> abs (a - b)) initial q |> List.max
+                                    let deadline = began.Elapsed.TotalSeconds + slice
 
-                                if moved < Math.PI / 360. then
-                                    None
-                                else
-                                    try
-                                        SurfaceClearance.checkPathWithReserve pathReserve model [ initial; q ] token
+                                    match solveRow deadline initial raw fraction with
+                                    | Error _ -> best
+                                    | Ok(q, lifts) ->
+                                        let moved = List.map2 (fun a b -> abs (a - b)) initial q |> List.max
 
-                                        Some
-                                            { Rows = List.replicate rows.Length (native q [ start[7]; start[15] ])
-                                              HandLifts = List.replicate rows.Length lifts
-                                              AcceptedSteps = 1
-                                              ApproachScale = Some fraction
-                                              ApproachLifts = Some lifts
-                                              LimitedBy = Some(describe floor failure) }
-                                    with
-                                    | SurfaceRejected _
-                                    | SurfaceReserveRejected _
-                                    | :? InvalidOperationException -> None)
+                                        if moved < Math.PI / 360. then
+                                            best
+                                        else
+                                            try
+                                                checkApproach [ initial; q ]
+
+                                                Some
+                                                    { Rows =
+                                                        List.replicate rows.Length (native q [ start[7]; start[15] ])
+                                                      HandLifts = List.replicate rows.Length lifts
+                                                      AcceptedSteps = 1
+                                                      ApproachScale = Some fraction
+                                                      ApproachLifts = Some lifts
+                                                      LimitedBy = Some(describe floor failure) }
+                                            with
+                                            | SurfaceRejected _
+                                            | SurfaceReserveRejected _
+                                            | :? InvalidOperationException -> best)
+                            None
                         |> Option.defaultWith (fun () ->
                             invalidOp ("Cartesian table retargeting failed: " + describe floor failure))
 
-        collect initial [] [] rows
+        if allowEntry then
+            // An entry must finish inside the reserve during this short cycle.
+            // A distant full target followed by an early stopped prefix can
+            // stop before reaching that reserve. Use the existing ordered
+            // Cartesian approach, with jaws held, to a nearby corrected target.
+            [ 0.125; 0.0625; 0.03125; 0.015625 ]
+            |> List.tryPick (fun fraction ->
+                let deadline = min 4. (began.Elapsed.TotalSeconds + 0.9)
+
+                match solveRow deadline initial rows.Head fraction with
+                | Error _ -> None
+                | Ok(q, lifts) ->
+                    let distance =
+                        List.map2
+                            (fun a b -> Geometry.norm (Geometry.subtract a b))
+                            (MotionGeometry.tips model initial)
+                            (MotionGeometry.tips model q)
+                        |> List.max
+
+                    let delta = List.map2 (fun a b -> abs (a - b)) initial q |> List.max
+
+                    if distance > 0.009 || delta > 0.07 then
+                        None
+                    else
+                        try
+                            SurfaceClearance.checkReserveEntryPath pathReserve true model [ initial; q ] token
+
+                            Some
+                                { Rows = List.replicate rows.Length (native q [ start[7]; start[15] ])
+                                  HandLifts = List.replicate rows.Length lifts
+                                  AcceptedSteps = 1
+                                  ApproachScale = Some fraction
+                                  ApproachLifts = Some lifts
+                                  LimitedBy = Some "Bounded approach into task execution clearance reserve" }
+                        with
+                        | SurfaceRejected _
+                        | SurfaceReserveRejected _
+                        | :? InvalidOperationException -> None)
+            |> Option.defaultWith (fun () ->
+                invalidOp "No bounded model approach can establish the task execution reserve")
+        else
+            collect initial [] [] rows
+
+    let repair model start rows token =
+        repairWithReserveEntry false model start rows token

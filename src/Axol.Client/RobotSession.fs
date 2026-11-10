@@ -21,6 +21,41 @@ exception HostKeyApprovalRequired of HostKeyChallenge
 module HostKeyPolicy =
     let accepts expected received = expected <> "" && expected = received
 
+module RobotTransportDiagnostics =
+    let transportFailure (reason: string) : string =
+        let matched =
+            System.Text.RegularExpressions.Regex.Match(reason, @"^LiveKit (control|media|bulk|media_peer) failure: ")
+
+        let source =
+            if matched.Success then
+                matched.Groups[1].Value
+            else
+                "session"
+
+        let code =
+            if reason.Contains("LiveKit video offer rejected: ", StringComparison.Ordinal) then
+                "video_offer_rejected"
+            elif reason.Contains("Robot LiveKit participant disconnected", StringComparison.Ordinal) then
+                "participant_disconnected"
+            elif reason.Contains("LiveKit receive backlog exceeded", StringComparison.Ordinal) then
+                "receive_backlog"
+            else
+                "link_failed"
+
+        $"LiveKit transport failure: component={source} code={code}"
+
+    /// Only the bridge's fixed machine fields may enter the desktop rolling log.
+    let bridgeFailure (line: string) : string option =
+        if
+            System.Text.RegularExpressions.Regex.IsMatch(
+                line,
+                @"^LiveKit bridge operation failed: purpose=(control|media|bulk) operation=[a-zA-Z_][a-zA-Z0-9_]{0,63} code=[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
+            )
+        then
+            Some line
+        else
+            None
+
 type IRobotSession =
     abstract StartAsync: CancellationToken -> Task<Uri>
     abstract StopAsync: unit -> Task
@@ -116,6 +151,8 @@ type SshRobotSession
     let mutable armClient: SshClient option = None
     let mutable armForward: ForwardedPortLocal option = None
     let mutable taskForward: ForwardedPortLocal option = None
+    let mutable realtime: Axol.LiveKit.SessionBootstrap option = None
+    let mutable stoppingRealtime = false
     let mutable armAccess: ArmAccess option = None
     let mutable command: SshCommand option = None
     let mutable input: Stream option = None
@@ -232,14 +269,27 @@ type SshRobotSession
                             elif line.StartsWith "SESSION_ENDED " then
                                 ended.TrySetResult() |> ignore
                             elif line.StartsWith "VIDEO_SESSION " then
-                                if videoForward.IsSome then
+                                match realtime with
+                                | Some value ->
+                                    cameraAccess <-
+                                        Some
+                                            { Endpoint = value.Session.Endpoint "/video"
+                                              Token = line.Substring("VIDEO_SESSION ".Length) }
+                                | None when videoForward.IsSome ->
                                     cameraAccess <-
                                         Some
                                             { Endpoint = Uri $"ws://127.0.0.1:{settings.LocalPort + 1}/video"
                                               Token = line.Substring("VIDEO_SESSION ".Length) }
+                                | None -> ()
                             elif line.StartsWith "ARM_SESSION " then
-                                match armForward, taskForward with
-                                | Some _, Some tasks ->
+                                match realtime, armForward, taskForward with
+                                | Some value, _, _ ->
+                                    armAccess <-
+                                        Some
+                                            { Endpoint = value.Session.Endpoint "/arms"
+                                              TaskEndpoint = value.Session.Endpoint "/task-plan"
+                                              Token = line.Substring("ARM_SESSION ".Length) }
+                                | None, Some _, Some tasks ->
                                     armAccess <-
                                         Some
                                             { Endpoint = Uri $"ws://127.0.0.1:{settings.LocalPort + 2}/arms"
@@ -247,6 +297,8 @@ type SshRobotSession
                                               Token = line.Substring("ARM_SESSION ".Length) }
                                 | _ -> ()
                             elif line <> "" then
+                                RobotTransportDiagnostics.bridgeFailure line |> Option.iter progress
+
                                 lock output (fun () ->
                                     output.AppendLine(safeText line) |> ignore
 
@@ -353,7 +405,10 @@ type SshRobotSession
                         sftp.CreateDirectory directory
 
                 let files =
-                    [ "app_motion_model.py"
+                    [ "livekit_bridge.py"
+                      "rtc_wire.py"
+                      "rtc_hevc.py"
+                      "app_motion_model.py"
                       "app_motion_bridge.py"
                       "arm_model.py"
                       "arm_validation.py"
@@ -387,6 +442,9 @@ type SshRobotSession
                       "arm_authority.py"
                       "remote_link.py"
                       "task_executor.py"
+                      "pose_history.py"
+                      "cartesian_preview.py"
+                      "sequential_cycle.py"
                       "operator_control.py"
                       "axol_arms.urdf"
                       "AXOL_SDK_LICENSE" ]
@@ -426,22 +484,40 @@ type SshRobotSession
                 startupBudget.CancelAfter ConnectionBudgets.robotStartup
                 let startupToken = startupBudget.Token
 
+                if settings.UseLiveKit then
+                    progress "Preparing local LiveKit rooms; movement stays disarmed…"
+                    let! value = Axol.LiveKit.LocalServer.prepare planner.Value.Port startupToken
+                    realtime <- Some value
+
+                    value.Session.Failed.Add(fun reason ->
+                        if not stoppingRealtime then
+                            progress (RobotTransportDiagnostics.transportFailure reason)
+                            completion.TrySetException(IOException reason) |> ignore)
+
                 progress "Preparing the separate app-planning tunnel…"
                 let planningSsh = new SshClient(connectionInfo ())
                 planningClient <- Some planningSsh
                 planningSsh.HostKeyReceived.Add checkHostKey
                 planningSsh.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
-                do! planningSsh.ConnectAsync startupToken
+
+                if not settings.UseLiveKit then
+                    do! planningSsh.ConnectAsync startupToken
 
                 let planningPort =
                     new ForwardedPortRemote("127.0.0.1", 0u, "127.0.0.1", uint32 planner.Value.Port)
 
-                planningSsh.AddForwardedPort planningPort
-                planningPort.Start()
+                if not settings.UseLiveKit then
+                    planningSsh.AddForwardedPort planningPort
+                    planningPort.Start()
+
                 planningForward <- Some planningPort
 
                 // Complete all SSH handshakes before control sockets start timed requests.
-                if settings.LocalPort < 65535 && settings.RemotePort < 65535 then
+                if
+                    not settings.UseLiveKit
+                    && settings.LocalPort < 65535
+                    && settings.RemotePort < 65535
+                then
                     progress "Preparing the separate camera tunnel…"
                     let cameraSsh = new SshClient(connectionInfo ())
                     videoClient <- Some cameraSsh
@@ -469,7 +545,11 @@ type SshRobotSession
                         videoClient <- None
                         progress ("Camera tunnel unavailable: " + safeText error.Message)
 
-                if settings.LocalPort <= 65533 && settings.RemotePort <= 65533 then
+                if
+                    not settings.UseLiveKit
+                    && settings.LocalPort <= 65533
+                    && settings.RemotePort <= 65533
+                then
                     progress "Preparing the separate arm tunnel; motors stay disabled…"
                     let armsSsh = new SshClient(connectionInfo ())
                     armClient <- Some armsSsh
@@ -497,11 +577,14 @@ type SshRobotSession
                         uint32 settings.RemotePort
                     )
 
-                ssh.AddForwardedPort tunnel
+                if not settings.UseLiveKit then
+                    ssh.AddForwardedPort tunnel
+
                 forward <- Some tunnel
 
                 try
-                    tunnel.Start()
+                    if not settings.UseLiveKit then
+                        tunnel.Start()
                 with _ ->
                     raise (
                         IOException
@@ -549,17 +632,29 @@ type SshRobotSession
 
                 let planningConfig =
                     JsonSerializer.Serialize
-                        {| port = int planningPort.BoundPort
+                        {| port =
+                            if settings.UseLiveKit then
+                                1
+                            else
+                                int planningPort.BoundPort
                            token = planner.Value.Token |}
+
+                realtime
+                |> Option.iter (fun value -> writeLine ("AXOL_LIVEKIT " + value.RobotConfiguration))
 
                 writeLine ("AXOL_APP_PLANNER " + planningConfig)
                 writeLine "AXOL_START"
                 do! awaitMarker ready.Task completion.Task startupToken
-                return Uri $"ws://127.0.0.1:{settings.LocalPort}/control"
+
+                return
+                    realtime
+                    |> Option.map (fun value -> value.Session.Endpoint "/control")
+                    |> Option.defaultValue (Uri $"ws://127.0.0.1:{settings.LocalPort}/control")
             }
 
         member _.StopAsync() =
             task {
+                stoppingRealtime <- true
                 let mutable failure: exn option = None
 
                 try
@@ -587,6 +682,16 @@ type SshRobotSession
 
                 input |> Option.iter _.Dispose()
                 input <- None
+
+                match realtime with
+                | Some value ->
+                    try
+                        do! value.Session.StopAsync()
+                    with _ ->
+                        ()
+
+                    realtime <- None
+                | None -> ()
 
                 forward
                 |> Option.iter (fun port ->

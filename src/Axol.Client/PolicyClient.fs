@@ -43,7 +43,63 @@ module PredictionDiagnostics =
             File.WriteAllBytes(temporary, bytes)
             File.Move(temporary, target, true))
 
-    let record state actions =
+    let saveCartesian (directory: string) (state: float list) (binding: JsonElement) =
+        let values name count =
+            binding.GetProperty(name: string).EnumerateArray()
+            |> Seq.map _.GetDouble()
+            |> Seq.toList
+            |> fun values ->
+                if values.Length <> count || not (List.forall Double.IsFinite values) then
+                    invalidArg name "Invalid Cartesian diagnostic values"
+
+                values
+
+        if state.Length <> 16 || not (List.forall Double.IsFinite state) then
+            invalidArg "state" "A measured native state is required"
+
+        let anchor = values "anchor" 20
+
+        let actions =
+            binding.GetProperty("actions").EnumerateArray()
+            |> Seq.map (fun row ->
+                let row = row.EnumerateArray() |> Seq.map _.GetDouble() |> Seq.toList
+
+                if row.Length <> 20 || not (List.forall Double.IsFinite row) then
+                    invalidArg "actions" "Invalid Cartesian diagnostic row"
+
+                row)
+            |> Seq.toList
+
+        if actions.Length <> 32 then
+            invalidArg "actions" "Expected 32 Cartesian diagnostic rows"
+
+        // Whitelist only replay metadata; never serialize observation authority.
+        let bytes =
+            JsonSerializer.SerializeToUtf8Bytes
+                {| version = 2
+                   captured_at = DateTimeOffset.UtcNow
+                   state = state
+                   cartesian =
+                    {| version = binding.GetProperty("version").GetInt32()
+                       contract_id = binding.GetProperty("contract_id").GetString()
+                       geometry_id = binding.GetProperty("geometry_id").GetString()
+                       representation = binding.GetProperty("representation").GetString()
+                       observation_id = binding.GetProperty("observation_id").GetString()
+                       capture_time_s = binding.GetProperty("capture_time_s").GetDouble()
+                       anchor = anchor
+                       actions = actions |} |}
+
+        if bytes.Length > 65536 then
+            invalidArg "actions" "Prediction diagnostic exceeds its size bound"
+
+        lock gate (fun () ->
+            Directory.CreateDirectory directory |> ignore
+            slot <- (slot + 1) % 8
+            let target = Path.Combine(directory, $"cartesian-{slot}.json")
+            File.WriteAllBytes(target + ".tmp", bytes)
+            File.Move(target + ".tmp", target, true))
+
+    let private recordCore save =
         try
             let directory =
                 Path.Combine(
@@ -53,13 +109,19 @@ module PredictionDiagnostics =
                     "predictions"
                 )
 
-            save directory state actions
+            save directory
         with
         | :? IOException
         | :? UnauthorizedAccessException -> ()
 
+    let record state actions =
+        recordCore (fun directory -> save directory state actions)
+
+    let recordCartesian state binding =
+        recordCore (fun directory -> saveCartesian directory state binding)
+
 module PolicyClient =
-    let private receive (socket: ClientWebSocket) token =
+    let private receive (socket: Axol.LiveKit.SessionSocket) token =
         task {
             use stream = new MemoryStream()
             let buffer = Array.zeroCreate<byte> 65536
@@ -96,7 +158,7 @@ module PolicyClient =
                         CancellationTokenSource.CreateLinkedTokenSource(cancellationToken: CancellationToken)
 
                     budget.CancelAfter(TimeSpan.FromSeconds 8.)
-                    use socket = new ClientWebSocket()
+                    use socket = new Axol.LiveKit.SessionSocket()
                     let endpoint = UriBuilder(access.Endpoint)
                     endpoint.Path <- "/policy"
                     do! socket.ConnectAsync(endpoint.Uri, budget.Token)
@@ -163,7 +225,7 @@ module PolicyClient =
                    sequence = c.GetProperty("sequence").GetInt64() |})
             |> JsonSerializer.Serialize
 
-    let predictWithCancellation endpoint taskText observation cameras (cancellationToken: CancellationToken) =
+    let private predictCore preview endpoint taskText observation cameras (cancellationToken: CancellationToken) =
         task {
             try
                 use budget = CancellationTokenSource.CreateLinkedTokenSource cancellationToken
@@ -196,13 +258,67 @@ module PolicyClient =
                         budget.Token
                     )
 
+                if not preview then
+                    let cycle = observed.RootElement.GetProperty("id").GetGuid()
+
+                    do!
+                        Task.Run(fun () ->
+                            CycleRecording.write cycle "prepared.png" (prepared.Png.ToArray())
+
+                            CycleRecording.json
+                                cycle
+                                "input.json"
+                                {| observation = observed.RootElement
+                                   prompt = prepared.Prompt
+                                   endpoint = endpoint |})
+
                 use handler = new HttpClientHandler(AllowAutoRedirect = false, UseProxy = false)
                 use http = new HttpClient(handler)
-                let! actions = PolicyVllm.predictWithClient http endpoint state prepared budget.Token
-                do! Task.Run(fun () -> PredictionDiagnostics.record state actions)
-                return Ok(state, actions)
+
+                if preview then
+                    let! result =
+                        PolicyVllm.predictPreview http endpoint observed.RootElement state prepared budget.Token
+
+                    match result.Cartesian with
+                    | Some binding -> do! Task.Run(fun () -> PredictionDiagnostics.recordCartesian state binding)
+                    | None -> ()
+
+                    return Ok result
+                else
+                    let! result = PolicyVllm.predictTask http endpoint observed.RootElement state prepared budget.Token
+                    let cycle = observed.RootElement.GetProperty("id").GetGuid()
+
+                    do!
+                        Task.Run(fun () ->
+                            CycleRecording.json
+                                cycle
+                                "prediction.json"
+                                {| measured_state = state
+                                   input_state = result.InputState
+                                   actions = result.Actions
+                                   cartesian = result.Cartesian |})
+
+                    do!
+                        Task.Run(fun () ->
+                            match result.Cartesian with
+                            | Some binding -> PredictionDiagnostics.recordCartesian state binding
+                            | None -> PredictionDiagnostics.record state result.Actions)
+
+                    return Ok result
             with error ->
                 return Error error.Message
+        }
+
+    let predictPreviewWithCancellation endpoint taskText observation cameras cancellationToken =
+        predictCore true endpoint taskText observation cameras cancellationToken
+
+    let predictTaskWithCancellation endpoint taskText observation cameras cancellationToken =
+        predictCore false endpoint taskText observation cameras cancellationToken
+
+    let predictWithCancellation endpoint taskText observation cameras cancellationToken =
+        task {
+            let! result = predictCore false endpoint taskText observation cameras cancellationToken
+            return result |> Result.map (fun value -> value.InputState, value.Actions)
         }
 
     let predict endpoint taskText observation cameras =

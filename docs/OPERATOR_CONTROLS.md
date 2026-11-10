@@ -1,5 +1,13 @@
 # Arms / Wheels controls
 
+The Cartesian model supports **One chunk** and **Continuous** with the matching
+`continuous_v1` server and adapter. Preview remains read-only; Start captures fresh
+inputs and grants the existing explicit task authority. Continuous predicts and
+stitches validated joint routes until Stop/Freeze, completion when enabled, or the
+time limit. An unavailable/late successor produces a validated hold. Existing
+scene clearance, collision, tracking, freshness and authority checks still apply.
+Older Cartesian single-chunk servers continue to disable Continuous Start.
+
 Connect starts read-only. Choose **Arms** or **Wheels**, or use an explicit
 **Move / Start** action. There are no workspace, envelope-clearance or completed
 playback checkboxes in the operator workflow.
@@ -22,9 +30,10 @@ grippers. Initialized SDK resources remain available across mode switches.
 
 **Set pose** has Preview and Move buttons for **Table ready** and **VR ready**,
 plus **Splay elbows** and a shared **Override table/depth checks** checkbox.
-Splay keeps approximately the same wrists while raising the elbows. With scene
-checks enabled, a valid height selects the corresponding calibrated destination.
-Override uses the stored splayed preset independently of the height setting.
+Splay keeps approximately the same wrists while raising the elbows. A valid scene
+height selects a calibration above the scene margin plus 15 mm settling reserve,
+including when Override is selected. Override changes route validation, not this
+height-selected endpoint. With the height setting Off, Splay uses its stored preset.
 Preview is optional. Move plans afresh and automatically parks and prepares arm
 hold without initializing grippers.
 
@@ -306,6 +315,14 @@ cap. Records use UTC and desktop monotonic timestamps and include robot
 generation, epoch, and request or plan IDs where available. The logger collects
 operational metadata and selected robot timing fields. Writes run in a bounded
 background queue, with a count recorded if events are dropped during a burst.
+
+Information-level operator records distinguish an explicit pose Move from task
+Start: `intent` records the destination, scene override and splay choice;
+`parking_completed` records the retained intent and whether gripper initialization
+was requested; `command_acknowledged` records the command kind, correlation ID and
+transport result. They contain no images, task instruction text or authority tokens.
+An acknowledgement confirms transport handling, not arrival: `MovingArms`,
+`pose_complete` and the measured tracking result establish execution and arrival.
 
 ## Pose request handling
 

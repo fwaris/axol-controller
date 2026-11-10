@@ -4,6 +4,7 @@
     <Compile Include="CollisionBounds.fs" />
     <Compile Include="SdkBodyCollision.fs" />
     <Compile Include="MotionModel.fs" />
+    <Compile Include="CartesianActions.fs" />
     <Compile Include="SurfaceClearance.fs" />
     <Compile Include="MotionGeometry.fs" />
     <Compile Include="SurfaceRecovery.fs" />
@@ -22,6 +23,7 @@
     <Compile Include="TaskSurfaceRetarget.fs" />
     <Compile Include="TaskPlanner.fs" />
     <Compile Include="SurfacePreview.fs" />
+    <Compile Include="CartesianPlanner.fs" />
     <Compile Include="MotionPlanning.fs" />
     <Compile Include="AppPlanningHost.fs" />
     <PackageReference Include="MathNet.Numerics" />

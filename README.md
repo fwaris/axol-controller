@@ -4,14 +4,22 @@
 
 Current policy serving: [direct F# → vLLM](docs/POLICY_SERVING.md) on port 8009; the Python gateway on 8011 is retired.
 
+Cartesian policy: [FK labels, local training and rollout status](docs/CARTESIAN_POLICY.md). Matching builds support One chunk and Continuous; the joint policy remains available for rollback. Bulk data and checkpoints stay on D:, outside OneDrive.
+
+Cartesian execution defaults to [Observe → Move → Hold](docs/SEQUENTIAL_TASKS.md): fresh held observations, one prediction, at most four seconds and 10 mm hand travel, then measured verification. Continuous repeats these sequential cycles; streamed handoffs remain experimental. Bounded cycle evidence is stored at `D:\s\diagnostics\axol-cycles`. Movement is not proof of task accomplishment; cup transfer remains operator-confirmed.
+
+Planning reliability: [startup, transfer budgets and timing diagnostics](docs/CONTINUOUS_INFERENCE.md#desktop-planning-startup-and-transfer-timing). Continuous Cartesian planning uses a bounded solved prefix; validation, stopping reserve and the configured remote authority deadline remain enforced.
+
 Current operation: [Arms / Wheels controls](docs/OPERATOR_CONTROLS.md). Preview is optional, Move/Start authorizes motion, and the table model is optional under Setup → Advanced. Older reviewed-workflow sections below describe retained legacy interfaces.
+
+Live transport: [local LiveKit with an encoded H.265 receive bridge](docs/LIVEKIT_TRANSPORT.md), selectable in Setup while disconnected. Video, control, telemetry, heartbeats and planning use WebRTC over Tailscale; SSH retains deployment, bootstrap and shutdown. The previous SSH transport remains available for rollback.
 
 
 F#/.NET 10 Windows robot controls built with Avalonia.FuncUI/Elmish. Use **Arms / Wheels / Setup**, optional Preview, and explicit Move/Start. Tasks support **One chunk / Continuous**. Continuous defaults to Stop / time limit; automatic goal detection is available in Advanced settings. Overlong predictions use a short validated prefix, with fresh observations between continuous moves. See [current operator controls](docs/OPERATOR_CONTROLS.md) for operation and the optional table model.
 
 ```text
-Avalonia keyboard/UI -> F# runtime -> loopback SSH forward over Tailscale
-                                       -> Python adapter on Axol -> Jelly SDK -> Rust/CAN
+Avalonia UI -> F# runtime -> LiveKit/WebRTC over Tailscale
+                               -> Python adapter on Axol -> Jelly SDK -> Rust/CAN
 ```
 
 ## Build and run

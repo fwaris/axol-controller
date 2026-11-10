@@ -117,6 +117,7 @@ async def serve_authority(socket,controller,token,is_owner,report=None):
             while True:await socket.send(await replies.get())
         writer=asyncio.create_task(publish())
         sequence=0
+        previous_received=None
         async for raw in socket:
             if not isinstance(raw,str) or len(raw.encode('utf-8'))>65536:
                 raise ValueError("Bounded authority message required")
@@ -127,11 +128,15 @@ async def serve_authority(socket,controller,token,is_owner,report=None):
                 or type(message.get('sequence')) is not int or message['sequence']<=sequence):
                 raise ValueError('Expired or replayed authority session')
             sequence=message['sequence']
+            received=controller.clock()
+            receive_gap_ms=(received-previous_received)*1000 if previous_received is not None else None
+            previous_received=received
             outcome='clock'
             if message.get('authority_id') is not None:
                 outcome=controller.remote_authority.renew(message)
                 if outcome in ('expired','revoked','expired_packet'):
                     if report is not None:report('authority_packet',outcome=outcome,ui_age_ms=message.get('age_ms'),sequence=sequence,
+                        receive_gap_ms=receive_gap_ms,
                         deadline_remaining_ms=(controller.remote_authority.lease.deadline-controller.clock())*1000 if controller.remote_authority.lease else None)
                 if outcome=='renewed':
                     from dataclasses import replace

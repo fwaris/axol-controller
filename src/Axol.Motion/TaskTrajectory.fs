@@ -15,6 +15,34 @@ module TaskTrajectory =
           Offset: float
           Blend: float }
 
+    type ReferenceOrigin =
+        | ObservationTimeline
+        | HandoffApproach
+
+    type ReferenceClock =
+        { Origin: ReferenceOrigin
+          Start: float list
+          Offset: float }
+
+    /// A partial Cartesian approach has no prediction-time phase: its target
+    /// was solved from the committed handoff. Retiming must use that same origin.
+    /// Full predictions retain their exposure timeline and gripper sequencing.
+    let referenceClock
+        (partialApproach: bool)
+        (observed: float list)
+        (elapsed: float)
+        (handoff: CurveSample option)
+        : ReferenceClock =
+        match partialApproach, handoff with
+        | true, Some boundary ->
+            { Origin = HandoffApproach
+              Start = boundary.Position
+              Offset = 0. }
+        | _ ->
+            { Origin = ObservationTimeline
+              Start = observed
+              Offset = elapsed }
+
     let private armSlots = [ 0..6 ] @ [ 8..14 ]
 
     let private solve (matrix: float[,]) (values: float[]) =

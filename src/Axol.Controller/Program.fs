@@ -98,7 +98,25 @@ type MainWindow
     let chat = defaultArg armChat (CosmosArmChat(http) :> IArmChat)
     let cameras = CameraPanel(video)
     let motionCanvas = MotionCanvas()
-    let taskServices = new TaskServices()
+
+    let taskServices =
+        new TaskServices(
+            planningTimed =
+                fun sample ->
+                    logs.Write(
+                        (if sample.Succeeded then LogInformation else LogWarning),
+                        "task.planning",
+                        "stage",
+                        box
+                            {| run_id = sample.RunId
+                               observation_id = sample.ObservationId
+                               stage = string sample.Stage
+                               seconds = sample.Seconds
+                               total_seconds = sample.TotalSeconds
+                               success = sample.Succeeded |}
+                    )
+        )
+
     let mutable taskWorkspace = TaskWorkspace.empty
     let mutable posePanel = PosePanelState.empty
     let mutable operatorState = OperatorStateDefaults.empty
@@ -672,10 +690,50 @@ type MainWindow
                         "verbosity_changed",
                         box {| level = DiagnosticVerbosity.name level |}
                     )
+                | Operator(RequestOperator intent) ->
+                    logs.Write(
+                        LogInformation,
+                        "operator",
+                        "intent",
+                        box
+                            {| action = string intent
+                               pose_scene_override = before.PosePanel.SceneChecks = OverridePoseScene
+                               splay = before.PosePanel.SplayTableReady
+                               tabletop_m =
+                                TaskWorkspace.minimumTipHeight before.Workspace before.Policy
+                                |> Result.toOption
+                                |> Option.flatten
+                               grippers_initialized = before.Operator.GrippersInitialized |}
+                    )
+                | Operator(OperatorParked(_, result)) ->
+                    logs.Write(
+                        (if Result.isError result then LogWarning else LogInformation),
+                        "operator",
+                        "parking_completed",
+                        box
+                            {| success = Result.isOk result
+                               action = before.Operator.Intent |> Option.map string
+                               initialize_grippers =
+                                (match before.Operator.Intent with
+                                 | Some(StartOperatorTask _) -> true
+                                 | _ -> false) |}
+                    )
+                | Work(TaskCommandQueued(id, kind, result)) when
+                    kind.StartsWith("task_operator_", StringComparison.Ordinal)
+                    ->
+                    logs.Write(
+                        (if Result.isError result then LogWarning else LogInformation),
+                        "operator",
+                        "command_acknowledged",
+                        box
+                            {| request_id = id
+                               command = kind
+                               success = Result.isOk result |}
+                    )
                 | Work(TaskInferenceReady(run, observation, elapsed, result))
                 | Work(DesktopTaskInferenceReady(run, observation, elapsed, result)) ->
                     logs.Write(
-                        (if Result.isError result then LogWarning else LogDebug),
+                        (if Result.isError result then LogWarning else LogInformation),
                         "task.inference",
                         "completed",
                         box
@@ -683,6 +741,18 @@ type MainWindow
                                observation_id = observation
                                seconds = elapsed
                                success = Result.isOk result |}
+                    )
+                | Work(CartesianTaskInferenceReady(run, observation, elapsed, result)) ->
+                    logs.Write(
+                        (if Result.isError result then LogWarning else LogInformation),
+                        "task.inference",
+                        "completed",
+                        box
+                            {| run_id = run
+                               observation_id = observation
+                               seconds = elapsed
+                               success = Result.isOk result
+                               versioned = true |}
                     )
                 | Work(DesktopTaskSubmissionFinished(run, observation, result)) ->
                     let reason =

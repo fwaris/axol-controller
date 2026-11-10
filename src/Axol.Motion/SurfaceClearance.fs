@@ -150,6 +150,94 @@ module SurfaceClearance =
     let checkPathWithReserve reserve model rows token =
         reserved reserve model (fun planning -> checkPath planning rows token)
 
+    /// Stable part order for independently audited entry into the extra planning reserve.
+    let partHeights (model: MotionModel) q =
+        let frames = MotionModel.frames model q
+
+        (model.Surfaces
+         |> List.map (fun part ->
+             let pose = frames[part.Link]
+
+             part.Vertices
+             |> List.map (fun p -> (Geometry.add pose.Position (Geometry.rotate pose.Orientation p)).Z)
+             |> List.min))
+        @ [ elbowHeight model frames "left"; elbowHeight model frames "right" ]
+
+    /// Only for a stationary short task cycle already above the unchanged live floor.
+    /// Each low part must rise from its measured envelope; the stopped destination
+    /// must establish the full reserve. No permission to recover from below the floor.
+    let checkReserveEntryPath reserve requireEnd (model: MotionModel) rows (token: CancellationToken) =
+        checkPath model rows token
+
+        let required =
+            minimum model
+            |> Option.map ((+) reserve)
+            |> Option.defaultWith (fun () -> invalidOp "Reserve entry requires scene clearance")
+
+        let initial = partHeights model rows.Head
+
+        let bounds =
+            initial |> List.map (fun h -> if h < required then h - 0.000001 else required)
+
+        let inspect q =
+            token.ThrowIfCancellationRequested()
+            let heights = partHeights model q
+
+            if List.exists2 (fun h bound -> h < bound - 1e-10) heights bounds then
+                invalidOp "Clearance entry lowers a part below its starting envelope"
+
+            heights
+
+        let rec interval depth a ha b hb =
+            let lower =
+                List.map3 (fun x y original -> if min x y >= required then required else original) ha hb bounds
+
+            // FK height's second derivative is bounded by radius * summed
+            // joint travel squared. A chord can deviate by at most M / 8.
+            // Unlike a first-derivative ball, this certifies a rising endpoint
+            // without exponential refinement around stationary low parts.
+            let travel = List.map2 (fun x y -> abs (x - y)) a b |> List.sum
+            let displacement = model.SurfaceRadius * travel * travel / 8.
+
+            if
+                List.map3 (fun x y bound -> min x y - displacement < bound) ha hb lower
+                |> List.exists id
+            then
+                if depth >= 16 then
+                    invalidOp "Cannot certify clearance entry between samples"
+
+                let middle = List.map2 (fun x y -> (x + y) * 0.5) a b
+                let hm = inspect middle
+                interval (depth + 1) a ha middle hm
+                interval (depth + 1) middle hm b hb
+
+        rows.Tail
+        |> List.fold
+            (fun (a, ha) b ->
+                let hb = inspect b
+
+                if
+                    List.map3
+                        (fun original x y ->
+                            original < required && y < (if x >= required then required else x - 0.000001))
+                        initial
+                        ha
+                        hb
+                    |> List.exists id
+                then
+                    invalidOp "Clearance entry must raise low parts monotonically"
+
+                interval 0 a ha b hb
+                b, hb)
+            (rows.Head, inspect rows.Head)
+        |> ignore
+
+        if
+            requireEnd
+            && (partHeights model (List.last rows) |> List.exists (fun h -> h < required))
+        then
+            invalidOp "Short move cannot establish the full 5 mm execution reserve; hold retained"
+
     let checkElbowPath model rows token =
         checkPathWith lowestElbow model rows token
 

@@ -4,7 +4,7 @@ open System.Text.Json
 
 /// Explicit Set pose exception for estimated surroundings; never task authority.
 module PoseSceneOverride =
-    let policy = "set_pose_scene_override_v1"
+    let policy = "set_pose_scene_override_v2"
 
     let enabled (action: JsonElement) : bool =
         match MotionJson.optional "pose_scene_override_policy" action with
@@ -21,8 +21,7 @@ module PoseSceneOverride =
                   "workspace"
                   "pose_depth_grid"
                   "pose_retraction_policy"
-                  "raised_ready_policy"
-                  "table_ready_goal_height" ]
+                  "raised_ready_policy" ]
                 |> List.exists (fun name -> (MotionJson.optional name action).IsSome)
 
             if
@@ -30,6 +29,8 @@ module PoseSceneOverride =
                 || not direct
                 || destination.IsNone
                 || conflicting
+                || ((MotionJson.optional "table_ready_goal_height" action).IsSome
+                    && destination <> Some TableReadySplayed)
             then
                 invalidOp "Scene override requires an explicit default pose with no estimated-scene constraints"
 

@@ -330,6 +330,8 @@ class ArmController:
         self.target = None     # latest target only, never a network trajectory queue
         self.last_tick = clock()
         self.planner_warmup = None
+        self.desktop_profile = None
+        self.desktop_warmup_error = None
         self.closed = False
         self.planning_session = PlanningSession(backend.simulation, lambda: dict(generation=self.state.generation, epoch=self.state.epoch))
         self.policy_observation = None
@@ -366,6 +368,8 @@ class ArmController:
         from operator_control import OperatorControl
         self.operator = OperatorControl(self)
         self.state = State(phase="connecting", generation=str(uuid.uuid4()), epoch=self.state.epoch + 1)
+        self.desktop_profile = None
+        self.desktop_warmup_error = None
         try:
             await self.backend.open()
             q, age = await self.backend.read()
@@ -393,7 +397,10 @@ class ArmController:
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            self.desktop_warmup_error = str(error)
             self.tasks.diagnostic('planner_warmup_failed', reason=str(error))
+            self.interlock.publish_snapshot('.planner',dict(phase='failed',generation=self.state.generation,
+                code='planner_warmup_failed',seen=self.clock()))
 
     def stop(self, reason):
         pose_plan = self.state.plan if self.state.plan and self.state.plan.get("preparation_profile") else None

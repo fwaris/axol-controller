@@ -30,6 +30,8 @@ module TaskState =
         model.Session.Stage = Ready
         && model.Workspace.Run.IsNone
         && (TaskWorkspace.minimumTipHeight model.Workspace model.Policy = Ok request.MinimumTipHeight)
+        && model.Workspace.TableMode = request.TableMode
+        && TaskTableMode.workspace model.Workspace.TableMode model.Policy = Ok request.Table
         && not (Preparation.blocksTasks model.Workspace.Preparation)
         && (model.Workspace.Cards
             |> List.exists (fun card -> card.Id = request.TaskId && card.Instruction = request.Instruction))
@@ -141,6 +143,8 @@ module TaskState =
           Started = now ()
           Pipeline = PipelineIdle
           Stitching = false
+          Strategy = ExperimentalStreaming
+          Cycle = CycleHolding
           Successor = NoSuccessor
           ObservationMetadata = None
           Motion = NoTaskMotion
@@ -154,6 +158,29 @@ module TaskState =
 
     let private beginTask previewFirst ids (model: Model) =
         match ids, model.Arms.Telemetry, TaskTableMode.workspace model.Workspace.TableMode model.Policy with
+        | _ :: _, _, _ when
+            (model.Workspace.MotionReady = ServiceCartesianContinuous
+             || model.Workspace.MotionReady = ServiceSingleChunk)
+            && model.Workspace.CartesianStrategy = ObserveMoveHold
+            && not model.Workspace.SequentialSupported
+            ->
+            fail "Reconnect the matching adapter for Observe → Move → Hold." model
+        | id :: _, _, _ when
+            model.Workspace.MotionReady = ServiceCartesianContinuous
+            && (not model.Workspace.CartesianSupported
+                || (model.Workspace.CartesianStrategy = ExperimentalStreaming
+                    && not model.Workspace.CartesianContinuitySupported
+                    && model.Workspace.Cards
+                       |> List.exists (fun c -> c.Id = id && c.Mode = ContinuousTask)))
+            ->
+            fail "Reconnect the matching adapter for continuous Cartesian execution." model
+        | id :: _, _, _ when
+            model.Workspace.MotionReady = ServiceSingleChunk
+            && (not model.Workspace.CartesianSupported
+                || model.Workspace.Cards
+                   |> List.exists (fun c -> c.Id = id && c.Mode <> ReviewInference))
+            ->
+            fail "Cartesian execution requires One chunk and the matching adapter. Reconnect before Start." model
         | _ :: _, _, _ when model.Workspace.TipHeightEnabled && not model.Workspace.TipHeightSupported ->
             fail "Reconnect the matching adapter for scene height clearance support." model
         | _ :: _, _, _ when TaskWorkspace.minimumTipHeight model.Workspace model.Policy |> Result.isError ->
@@ -172,7 +199,9 @@ module TaskState =
             && JointControl.canPlan arms
             && (model.ClearWorkspace || OperatorPolicy.armsReady model)
             && model.Workspace.RobotReady
-            && model.Workspace.MotionReady = ServiceReady
+            && (model.Workspace.MotionReady = ServiceReady
+                || model.Workspace.MotionReady = ServiceCartesianContinuous
+                || model.Workspace.MotionReady = ServiceSingleChunk)
             && (model.Workspace.VerifierReady = ServiceReady
                 || (model.Workspace.Cards
                     |> List.exists (fun c ->
@@ -198,7 +227,19 @@ module TaskState =
                     MinimumTipHeight =
                         TaskWorkspace.minimumTipHeight model.Workspace model.Policy
                         |> Result.defaultWith invalidOp
-                    Stitching = card.Mode = ContinuousTask && OperatorPolicy.armsReady model }
+                    Strategy =
+                        if
+                            model.Workspace.MotionReady = ServiceCartesianContinuous
+                            || model.Workspace.MotionReady = ServiceSingleChunk
+                        then
+                            model.Workspace.CartesianStrategy
+                        else
+                            ExperimentalStreaming
+                    Stitching =
+                        card.Mode = ContinuousTask
+                        && OperatorPolicy.armsReady model
+                        && (model.Workspace.MotionReady = ServiceReady
+                            || model.Workspace.CartesianStrategy = ExperimentalStreaming) }
 
             let work = setCard id ActiveTask "" model.Workspace
 
@@ -225,6 +266,7 @@ module TaskState =
                        else
                            "reviewed")
                      preview_first = previewFirst
+                     observation_retry_version = 1
                      task = card.Instruction
                      max_seconds = card.LimitSeconds
                      minimum_tip_height = run.MinimumTipHeight
@@ -240,8 +282,26 @@ module TaskState =
                                 "one_chunk")
                        else
                            "")
+                     execution_strategy =
+                      (if run.Strategy = ObserveMoveHold then
+                           Some "observe_move_hold_v1"
+                       else
+                           None)
                      continuity_version = (if run.Stitching then Some 1 else None)
                      desktop_plan_version = (if OperatorPolicy.armsReady model then Some 1 else None)
+                     cartesian_execution_version =
+                      (if
+                           work.MotionReady = ServiceSingleChunk
+                           || work.MotionReady = ServiceCartesianContinuous
+                       then
+                           Some 1
+                       else
+                           None)
+                     cartesian_continuity_version =
+                      (if work.MotionReady = ServiceCartesianContinuous && run.Stitching then
+                           Some 1
+                       else
+                           None)
                      task_execution_policy = "bounded_prefix_v1"
                      joint_target_policy = TaskWorkspace.JointTargetPolicy
                      operator_token = model.Operator.Token |> Option.map string |> Option.defaultValue ""
@@ -279,7 +339,13 @@ module TaskState =
                             Notice = "Capturing fresh views for the next inference." } }
 
         let id = Guid.NewGuid()
-        updateRun { run with Pipeline = CapturingTask id } model, [ CaptureTaskObservation(run.Id, id) ]
+
+        updateRun
+            { run with
+                Pipeline = CapturingTask id
+                Cycle = CycleObserving }
+            model,
+        [ CaptureTaskObservation(run.Id, id) ]
 
     let private captureReady runId request (result: Result<string * string, string>) (model: Model) =
         match model.Workspace.Run with
@@ -452,8 +518,12 @@ module TaskState =
                     if preview.ModelId <> request.ModelId then
                         visualizationFailure "Visualization belongs to another robot model." model
                     else
-                        let updated =
-                            visualization (VisualizationReady preview) TaskWorkspace.visualizationWarning model
+                        let notice =
+                            match (value.GetProperty "preview").TryGetProperty "cartesian_validation" with
+                            | true, audit -> "Cartesian Preview · " + text "reason" audit
+                            | _ -> TaskWorkspace.visualizationWarning
+
+                        let updated = visualization (VisualizationReady preview) notice model
 
                         { updated with
                             Workspace =
@@ -552,7 +622,7 @@ module TaskState =
                                 SceneOverrideSupported =
                                     supported
                                     && (match value.TryGetProperty "pose_scene_override_version" with
-                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 2
                                         | _ -> false)
                                 ElbowSplaySupported =
                                     supported
@@ -583,6 +653,21 @@ module TaskState =
                         Workspace =
                             { model.Workspace with
                                 RobotReady = supported
+                                CartesianSupported =
+                                    supported
+                                    && (match value.TryGetProperty "cartesian_execution_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
+                                SequentialSupported =
+                                    supported
+                                    && (match value.TryGetProperty "sequential_cycle_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
+                                CartesianContinuitySupported =
+                                    supported
+                                    && (match value.TryGetProperty "cartesian_continuity_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
                                 TipHeightSupported =
                                     supported
                                     && (match value.TryGetProperty "tip_height_version" with
@@ -625,6 +710,28 @@ module TaskState =
                 match text "kind" value with
                 | "task_begun" when run.Returning -> updateRun { run with Accepted = true } model, []
                 | "task_begun" -> observe { run with Accepted = true } model
+                | "task_observation_retry" ->
+                    match run.Pipeline with
+                    | AwaitingTaskObservation _ when value.GetProperty("version").GetInt32() = 1 ->
+                        let reason = text "reason" value
+
+                        let notice =
+                            match value.TryGetProperty "code" with
+                            | true, code when code.GetString() = "planner_warming" -> "Preparing trajectory validation…"
+                            | _ -> "Waiting for synchronized camera and joint feedback…"
+
+                        let updated =
+                            updateRun
+                                { run with
+                                    Pipeline = RetryTaskObservationAt(later 0.2, reason) }
+                                model
+
+                        { updated with
+                            Workspace =
+                                { updated.Workspace with
+                                    Notice = notice } },
+                        []
+                    | _ -> model, []
                 | "task_observation" ->
                     match run.Pipeline with
                     | AwaitingTaskObservation cameras ->
@@ -642,7 +749,8 @@ module TaskState =
                         else
                             updateRun
                                 { run with
-                                    Pipeline = PredictingTask(id, cameras, now ()) }
+                                    Pipeline = PredictingTask(id, cameras, now ())
+                                    Cycle = CyclePredicting id }
                                 model,
                             [ InferTask(
                                   run.Id,
@@ -674,9 +782,77 @@ module TaskState =
                                     MeasuredLinks = links
                                     MeasuredAt = now () } },
                         []
+                | "task_cycle_receipt" when run.Strategy = ObserveMoveHold ->
+                    let cycleId = Guid.Parse(text "cycle_id" value)
+
+                    let matches =
+                        match run.Cycle with
+                        | CyclePlanning id
+                        | CycleAwaitingAcceptance id
+                        | CycleMoving id
+                        | CycleVerifying id -> id = cycleId
+                        | _ ->
+                            match run.Pipeline with
+                            | ValidatingTask id
+                            | SubmittingPrediction id -> id = cycleId
+                            | _ -> false
+
+                    if not matches then
+                        model, []
+                    else
+                        let stage = text "stage" value
+
+                        let state =
+                            match stage, run.Cycle with
+                            | ("awaiting_acceptance" | "accepted"), (CyclePlanning _ | CycleAwaitingAcceptance _) ->
+                                CycleAwaitingAcceptance cycleId
+                            | "moving", (CyclePlanning _ | CycleAwaitingAcceptance _) -> CycleMoving cycleId
+                            | "verifying", CycleMoving _ -> CycleVerifying cycleId
+                            | "completed", (CycleMoving _ | CycleVerifying _) -> CycleHolding
+                            | "rejected", (CyclePlanning _ | CycleAwaitingAcceptance _) ->
+                                CycleBlocked(text "reason" value)
+                            | _ -> run.Cycle
+
+                        let updated = updateRun { run with Cycle = state } model
+
+                        let report =
+                            if stage = "completed" then
+                                value.GetProperty("outcome").GetRawText()
+                            else
+                                updated.Workspace.CycleReport
+
+                        { updated with
+                            Workspace =
+                                { updated.Workspace with
+                                    CycleReport = report
+                                    Notice = TaskWorkspace.status updated.Workspace } },
+                        [ RecordCycleReceipt(value.GetRawText()) ]
+                | "task_cycle_retry" when run.Strategy = ObserveMoveHold ->
+                    let matches =
+                        match run.Pipeline with
+                        | ValidatingTask id
+                        | SubmittingPrediction id -> text "cycle_id" value = string id
+                        | _ -> false
+
+                    if not matches then
+                        model, []
+                    else
+                        let count = run.PlanningRejections + 1
+
+                        if count >= 3 then
+                            fail ("No feasible movement: three rejected cycles. " + text "reason" value) model
+                        else
+                            updateRun
+                                { run with
+                                    Motion = NoTaskMotion
+                                    PlanningRejections = count
+                                    Pipeline = RetryPredictionAt(later 1.)
+                                    Cycle = CycleBlocked(text "reason" value) }
+                                model,
+                            []
                 | "task_observation_required" ->
                     match run.Pipeline, run.Motion with
-                    | ValidatingTask id, NoTaskMotion when
+                    | (ValidatingTask id | SubmittingPrediction id), NoTaskMotion when
                         model.Workspace.Status = WorkspaceActive
                         && text "observation_id" value = string id
                         && not run.Returning
@@ -789,6 +965,13 @@ module TaskState =
                                          AwaitingReplacement
                                      else
                                          PipelineIdle)
+                                Cycle =
+                                    (if run.Strategy = ObserveMoveHold then
+                                         CycleAwaitingAcceptance(
+                                             Guid.Parse(text "observation_id" (value.GetProperty "plan"))
+                                         )
+                                     else
+                                         run.Cycle)
                                 Motion =
                                     (if automatic then
                                          RunningMotion plan
@@ -804,6 +987,8 @@ module TaskState =
                                         Notice =
                                             (if run.Returning then
                                                  "Returning to saved start; Freeze remains available."
+                                             elif run.Strategy = ObserveMoveHold then
+                                                 "Robot accepted the short move; awaiting execution receipt."
                                              elif automatic && plan.PredictionExtent <> FullPrediction then
                                                  "Moving a short validated prefix; unused actions are discarded."
                                              elif automatic then
@@ -839,7 +1024,7 @@ module TaskState =
                             model,
                         []
                     | _ -> model, []
-                | "task_started" when run.Mode = ContinuousTask -> observe run model
+                | "task_started" when run.Mode = ContinuousTask && run.Strategy <> ObserveMoveHold -> observe run model
                 | "task_chunk_complete" ->
                     let notice =
                         match run.Motion with
@@ -911,7 +1096,7 @@ module TaskState =
             else
                 fail ("Invalid task response: " + error.Message) model
 
-    let update message (model: Model) =
+    let rec update message (model: Model) =
         let work = model.Workspace
 
         match message with
@@ -1014,12 +1199,7 @@ module TaskState =
         | TaskTableModeChanged _ -> model, []
         | TaskMotionChecked(endpoint, result) when endpoint = model.Policy.Endpoint ->
             { model with
-                Workspace =
-                    { work with
-                        MotionReady =
-                            (match result with
-                             | Ok() -> ServiceReady
-                             | Error reason -> ServiceUnavailable reason) } },
+                Workspace = { work with MotionReady = result } },
             []
         | TaskMotionChecked _ -> model, []
         | TaskCardModeChanged(id, mode) when work.Run.IsNone ->
@@ -1114,6 +1294,8 @@ module TaskState =
             visualizationFailure "Reconnect the matching adapter for scene height clearance support." model
         | VisualizeTask _ when (TaskWorkspace.minimumTipHeight work model.Policy |> Result.isError) ->
             visualizationFailure "Enter a valid tabletop estimate in Setup before Preview." model
+        | VisualizeTask _ when TaskTableMode.workspace work.TableMode model.Policy |> Result.isError ->
+            visualizationFailure "Enter valid measured table geometry in Setup before Preview." model
         | VisualizeTask id when not (active model) && work.Run.IsNone ->
             match work.Cards |> List.tryFind (fun card -> card.Id = id), model.Arms.Telemetry, model.Runtime.Robot with
             | Some card, Some arms, Some robot when
@@ -1137,6 +1319,9 @@ module TaskState =
                       Instruction = card.Instruction
                       Endpoint = model.Policy.Endpoint
                       MinimumTipHeight = TaskWorkspace.minimumTipHeight work model.Policy |> Result.defaultValue None
+                      TableMode = work.TableMode
+                      Table = TaskTableMode.workspace work.TableMode model.Policy |> Result.defaultValue None
+                      Strategy = work.CartesianStrategy
                       Started = now () }
 
                 let updated =
@@ -1166,10 +1351,56 @@ module TaskState =
                           "task_visualize_observe"
                           {| request_id = string id
                              cameras = metadata.RootElement.Clone()
+                             preview_strategy =
+                              (if request.Strategy = ObserveMoveHold then
+                                   "observe_move_hold_v1"
+                               else
+                                   "streaming")
                              minimum_tip_height = request.MinimumTipHeight
+                             table_mode = TaskTableMode.wire request.TableMode
+                             workspace = request.Table |> Option.map tableJson
                              tip_height_version = Axol.Motion.SurfacePolicy.Version
                              gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
                              gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId |} ]
+            | _ -> model, []
+        | VersionedVisualizationPredicted(id, result) ->
+            match work.Visualization with
+            | PredictingVisualization(request, observation) when request.Id = id && visualizationCurrent request model ->
+                match result with
+                | Error error -> visualizationFailure ("Motion inference failed. " + error) model
+                | Ok prediction ->
+                    let changed =
+                        { model with
+                            Workspace =
+                                { work with
+                                    MotionReady =
+                                        if
+                                            prediction.Cartesian.IsSome
+                                            && work.MotionReady <> ServiceSingleChunk
+                                            && work.MotionReady <> ServiceCartesianContinuous
+                                        then
+                                            ServicePreviewOnly
+                                                "Cartesian model · Preview only. Task execution is not yet integrated. Use Preview and Play / replay; Start is unavailable."
+                                        else
+                                            work.MotionReady
+                                    ActionChunk =
+                                        Some
+                                            { RequestId = request.Id
+                                              ObservationId = observation
+                                              TaskId = request.TaskId
+                                              Generation = request.Generation
+                                              InputState = prediction.InputState
+                                              Actions = prediction.Actions
+                                              GrippersMeasured = None } } }
+
+                    visualization (RenderingVisualization request) "Building read-only motion preview…" changed,
+                    [ command
+                          request.Id
+                          "task_visualize_predict"
+                          {| request_id = string id
+                             observation_id = string observation
+                             actions = prediction.Actions
+                             cartesian = prediction.Cartesian |} ]
             | _ -> model, []
         | VisualizationPredicted(id, result) ->
             match work.Visualization with
@@ -1230,6 +1461,20 @@ module TaskState =
                 model
         | TaskCompletionModeChanged mode when work.Run.IsNone -> save { work with CompletionMode = mode } model
         | TaskCompletionModeChanged _ -> model, []
+        | TaskStrategyChanged strategy when work.Run.IsNone ->
+            { model with
+                Workspace =
+                    { work with
+                        CartesianStrategy = strategy } },
+            []
+        | TaskStrategyChanged _
+        | CycleEvidenceWritten(Ok()) -> model, []
+        | CycleEvidenceWritten(Error error) ->
+            { model with
+                Workspace =
+                    { work with
+                        CycleReport = "Cycle recording failed: " + error } },
+            []
         | DiagnosticVerbosityChanged level when level <> work.DiagnosticVerbosity ->
             save
                 { work with
@@ -1276,13 +1521,16 @@ module TaskState =
             { model with
                 Workspace =
                     { work with
-                        MotionReady = readiness motion
+                        MotionReady = motion
                         VerifierReady =
-                            readiness (
-                                vision
-                                |> Result.mapError (fun reason ->
-                                    "Completion model unavailable at " + visionUrl + ". " + reason)
-                            ) } },
+                            if motion <> ServiceReady && motion <> ServiceCartesianContinuous then
+                                NotChecked
+                            else
+                                readiness (
+                                    vision
+                                    |> Result.mapError (fun reason ->
+                                        "Completion model unavailable at " + visionUrl + ". " + reason)
+                                ) } },
             []
         | PauseTask ->
             match work.Run with
@@ -1306,11 +1554,13 @@ module TaskState =
             match work.Run with
             | Some run when active model && run.Id = runId ->
                 match run.Pipeline with
-                | SubmittingPrediction id when id = observationId ->
+                | (SubmittingPrediction id | ValidatingTask id) when
+                    id = observationId && (run.Stitching || run.Strategy = ObserveMoveHold)
+                    ->
                     let count =
                         if
                             run.Motion = NoTaskMotion
-                            && error.StartsWith("Desktop task planning failed.", StringComparison.Ordinal)
+                            && error.StartsWith("Desktop task ", StringComparison.Ordinal)
                         then
                             run.PlanningRejections + 1
                         else
@@ -1323,18 +1573,60 @@ module TaskState =
                             updateRun
                                 { run with
                                     PlanningRejections = count
+                                    Cycle = CycleBlocked error
                                     Pipeline = RetryPredictionAt(later 1.) }
                                 model
 
                         { next with
                             Workspace =
                                 { next.Workspace with
-                                    Notice = "Waiting for a valid continuation: " + error } },
+                                    Notice = "Holding · " + error } },
                         []
                 | ValidatingTask id when id = observationId -> fail error model
                 | _ -> model, []
             | _ -> model, []
         | DesktopTaskSubmissionFinished(_, _, Ok()) -> model, []
+        | CartesianTaskInferenceReady(runId, observationId, seconds, result) ->
+            match result with
+            | Ok prediction when prediction.Cartesian.IsSome ->
+                match work.Run with
+                | Some run when
+                    run.Id = runId
+                    && (run.Strategy = ObserveMoveHold
+                        || (run.Mode = ReviewInference && not run.Stitching)
+                        || (run.Mode = ContinuousTask
+                            && run.Stitching
+                            && work.CartesianContinuitySupported
+                            && work.MotionReady = ServiceCartesianContinuous))
+                    ->
+                    let next, effects =
+                        update
+                            (DesktopTaskInferenceReady(
+                                runId,
+                                observationId,
+                                seconds,
+                                Ok(prediction.InputState, prediction.Actions)
+                            ))
+                            model
+
+                    next,
+                    effects
+                    |> List.map (function
+                        | SubmitDesktopTask(r, o, g, _, latency, elapsed) ->
+                            SubmitCartesianTask(r, o, g, prediction, latency, elapsed)
+                        | effect -> effect)
+                | Some run when run.Id = runId ->
+                    fail "Cartesian execution mode was not negotiated with the adapter." model
+                | _ -> model, []
+            | _ ->
+                update
+                    (DesktopTaskInferenceReady(
+                        runId,
+                        observationId,
+                        seconds,
+                        result |> Result.map (fun p -> p.InputState, p.Actions)
+                    ))
+                    model
         | TaskInferenceReady(runId, observationId, seconds, result)
         | DesktopTaskInferenceReady(runId, observationId, seconds, result) ->
             match work.Run with
@@ -1383,7 +1675,8 @@ module TaskState =
                                          SubmittingPrediction id
                                      else
                                          ValidatingTask id)
-                                Latency = samples }
+                                Latency = samples
+                                Cycle = CyclePlanning id }
                             model,
                         [ match message with
                           | DesktopTaskInferenceReady _ ->
@@ -1637,7 +1930,21 @@ module TaskState =
                        >= float (currentCard run model).LimitSeconds
 
                 if timeExpired then
-                    fail "Task time limit reached; inspect the result." model
+                    let reason =
+                        match run.Pipeline with
+                        | RetryTaskObservationAt(_, reason) ->
+                            "Task time limit reached while waiting for fresh observations: " + reason
+                        | _ -> "Task time limit reached; inspect the result."
+
+                    fail reason model
+                elif
+                    run.Verification <> WaitingForCompletionHold
+                    && (match run.Pipeline with
+                        | RetryTaskObservationAt(at, _) -> timestamp >= at
+                        | _ -> false)
+                then
+                    let changed, effects = observe run model
+                    changed, previewEffects @ pulses @ effects
                 elif
                     run.Stitching
                     && run.Verification <> WaitingForCompletionHold
@@ -2020,9 +2327,9 @@ module TaskEffects =
                     (fun result -> Work(VisualizationCaptured(id, result)))
             | InferVisualization(id, endpoint, instruction, observation, cameras) ->
                 Cmd.OfTask.perform
-                    (fun () -> services.Predict(id, endpoint, instruction, observation, cameras))
+                    (fun () -> services.PredictPreview(id, endpoint, instruction, observation, cameras))
                     ()
-                    (fun (_, result) -> Work(VisualizationPredicted(id, result)))
+                    (fun result -> Work(VersionedVisualizationPredicted(id, result)))
             | InferTask(run, observation, endpoint, instruction, state, cameras) ->
                 use observed = JsonDocument.Parse state
 
@@ -2036,9 +2343,24 @@ module TaskEffects =
                     ()
                     (fun (seconds, result) ->
                         if desktop then
-                            Work(DesktopTaskInferenceReady(run, observation, seconds, result))
+                            Work(CartesianTaskInferenceReady(run, observation, seconds, result))
                         else
-                            Work(TaskInferenceReady(run, observation, seconds, result)))
+                            Work(
+                                TaskInferenceReady(
+                                    run,
+                                    observation,
+                                    seconds,
+                                    result
+                                    |> Result.bind (fun p ->
+                                        if p.Cartesian.IsSome then
+                                            Error "Cartesian execution requires the desktop task adapter"
+                                        else
+                                            Ok(p.InputState, p.Actions))
+                                )
+                            ))
+            | RecordCycleReceipt raw ->
+                Cmd.OfTask.either CycleRecording.receipt raw (fun () -> Work(CycleEvidenceWritten(Ok()))) (fun error ->
+                    Work(CycleEvidenceWritten(Error error.Message)))
             | SubmitDesktopTask(run, observation, generation, actions, latency, inferenceSeconds) ->
                 Cmd.OfTask.perform
                     (fun () ->
@@ -2049,6 +2371,23 @@ module TaskEffects =
                             next.Simulation,
                             arms.TaskAccessAsync,
                             actions,
+                            None,
+                            latency,
+                            inferenceSeconds
+                        ))
+                    ()
+                    (fun result -> Work(DesktopTaskSubmissionFinished(run, observation, result)))
+            | SubmitCartesianTask(run, observation, generation, prediction, latency, inferenceSeconds) ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        services.PlanTask(
+                            run,
+                            observation,
+                            generation,
+                            next.Simulation,
+                            arms.TaskAccessAsync,
+                            prediction.Actions,
+                            prediction.Cartesian,
                             latency,
                             inferenceSeconds
                         ))
@@ -2062,6 +2401,19 @@ module TaskEffects =
             | ProbeTaskMotion endpoint ->
                 Cmd.OfTask.perform services.ProbeMotion endpoint (fun result ->
                     Work(TaskMotionChecked(endpoint, result)))
+            | ProbeOperatorModels(request, motion, vision, name, needsVerifier) ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        task {
+                            if needsVerifier then
+                                return! services.Probe(motion, vision, name)
+                            else
+                                let! result = services.ProbeMotion motion
+                                return result, Ok()
+                        })
+                    ()
+                    (fun (motionResult, visionResult) ->
+                        Operator(OperatorModelsChecked(request, motion, vision, name, motionResult, visionResult)))
             | ProbeTaskServices(motion, vision, name) ->
                 Cmd.OfTask.perform (fun () -> services.Probe(motion, vision, name)) () (fun (a, b) ->
                     Work(TaskServicesChecked(motion, vision, name, a, b)))

@@ -10,6 +10,33 @@ open System.Threading.Tasks
 open Axol.Client
 open Xunit
 
+module RobotTransportDiagnosticTests =
+    [<Fact>]
+    let ``Transport failure logging identifies its component without arbitrary exception data`` () =
+        Assert.Equal(
+            "LiveKit transport failure: component=media_peer code=video_offer_rejected",
+            RobotTransportDiagnostics.transportFailure
+                "LiveKit media_peer failure: LiveKit video offer rejected: NoMatchingMediaType"
+        )
+
+        Assert.Equal(
+            "LiveKit transport failure: component=session code=link_failed",
+            RobotTransportDiagnostics.transportFailure "https://private/?token=secret"
+        )
+
+    [<Fact>]
+    let ``Bridge machine failures remain visible without forwarding arbitrary remote output`` () =
+        let message =
+            "LiveKit bridge operation failed: purpose=media operation=forward_video code=video_codec"
+
+        Assert.Equal(Some message, RobotTransportDiagnostics.bridgeFailure message)
+
+        for privateLine in
+            [ message + " token=private"
+              "https://private/?token=secret"
+              message + "\nprivate" ] do
+            Assert.Equal(None, RobotTransportDiagnostics.bridgeFailure privateLine)
+
 type private SshFixture(?readyDelay: float) =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
@@ -282,7 +309,7 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(37, first)
+            Assert.Equal(43, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 
@@ -294,6 +321,8 @@ module SshTests =
             Assert.True(File.Exists(Path.Combine(directory, "surface_recovery.py")))
             Assert.True(File.Exists(Path.Combine(directory, "raised_ready.py")))
             Assert.True(File.Exists(Path.Combine(directory, "task_surface_retarget.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "cartesian_preview.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "pose_history.py")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_retraction.py")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_scene_override.py")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_depth.py")))

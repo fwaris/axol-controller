@@ -14,6 +14,7 @@ type LoginSecrets(password: string, sudoPassword: string) =
 
 type ConnectionSettings =
     { Host: string
+      UseLiveKit: bool
       Username: string
       SshPort: int
       LocalPort: int
@@ -28,6 +29,7 @@ type ConnectionSettings =
 module ConnectionSettings =
     let defaults =
         { Host = "axol"
+          UseLiveKit = false
           Username = ""
           SshPort = 22
           LocalPort = 8766
