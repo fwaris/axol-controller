@@ -171,7 +171,9 @@ module OperatorControls =
             | _ -> true)
         && (model.Arms.Telemetry
             |> Option.exists (fun arm ->
-                arm.Phase <> MovingArms
+                arm.Fault.IsNone
+                && arm.Phase <> FaultedArms
+                && arm.Phase <> MovingArms
                 && arm.Phase <> PlanningArms
                 && arm.Phase <> EnablingArms))
 
@@ -531,6 +533,11 @@ module OperatorControls =
                             |> Set.add "SetupAdvanced"
                             |> Set.add "OperatorDiagnostics" } },
             []
+        | RequestOperator(MoveOperatorPose _ | PreviewOperatorPose _) when
+            model.Arms.Telemetry
+            |> Option.exists (fun arm -> arm.Phase = FaultedArms || arm.Fault.IsSome)
+            ->
+            fail "Arm fault requires a fresh connection before planning or moving." model
         | RequestOperator intent when
             model.Workspace.TipHeightEnabled
             && (match intent with

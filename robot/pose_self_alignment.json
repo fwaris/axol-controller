@@ -1,0 +1,189 @@
+{
+  "policy": "pixel_self_v1",
+  "status": "rejected",
+  "model_id": "9372aebf549b8b54e6bdc24646a9b972f0b09507fcde9be1dc86be4dd26e1a0a",
+  "geometry_id": "738d6168328bf4de16ab8801188de06ce17bd6fc8875bcfaa2bc36a06ed8d78d",
+  "captures": [
+    {
+      "capture": "pose-077d08df-20c2-4c74-959b-003515749803.npz",
+      "sha256": "bb707af835615d9c14b23d0c1ecd447875d2609d3943e87278b5fc6d1dca8720",
+      "role": "calibration",
+      "camera_id": "50612806d22720d32fbdf3047e5ede8b625ab49b1d78e2dd94b61ef89e1419bf",
+      "measured": [
+        -0.4542659521102905,
+        -1.0918967723846436,
+        -0.7165840864181519,
+        2.4705419540405273,
+        -0.012880563735961914,
+        0.8438947200775146,
+        -0.2864173650741577,
+        -0.48605072498321533,
+        0.8897977471351624,
+        1.6388099193572998,
+        -2.4548189640045166,
+        0.7322402000427246,
+        -1.3215020895004272,
+        1.0478426218032837
+      ],
+      "metrics": {
+        "left_gripper": {
+          "outline_samples": 333,
+          "outline_sectors": 4,
+          "outline_p95_pixels": 20.781152725219727,
+          "samples": 0,
+          "projected_pixels": 1678,
+          "median_metres": null,
+          "p95_absolute_metres": null
+        },
+        "right_gripper": {
+          "outline_samples": 406,
+          "outline_sectors": 4,
+          "outline_p95_pixels": 18.206266403198242,
+          "samples": 0,
+          "projected_pixels": 3223,
+          "median_metres": null,
+          "p95_absolute_metres": null
+        }
+      }
+    },
+    {
+      "capture": "pose-b0677cf3-6489-4efc-b7b6-07f0f32a3af7.npz",
+      "sha256": "be85aa2b9e7d0410982685d04f7fee7da14df428ed847c38f764ee88bef43041",
+      "role": "calibration",
+      "camera_id": "109ffdb3260308396337c83243be571bea420b0253fecfa1461f4970af04022c",
+      "measured": [
+        -0.5167920589447021,
+        -0.8822639584541321,
+        -0.030368804931640625,
+        2.3429298400878906,
+        0.36023592948913574,
+        0.2526075839996338,
+        -0.3905601501464844,
+        0.2928663492202759,
+        0.8567821383476257,
+        1.046499490737915,
+        -2.461437702178955,
+        0.16877341270446777,
+        -0.9365932941436768,
+        0.23606252670288086
+      ],
+      "metrics": {
+        "left_gripper": {
+          "outline_samples": 213,
+          "outline_sectors": 3,
+          "outline_p95_pixels": 19.61585235595703,
+          "samples": 83,
+          "projected_pixels": 659,
+          "median_metres": 0.017072781779702173,
+          "p95_absolute_metres": 0.02182629674389811
+        },
+        "right_gripper": {
+          "outline_samples": 342,
+          "outline_sectors": 4,
+          "outline_p95_pixels": 35.03411865234375,
+          "samples": 292,
+          "projected_pixels": 2107,
+          "median_metres": -0.011802606430064894,
+          "p95_absolute_metres": 0.01950000339058088
+        }
+      }
+    },
+    {
+      "capture": "pose-fc79defd-1026-4f4d-a2ac-9adff47d6e79.npz",
+      "sha256": "0fcf88d91b0997f790385030e85c7112b376dca03ca0f29c9ffc6cdbf8cb63ee",
+      "role": "validation",
+      "camera_id": "50612806d22720d32fbdf3047e5ede8b625ab49b1d78e2dd94b61ef89e1419bf",
+      "measured": [
+        -0.5468104920397681,
+        -0.883485734462738,
+        -0.011693716049194336,
+        2.3734731674194336,
+        0.35517454147338867,
+        0.25756680965423584,
+        -0.3917045593261719,
+        0.08133365297213382,
+        0.8977974057197571,
+        1.3109169006347656,
+        -2.4760985374450684,
+        0.2879793643951416,
+        -1.1464048624038696,
+        0.32685375213623047
+      ],
+      "metrics": {
+        "left_gripper": {
+          "outline_samples": 239,
+          "outline_sectors": 3,
+          "outline_p95_pixels": 22.022714614868164,
+          "samples": 79,
+          "projected_pixels": 840,
+          "median_metres": 0.00884715724331131,
+          "p95_absolute_metres": 0.013998437836699042
+        },
+        "right_gripper": {
+          "outline_samples": 362,
+          "outline_sectors": 4,
+          "outline_p95_pixels": 40.37625503540039,
+          "samples": 363,
+          "projected_pixels": 2547,
+          "median_metres": -0.011084392132704068,
+          "p95_absolute_metres": 0.020900753484192035
+        }
+      }
+    },
+    {
+      "capture": "self-depth-capture.npz",
+      "sha256": "6dcc6ad7154e00a8aee14c6ed128f0d2b22094caa60a906fe8fc8431632117f7",
+      "role": "validation",
+      "camera_id": "f4254a5b5f17c9aeba90ebda2ee3a4e77eda2bc4e210499a0444a02c7ea0767c",
+      "measured": [
+        -0.43202364444732666,
+        -1.277505874633789,
+        -0.7039289474487305,
+        2.470158576965332,
+        0.048477888107299805,
+        0.8126137256622314,
+        -0.3318129777908325,
+        -0.3548973798751831,
+        0.9162585139274597,
+        1.2016315460205078,
+        -2.5226967334747314,
+        0.413560152053833,
+        -0.8393170237541199,
+        0.8872412443161011
+      ],
+      "metrics": {
+        "left_gripper": {
+          "outline_samples": 352,
+          "outline_sectors": 3,
+          "outline_p95_pixels": 19.79899024963379,
+          "samples": 0,
+          "projected_pixels": 1463,
+          "median_metres": null,
+          "p95_absolute_metres": null
+        },
+        "right_gripper": {
+          "outline_samples": 416,
+          "outline_sectors": 4,
+          "outline_p95_pixels": 45.27692413330078,
+          "samples": 68,
+          "projected_pixels": 2535,
+          "median_metres": -0.012646906489047663,
+          "p95_absolute_metres": 0.044249304009078984
+        }
+      }
+    }
+  ],
+  "camera_id": "f4254a5b5f17c9aeba90ebda2ee3a4e77eda2bc4e210499a0444a02c7ea0767c",
+  "reason": "Captures have different camera intrinsics or mount identities; do not pool them",
+  "camera_identities": [
+    "109ffdb3260308396337c83243be571bea420b0253fecfa1461f4970af04022c",
+    "50612806d22720d32fbdf3047e5ede8b625ab49b1d78e2dd94b61ef89e1419bf",
+    "f4254a5b5f17c9aeba90ebda2ee3a4e77eda2bc4e210499a0444a02c7ea0767c"
+  ],
+  "failed_capture_metrics": [
+    "pose-077d08df-20c2-4c74-959b-003515749803.npz",
+    "pose-b0677cf3-6489-4efc-b7b6-07f0f32a3af7.npz",
+    "pose-fc79defd-1026-4f4d-a2ac-9adff47d6e79.npz",
+    "self-depth-capture.npz"
+  ]
+}

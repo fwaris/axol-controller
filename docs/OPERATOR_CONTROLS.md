@@ -601,3 +601,19 @@ at 3.92 Mb/s; sampled conservative frame-age p50/p95 were 308/416 ms, with zero
 blank transitions and a maximum observed presentation gap of 329 ms. This is a
 sampled idle-video check, not a per-frame percentile or physical-motion trial.
 See `temp/vision-final-live-verification.json` and `temp/vision-deployment-final.log`.
+
+Depth validation now uses separate SDK mesh envelopes for the gripper body and
+each finger, including the full jaw travel. This removes empty volume from the
+older single oversized gripper box while retaining the 10 mm depth margin and
+inter-sample swept bound. No depth returns are masked as robot self points:
+40 mm cells may contain both robot and environment returns, and uncertain
+camera/mesh correspondence cannot authorize deleting nearby obstacles.
+### Source-pixel self filtering for Set pose
+
+Set pose retains the native depth, rectified image pair, per-pixel mask and calibration decision together in the bounded capture archive. Regular task video and inference do not run this filter. The adapter renders the installed SDK **visual** gripper-body triangles at the measured exposure pose. Its z-buffer also includes rigid arm/wrist-camera occluders. Without measured jaw openings, the entire swept finger region and the space between the fingers are excluded from masking.
+
+A mask needs matching model, mesh and camera identities, four distinct exposure-bound poses including held-out validation, and passing evidence on the current capture. On each rigid gripper the alignment policy requires at least 100 valid interior samples and 10% coverage, median signed depth within 1 mm, 95th-percentile absolute depth residual at most 3 mm, and a projected outline within 1.5 pixels of image edges at the 95th percentile in each of four sectors. These are commissioning criteria, not a claim that cheap stereo can always resolve 3 mm. An image edge alone does not identify the gripper.
+
+Only an interior group of observed pixels at or up to 2 mm behind a matching modeled surface may be removed **before** voxelization. Foreground, unmatched, silhouette and unknown-jaw pixels are retained. One surviving environment pixel keeps its voxel occupied. A missing/mismatched/rejected report or failed live check keeps the original obstacle map. No self-filter decision changes the scene floor, tracking, watchdog, motion budget or movement authority.
+
+`scripts/Validate-PoseSelfFilter.py --calibration a.npz b.npz --validation c.npz d.npz --output report.json --overlays overlays` runs against the installed SDK without opening motors. The script tests the documented transform as supplied, records each exposure's own camera identity, and returns exit code 2 on rejection. It never publishes an alignment or changes a camera transform. See `robot/pose_self_alignment.json` for the current, **rejected**, report.

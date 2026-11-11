@@ -75,6 +75,10 @@ type VideoSimulator(?requiresPipeline: bool, ?hevc: bool) =
             this.Terminate()
             server.Dispose()
 
+[<CollectionDefinition("Video diagnostics environment", DisableParallelization = true)>]
+type VideoDiagnosticsCollection() = class end
+
+[<Collection("Video diagnostics environment")>]
 module VideoTests =
     [<Fact>]
     let ``video pipelines exactly one bounded three-camera burst across network latency`` () =
@@ -246,6 +250,52 @@ module VideoTests =
                     Assert.Empty frame.Jpeg
             finally
                 video.StopAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``HEVC inspection retains frame one despite startup age while inference rejects it`` () =
+        task {
+            let directory =
+                Path.Combine(Path.GetTempPath(), "axol-video-inspection-" + Guid.NewGuid().ToString("N"))
+
+            let previous = Environment.GetEnvironmentVariable "AXOL_VIDEO_INSPECTION_PATH"
+            Directory.CreateDirectory directory |> ignore
+            Environment.SetEnvironmentVariable("AXOL_VIDEO_INSPECTION_PATH", directory)
+            use simulator = new VideoSimulator(hevc = true)
+
+            let access =
+                { simulator.Access with
+                    Token = "inspection_late_first" }
+
+            let video = VideoRuntime()
+
+            try
+                video.Start access
+                let deadline = DateTime.UtcNow.AddSeconds 8.
+
+                let metadataPath =
+                    Path.Combine(directory, "00000000000000000000000000000010-1", "frame.json")
+
+                while not (File.Exists metadataPath) && DateTime.UtcNow < deadline do
+                    do! Task.Delay 20
+
+                Assert.True(File.Exists metadataPath, sprintf "%A" video.Snapshot)
+                use metadata = System.Text.Json.JsonDocument.Parse(File.ReadAllText metadataPath)
+                Assert.Equal(1L, metadata.RootElement.GetProperty("frame_id").GetInt64())
+                Assert.Equal(4, Directory.GetFiles(directory, "*.png", SearchOption.AllDirectories).Length)
+
+                let! observed =
+                    PolicyClient.captureWithCancellation (Some access) false Threading.CancellationToken.None
+
+                use observation =
+                    System.Text.Json.JsonDocument.Parse(observed |> Result.defaultWith failwith)
+
+                for camera in observation.RootElement.GetProperty("cameras").EnumerateArray() do
+                    Assert.True(camera.GetProperty("frame_id").GetInt64() > 1L)
+            finally
+                video.StopAsync().GetAwaiter().GetResult()
+                Environment.SetEnvironmentVariable("AXOL_VIDEO_INSPECTION_PATH", previous)
+                Directory.Delete(directory, true)
         }
 
     [<Fact>]

@@ -15,7 +15,8 @@ from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace, TASK_E
 from task_trajectory import sample, braking_samples, STOP_TIME
 from tip_height import height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
 from pose_history import at_exposure, PoseHistoryUnavailable
-from sequential_cycle import STRATEGY, strategy, describe, progress_outcome
+from sequential_cycle import (STRATEGY, strategy, describe, progress_outcome,
+                              endpoint_hold, endpoint_response, endpoint_failure_summary, ENDPOINT_HOLD_VERSION, SETTLED_SECONDS)
 
 def desktop_upload_budget(age):
     """Transfer only; never renews observation lifetime or movement authority."""
@@ -59,6 +60,9 @@ class TaskExecutor:
         self.cycle=None
         self.cycle_history=[]
         self.cycle_rejections=0
+        # Bounded terminal identities let late task pulses drain completion
+        # receipts without being mistaken for a new failure or renewing motion.
+        self.completed_runs=deque(maxlen=32)
 
     def sequential(self):
         return bool(self.run and self.run.get('execution_strategy')==STRATEGY)
@@ -153,7 +157,7 @@ class TaskExecutor:
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,sequential_cycle_version=1,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,sequential_cycle_version=1,endpoint_hold_version=ENDPOINT_HOLD_VERSION,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -166,6 +170,9 @@ class TaskExecutor:
             sequential=strategy(message)
             if sequential and (message.get('desktop_plan_version')!=1 or intent not in ('one_chunk','continuous')):
                 raise ValueError('Sequential cycles require explicit desktop execution intent')
+            if sequential and (type(message.get('endpoint_hold_version')) is not int
+                               or message['endpoint_hold_version']!=ENDPOINT_HOLD_VERSION):
+                raise ValueError('Matching bounded endpoint hold support required; update the desktop app')
             continuity=message.get('continuity_version')
             if continuity is not None and (type(continuity) is not int or continuity!=1 or intent!='continuous'):
                 raise ValueError('Matching explicit continuous stitching support required')
@@ -258,7 +265,10 @@ class TaskExecutor:
             previous=self.run.get("camera_sources")
             if previous is not None and previous!=sources: raise ValueError("Camera source changed during the run")
             self.run["camera_sources"]=sources
-            seen=sum(times)/len(times)
+            earliest=min(times)
+            # Subtract the common clock offset before averaging. Identical
+            # exposures must not round a fraction beyond the current clock.
+            seen=earliest+math.fsum(time-earliest for time in times)/len(times)
             if max(times)-min(times)>.15: raise ValueError("Policy views are not synchronized within 150 ms")
             try:
                 if self.run.get('observation_retry_version')==1 and seen<self.run['observation_after']:
@@ -463,8 +473,12 @@ class TaskExecutor:
         if self.sequential() and self.cycle is not None and c.state.phase=='moving':
             samples=self.cycle.setdefault('samples',[])
             if len(samples)<64:
-                samples.append(dict(elapsed=now-self.cycle['started'],state=native(q,c.backend.grippers).tolist(),
-                                    target=native(np.asarray(c.target),c.backend.gripper_target).tolist()))
+                sdk_target = getattr(c.backend, 'commanded_target', lambda: None)()
+                samples.append(dict(elapsed=now-self.cycle['started'],
+                                    feedback_elapsed=c.state.seen-self.cycle['started'],
+                                    state=native(q,c.backend.grippers).tolist(),
+                                    target=native(np.asarray(c.target),c.backend.gripper_target).tolist(),
+                                    sdk_target=None if sdk_target is None else np.asarray(sdk_target).tolist()))
         frames=c.backend.model.transforms(q)
         tips=c.backend.model.tips(q)
         links=[frames[f"{side}_{name}"][:3,3].tolist() for side in ("left","right")
@@ -884,23 +898,30 @@ class TaskExecutor:
             self.cycle_rejections=0
             initial=native(np.asarray(c.state.measured),c.backend.grippers).tolist()
             self.cycle=dict(id=observation['id'],plan_id=plan['id'],before=initial,
-                target=plan['native_target'],started=c.clock(),duration=plan['duration'])
+                target=plan['native_target'],started=c.clock(),duration=plan['duration'],
+                settling_at=endpoint_hold(plan),settled_since=None,settled=False)
             self.event('cycle_receipt',stage='moving',plan_id=plan['id'],started=c.state.started,
                 state=initial,target=plan['native_target'])
 
     def verify_cycle(self,now):
         c=self.owner;cycle=self.cycle
-        if cycle is None or 'stopped' not in cycle or now-cycle['stopped']<.25:return
+        if cycle is None or 'stopped' not in cycle:return
         self.require_ready()
         if c.state.phase!='holding' or c.remote_authority.expired(c.state.last_authority):
             self.pause('Cycle verification lost holding authority',failed=True);return
         measured=native(np.asarray(c.state.measured),c.backend.grippers).tolist()
+        response=endpoint_response(c.backend.model,measured,cycle['target'],height_floor(self.run))
+        if not cycle.get('settled') or not response['settled']:
+            self.pause('Cycle endpoint lost settling before verification: '+endpoint_failure_summary(response)+'; hold retained',failed=True)
+            return
         outcome=dict(commanded=describe(c.backend.model,cycle['before'],cycle['target']),
                      achieved=describe(c.backend.model,cycle['before'],measured))
         self.cycle_history=(self.cycle_history+[outcome])[-3:]
         reason=progress_outcome(self.cycle_history)
         self.event('cycle_receipt',stage='completed',plan_id=cycle['plan_id'],state=measured,
-                   seconds=now-cycle['started'],outcome=outcome,measured_samples=cycle.get('samples',[]))
+                   seconds=now-cycle['started'],outcome=outcome,endpoint_error=response,
+                   settled_seconds=cycle['stopped']-cycle['settled_since'],
+                   measured_samples=cycle.get('samples',[]))
         self.diagnostic('cycle_completed',cycle_id=cycle['id'],plan_id=cycle['plan_id'],outcome=outcome)
         self.cycle=None
         if reason:
@@ -909,6 +930,7 @@ class TaskExecutor:
         self.run['observation_after']=now
         if self.run['execution_intent']=='one_chunk':
             run_id=self.run['id'];receipts=list(self.deliveries)
+            self.completed_runs.append((c.state.generation,run_id))
             self.cancel();c.remote_authority.revoke()
             c.state=replace(c.state,last_authority=0,reason='Cycle complete; holding')
             self.deliveries.extend(receipts)
@@ -1013,6 +1035,22 @@ class TaskExecutor:
         if np.max(np.abs(c.backend.grippers-q[GRIP_SLOTS]))>.03:
             c.stop("Task gripper tracking error exceeds native tolerance");return
         c.target=arm_target;c.backend.gripper_target=q[GRIP_SLOTS]
+        if self.sequential() and not self.braking and not self.run['returning']:
+            cycle=self.cycle
+            if cycle is None:
+                c.stop('Sequential execution lost its bound cycle; hold retained');return
+            if elapsed>=cycle['settling_at']:
+                if 'settling_started' not in cycle:
+                    cycle['settling_started']=now
+                    self.event('cycle_receipt',stage='verifying',plan_id=plan['id'])
+                response=endpoint_response(c.backend.model,native(np.asarray(c.state.measured),c.backend.grippers),
+                                           cycle['target'],height_floor(self.run))
+                cycle['endpoint_error']=response
+                if response['settled']:
+                    if cycle['settled_since'] is None:cycle['settled_since']=now
+                else:cycle['settled_since']=None
+                cycle['settled']=(cycle['settled_since'] is not None
+                                  and now-cycle['settled_since']>=SETTLED_SECONDS)
         if elapsed>=plan["duration"]:
             run_id=self.run["id"];returning=self.run["returning"];mode=self.run["mode"]
             stopped=self.braking;reason=self.run.get("stop_reason","")
@@ -1020,10 +1058,21 @@ class TaskExecutor:
             if np.max(np.abs(c.backend.grippers-q[GRIP_SLOTS]))>.03:
                 c.stop("Task gripper tracking failed");return
             if self.sequential() and not stopped and not returning:
-                c.target=np.asarray(c.state.measured).copy();c.backend.gripper_target=c.backend.grippers.copy()
-                c.state=replace(c.state,phase='holding',plan=None,reason='Verifying measured response')
+                # Retain the independently validated endpoint, including jaws.
+                # Settling already ran inside the trajectory's stationary tail,
+                # with the normal moving-phase watchdog/tracking/height guards.
+                c.state=replace(c.state,phase='holding',plan=None,reason='Verifying settled endpoint')
+                if not self.cycle['settled']:
+                    response=self.cycle.get('endpoint_error',{})
+                    reason=('Cycle endpoint did not settle inside the four-second budget: '
+                            f'{endpoint_failure_summary(response)}; hold retained')
+                    self.diagnostic('endpoint_settling_failed',plan_id=plan['id'],**response)
+                    self.event('cycle_receipt',stage='rejected',plan_id=plan['id'],reason=reason,
+                               endpoint_error=response,state=native(np.asarray(c.state.measured),c.backend.grippers).tolist(),
+                               measured_samples=self.cycle.get('samples',[]))
+                    self.pause(reason,failed=True)
+                    return
                 self.cycle['stopped']=now
-                self.event('cycle_receipt',stage='verifying',plan_id=plan['id'])
                 return
             if self.run.get('execution_intent')=='one_chunk' and not stopped and not returning:
                 self.cancel();c.remote_authority.revoke()

@@ -328,6 +328,8 @@ class ArmController:
         from preparation import Preparation
         self.preparation = Preparation(self)
         self.target = None     # latest target only, never a network trajectory queue
+        self.command_faulted = False
+        self.command_gate = asyncio.Lock()
         self.last_tick = clock()
         self.planner_warmup = None
         self.desktop_profile = None
@@ -362,6 +364,7 @@ class ArmController:
         if self.state.generation is not None:
             raise ValueError("Another controller owns the arms")
         self.closed = False
+        self.command_faulted = False
         from preparation import Preparation
         self.preparation = Preparation(self)
         self.policy_initialized = False
@@ -408,7 +411,7 @@ class ArmController:
         self.remote_authority.revoke()
         self.preparation.interrupt(reason)
         task_run = (self.tasks.run or {}).get("id")
-        continuous_diagnostics = self.tasks.continuous()
+        task_diagnostics = self.tasks.continuous() or self.tasks.sequential()
         self.tasks.diagnostic("stop",reason=reason)
         self.tasks.cancel()
         state = self.state
@@ -433,7 +436,7 @@ class ArmController:
         self.state = replace(state, epoch=state.epoch+1, phase=phase, plan=None,
                              last_authority=0, reason=reason)
         if task_run is not None:
-            self.policy_delivery = dict(kind="task_failed",run_id=task_run,reason=reason,**(dict(diagnostics=list(self.tasks.trace)[-24:]) if continuous_diagnostics else {}))
+            self.policy_delivery = dict(kind="task_failed",run_id=task_run,reason=reason,**(dict(diagnostics=list(self.tasks.trace)[-24:]) if task_diagnostics else {}))
         elif pose_plan is not None:
             # Preserve the triggering targets before Stop replaces them with hold.
             # A diagnostic receipt grants no authority and survives operator-token revocation.
@@ -629,7 +632,7 @@ class ArmController:
         if self.backend.enabled and getattr(self.backend, "gravity_hold", False):
             await self.backend.contact_hold()
             return
-        if self.backend.enabled and self.target is not None:
+        if self.backend.enabled and self.target is not None and not self.command_faulted:
             if self.state.phase == "moving":
                 self.backend.model.validate(self.target)
                 try:
@@ -664,7 +667,21 @@ class ArmController:
                         feedback_age_ms=feedback_age_ms)
             else:
                 self.backend.model.validate_measured(self.target)
-            await self.backend.command(self.target)
+            generation, epoch = self.state.generation, self.state.epoch
+            target = np.asarray(self.target).copy()
+            async with self.command_gate:
+                if (self.command_faulted or self.closed or self.state.generation != generation
+                        or self.state.epoch != epoch or self.target is None
+                        or not np.array_equal(self.target, target)):
+                    return
+                try:
+                    await self.backend.command(target)
+                except Exception as error:
+                    self.command_faulted = True
+                    if self.state.fault is None:
+                        self.state = replace(self.state, fault=str(error))
+                        self.stop("Arm command failed; inspect SDK status")
+                    return
         self.operator.publish()
         self.preparation.publish()
         self.interlock.publish_snapshot('.navigation', {
@@ -703,6 +720,7 @@ class ArmController:
         sequence = message.get("sequence", 0)
         error = None
         valid_session = False
+        accepted_session = False
         try:
             if message.get("version") != 1 or type(message.get("version")) is not int:
                 raise ValueError("Unsupported protocol")
@@ -711,6 +729,7 @@ class ArmController:
             if type(sequence) is not int or sequence <= self.state.sequence:
                 raise ValueError("Stale or invalid sequence")
             self.state = replace(self.state, sequence=sequence)
+            accepted_session = True
             # Expire before a delayed pulse can renew authority. A control-loop
             # failure still takes the normal Stop path, including for old pulses.
             await self.tick()
@@ -894,7 +913,9 @@ class ArmController:
                 raise ValueError("Unsupported command")
         except Exception as failure:
             error = str(failure)
-            if message.get("kind") in ("task_visualize_observe", "task_visualize_predict", "task_visualize_cancel"):
+            if not accepted_session:
+                pass
+            elif message.get("kind") in ("task_visualize_observe", "task_visualize_predict", "task_visualize_cancel"):
                 self.tasks.cancel_visualization()
                 self.policy_delivery=dict(kind="task_visualization_failed",request_id=message.get("request_id"),reason=error)
             elif message.get("kind")=="task_predict" and self.tasks.run is not None and self.state.phase=="moving":
@@ -905,17 +926,27 @@ class ArmController:
                 # in-flight heartbeat arrives. Preserve its failure delivery and
                 # epoch instead of replacing the cause with another Stop. An old
                 # run's heartbeat must not cancel a newly authorized run either.
-                if self.policy_delivery is None:
+                if (self.state.generation,message.get('run_id')) in self.tasks.completed_runs:
+                    # Completion intentionally revokes the one-chunk run before
+                    # its queued receipts reach the desktop. A pulse already in
+                    # flight is a terminal no-op; it must not outrank those
+                    # receipts with a false task_failed or restore authority.
+                    error=None
+                elif self.policy_delivery is None and not self.tasks.deliveries:
                     reason=("Task stopped: "+self.state.reason if self.tasks.run is None
                             and error=="Expired task authority" else error)
                     self.policy_delivery=dict(kind="task_failed",run_id=message.get("run_id"),reason=reason)
             else:
                 failed_token=message.get('token') if message.get('kind')=='task_operator_prepare' else self.operator.token
-                self.stop(f"Command rejected: {error}")
+                if self.state.fault is None:
+                    self.stop(f"Command rejected: {error}")
                 if str(message.get('kind','')).startswith('task_operator_'):
                     self.policy_delivery=dict(kind='task_operator',version=1,token=failed_token,stage='failed',reason=error,request_id=message.get('request_id'))
                 elif message.get('kind') in ('task_begin','task_return','task_observe','task_predict'):
                     self.policy_delivery=dict(kind='task_failed',run_id=message.get('run_id'),reason=error)
+        if not accepted_session:
+            return {"version": 1, "kind": "ack", "sequence": sequence, "ok": False,
+                    "error": error, "status": self.status(), "policy": None}
         payload = self.policy_delivery
         self.policy_delivery = None
         if payload is None:
@@ -1001,7 +1032,8 @@ class ArmController:
             self.planner_warmup.cancel()
             await asyncio.gather(self.planner_warmup, return_exceptions=True)
         await self.planning_session.close()
-        await self.backend.close()
+        async with self.command_gate:
+            await self.backend.close()
         self.interlock.leave()  # only after SDK confirms bus/core teardown
         self.target = None
         self.state = State(epoch=self.state.epoch+1, reason="Disconnected; torque preserved")
@@ -1076,8 +1108,9 @@ async def serve(backend, interlock, port, token, stopped):
             try:
                 await controller.tick()
             except Exception as error:
-                controller.state = replace(controller.state, fault=str(error))
-                controller.stop("Arm control fault; inspect SDK status")
+                if controller.state.fault is None:
+                    controller.state = replace(controller.state, fault=str(error))
+                    controller.stop("Arm control fault; inspect SDK status")
             await asyncio.sleep(1/RATE)
 
     async def reader():
@@ -1085,8 +1118,9 @@ async def serve(backend, interlock, port, token, stopped):
             try:
                 await controller.read_state()
             except Exception as error:
-                controller.state = replace(controller.state, fault=str(error))
-                controller.stop("Arm telemetry unavailable")
+                if controller.state.fault is None:
+                    controller.state = replace(controller.state, fault=str(error))
+                    controller.stop("Arm telemetry unavailable")
             await asyncio.sleep(.04)
 
     async with websocket_server(peer, "127.0.0.1", port, max_size=MAX_TASK_UPLOAD, max_queue=1,

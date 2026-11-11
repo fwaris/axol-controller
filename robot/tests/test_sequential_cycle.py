@@ -3,9 +3,10 @@ import copy
 import asyncio
 import math
 import unittest
+from unittest.mock import patch
 import numpy as np
 import test_continuous_executor as fixtures
-from sequential_cycle import strategy, ordered_rows, progress_outcome, validate_bounds
+from sequential_cycle import strategy, ordered_rows, progress_outcome, validate_bounds, endpoint_hold, endpoint_response, endpoint_failure_summary
 from native_actions import native
 
 
@@ -24,6 +25,11 @@ class ProgressTests(unittest.TestCase):
             delta=np.zeros(14);delta[slot]=2.
             self.assertIsNone(progress_outcome([self.outcome(delta,delta)]*3))
 
+    def test_feedback_jitter_cannot_credit_negligible_planned_moves(self):
+        history=[self.outcome([.2,.4],noise) for noise in ([1.2,-.7],[-.8,1.3],[.9,.6])]
+        self.assertIsNone(progress_outcome(history[:2]))
+        self.assertIn('three negligible planned moves',progress_outcome(history))
+
     def test_reversing_without_net_progress_holds(self):
         history=[self.outcome([d], [d]) for d in (3.,-6.,3.)]
         self.assertEqual('Repeated reversing predictions',progress_outcome(history))
@@ -35,6 +41,50 @@ class ProgressTests(unittest.TestCase):
         rows=ordered_rows(start,[a,b])
         np.testing.assert_array_equal(rows[:,7],[.8,.1,.1,.9])
         np.testing.assert_array_equal(rows[:,0],[.1,.1,.2,.2])
+
+    def test_joint_tolerance_keeps_tool_jaw_and_clearance_criteria_independent(self):
+        class Model:
+            def transforms(self, _): return None
+        errors=dict(maximum_joint_change_deg=.4, displacement_mm=[1.,0.],
+                    rotation_deg=[.4,0.], jaw_change=[0.,0.])
+        state=np.zeros(16)
+        with patch('sequential_cycle.describe', return_value=errors), \
+             patch('tip_height.lows', return_value=[('finger',.586)]):
+            self.assertTrue(endpoint_response(Model(),state,state,.57)['settled'])
+            for key,value in [('maximum_joint_change_deg',.51),
+                              ('displacement_mm',[2.01,0.]),
+                              ('rotation_deg',[.61,0.]),
+                              ('jaw_change',[.011,0.])]:
+                with self.subTest(key=key), patch.dict(errors,{key:value}):
+                    self.assertFalse(endpoint_response(Model(),state,state,.57)['settled'])
+        with patch('sequential_cycle.describe', return_value=errors), \
+             patch('tip_height.lows', return_value=[('finger',.584)]):
+            self.assertFalse(endpoint_response(Model(),state,state,.57)['settled'])
+
+    def test_orientation_completion_boundary_and_precise_rejection_reasons(self):
+        class Model:
+            def transforms(self, _): return None
+        errors=dict(maximum_joint_change_deg=.4, displacement_mm=[1.,0.],
+                    rotation_deg=[.528,0.], jaw_change=[0.,0.])
+        state=np.zeros(16)
+        with patch('sequential_cycle.describe', return_value=errors), \
+             patch('tip_height.lows', return_value=[('finger',.586)]):
+            response=endpoint_response(Model(),state,state,.57)
+            self.assertTrue(response['settled'])
+            with patch.dict(errors,{'rotation_deg':[.601,0.], 'displacement_mm':[2.1,0.]}):
+                response=endpoint_response(Model(),state,state,.57)
+                self.assertFalse(response['settled'])
+                reason=endpoint_failure_summary(response)
+                self.assertIn('hand orientation error 0.601 deg (maximum 0.600 deg)',reason)
+                self.assertIn('hand position error 2.100 mm (maximum 2.000 mm)',reason)
+                self.assertNotIn('joint error',reason)
+        self.assertIn('0.20 seconds',endpoint_failure_summary(dict(
+            joint_error_deg=.4,position_error_mm=1.,orientation_error_deg=.55,
+            jaw_error=0.,surface_clearance_m=.006)))
+        self.assertEqual('endpoint feedback unavailable',endpoint_failure_summary({}))
+        self.assertIn('height clearance reserve 4.0 mm (minimum 5.0 mm)',
+            endpoint_failure_summary(dict(joint_error_deg=.4,position_error_mm=1.,
+                orientation_error_deg=.55,jaw_error=0.,surface_clearance_m=.004)))
 
     def test_unknown_or_mixed_strategy_rejected(self):
         for value in ({'execution_strategy':'unknown'}, {'execution_strategy':'observe_move_hold_v1','continuity_version':1}):
@@ -92,6 +142,48 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2,len(self.c.tasks.cycle_history))
         self.assertFalse(any(t['kind']=='handoff' for t in self.c.tasks.trace))
 
+    async def test_late_pulse_drains_completed_one_chunk_without_false_failure(self):
+        run=await self.begin(desktop=True,cartesian=True,continuous=False,sequential=True)
+        await self.cycle(run)
+        self.assertIsNone(self.c.tasks.run)
+        epoch=self.c.state.epoch
+        delivered=[]
+        for _ in range(5):
+            reply=await self.send('task_pulse',run_id=run)
+            self.assertTrue(reply['ok'],reply)
+            if reply.get('policy') is not None:delivered.append(reply['policy'])
+            self.assertEqual(epoch,self.c.state.epoch)
+            self.assertEqual('holding',self.c.state.phase)
+            self.assertEqual(0,self.c.state.last_authority)
+        self.assertIn('completed',[r.get('stage') for r in delivered])
+        self.assertIn('task_chunk_complete',[r['kind'] for r in delivered])
+        self.assertNotIn('task_failed',[r['kind'] for r in delivered])
+
+    async def test_unfinished_revoked_run_still_reports_the_real_stop(self):
+        run=await self.begin(desktop=True,cartesian=True,continuous=False,sequential=True)
+        self.c.tasks.diagnostic('authority_packet',outcome='expired',ui_age_ms=12.,receive_gap_ms=750.)
+        self.c.stop('Tracking fault retained')
+        reply=await self.send('task_pulse',run_id=run)
+        self.assertFalse(reply['ok'])
+        self.assertEqual('task_failed',reply['policy']['kind'])
+        self.assertIn('Tracking fault retained',reply['policy']['reason'])
+        packet=next(item for item in reply['policy']['diagnostics'] if item['kind']=='authority_packet')
+        self.assertEqual(12.,packet['ui_age_ms'])
+        self.assertEqual(750.,packet['receive_gap_ms'])
+
+    async def test_completed_run_pulse_cannot_renew_or_cancel_a_new_run(self):
+        completed=await self.begin(desktop=True,cartesian=True,continuous=False,sequential=True)
+        await self.cycle(completed)
+        active=await self.begin(desktop=True,cartesian=True,sequential=True)
+        authority=self.c.state.last_authority
+        epoch=self.c.state.epoch
+        reply=await self.send('task_pulse',run_id=completed)
+        self.assertTrue(reply['ok'],reply)
+        self.assertEqual(active,self.c.tasks.run['id'])
+        self.assertEqual(authority,self.c.state.last_authority)
+        self.assertEqual(epoch,self.c.state.epoch)
+        self.assertNotEqual('task_failed',(reply.get('policy') or {}).get('kind'))
+
     async def test_stale_upload_never_starts_and_cancel_clears_cycle_authority(self):
         run=await self.begin(desktop=True,cartesian=True,sequential=True)
         obs=await self.capture(run)
@@ -142,7 +234,8 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         no_change=dict(commanded=dict(features=[0.]*14),achieved=dict(features=[0.]*14))
         self.c.tasks.cycle_history=[no_change,no_change]
         self.c.tasks.cycle=dict(id=self.c.tasks.observation['id'],plan_id='no-op',
-            before=initial,target=initial,started=self.now-1,stopped=self.now-.3)
+            before=initial,target=initial,started=self.now-1,stopped=self.now-.3,
+            settled=True,settled_since=self.now-.6)
         self.c.tasks.verify_cycle(self.now)
         receipts=list(self.c.tasks.deliveries)
         self.assertEqual('completed',receipts[-2]['stage'])
@@ -150,6 +243,192 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('No feasible movement',receipts[-1]['reason'])
         self.assertIsNone(self.c.tasks.run)
         self.assertEqual(0,self.c.state.last_authority)
+
+    async def planned_cycle(self,continuous=True):
+        run=await self.begin(desktop=True,cartesian=True,continuous=continuous,sequential=True)
+        obs=await self.capture(run)
+        self.assertTrue((await self.submit_desktop(run,obs,cartesian=True))['ok'])
+        await self.c.operation
+        self.assertEqual('moving',self.c.state.phase,self.c.state.reason)
+        return run,self.c.state.plan
+
+    async def settling_cycle(self):
+        run,plan=await self.planned_cycle()
+        await self.ticks(round(endpoint_hold(plan)*120)+2)
+        self.assertEqual('moving',self.c.state.phase,self.c.state.reason)
+        self.assertIn('settling_started',self.c.tasks.cycle)
+        self.assertFalse(any(r.get('stage')=='completed' for r in self.c.tasks.deliveries))
+        with self.assertRaisesRegex(ValueError,'settle|hold|movement|stopped|cycle'):
+            await self.c.tasks.handle(dict(kind='task_observe',run_id=run))
+        return run,plan
+
+    async def test_lagging_servo_retains_validated_endpoint_across_three_cycles(self):
+        async def lagging(target):
+            self.backend.q+=.05*(target-self.backend.q)
+            self.backend.grippers+=.05*(self.backend.gripper_target-self.backend.grippers)
+        self.backend.command=lagging
+        run=await self.begin(desktop=True,cartesian=True,sequential=True)
+        for _ in range(3):
+            observed=await self.capture(run)
+            reply=await self.submit_desktop(run,observed,cartesian=True)
+            self.assertTrue(reply['ok'],reply)
+            await self.c.operation
+            plan=self.c.state.plan
+            endpoint=np.asarray(plan['native_target'])
+            await self.ticks(math.ceil(plan['duration']*120)+1)
+            self.assertEqual('holding',self.c.state.phase,self.c.state.reason)
+            np.testing.assert_array_equal(self.c.target,endpoint[np.r_[0:7,8:15]])
+            np.testing.assert_array_equal(self.backend.gripper_target,endpoint[[7,15]])
+            self.c.tasks.feedback()
+            receipts=[r for r in self.c.tasks.deliveries if r.get('stage')=='completed']
+            self.assertEqual(1,len(receipts))
+            self.assertTrue(receipts[0]['endpoint_error']['settled'])
+            self.assertGreaterEqual(receipts[0]['settled_seconds'],.20)
+            self.assertLessEqual(receipts[0]['seconds'],4.+1/120+1e-8)
+            self.c.tasks.deliveries.clear()
+            # The next camera exposure must follow the acknowledged hold.
+            await self.ticks(1)
+
+    async def test_small_persistent_joint_offset_completes_without_extending_motion(self):
+        run,plan=await self.planned_cycle(continuous=False)
+        endpoint=np.asarray(plan['native_target'])
+        async def compliant(target):
+            self.backend.q=np.asarray(target).copy()
+            self.backend.q[6]-=math.radians(.4)
+            self.backend.grippers=self.backend.gripper_target.copy()
+        self.backend.command=compliant
+        await self.ticks(math.ceil(plan['duration']*120)+1)
+        self.assertEqual('holding',self.c.state.phase,self.c.state.reason)
+        self.c.tasks.feedback()
+        completed=next(r for r in self.c.tasks.deliveries if r.get('stage')=='completed')
+        self.assertGreater(completed['endpoint_error']['joint_error_deg'],.25)
+        self.assertLessEqual(completed['endpoint_error']['joint_error_deg'],.5)
+        self.assertLessEqual(completed['endpoint_error']['position_error_mm'],2.)
+        self.assertLessEqual(completed['endpoint_error']['orientation_error_deg'],.5)
+        self.assertLessEqual(completed['seconds'],4.+1/120+1e-8)
+        np.testing.assert_array_equal(self.c.target,endpoint[np.r_[0:7,8:15]])
+        self.assertIsNone(self.c.tasks.run)
+        self.assertEqual(0,self.c.state.last_authority)
+
+    async def test_stuck_servo_stops_at_budget_without_another_prediction(self):
+        run,plan=await self.planned_cycle()
+        self.backend.q=np.asarray(plan['native_target'])[np.r_[0:7,8:15]].copy()
+        self.backend.q[6]-=math.radians(.7)
+        self.backend.commanded_target = lambda: np.arange(14, dtype=float) / 100
+        async def stuck(target):pass
+        self.backend.command=stuck
+        for _ in range(math.ceil(plan['duration']*120)):
+            await self.ticks(1)
+            self.c.tasks.feedback()
+        self.assertEqual('holding',self.c.state.phase)
+        self.assertIsNone(self.c.tasks.run)
+        self.assertEqual(0,self.c.state.last_authority)
+        self.assertIn('did not settle inside the four-second budget',self.c.state.reason)
+        rejected = next(r for r in self.c.tasks.deliveries if r.get('stage')=='rejected')
+        samples = rejected['measured_samples']
+        self.assertGreater(len(samples), 2)
+        self.assertLessEqual(len(samples), 64)
+        self.assertTrue(all(len(sample['state']) == 16 and len(sample['target']) == 16 for sample in samples))
+        self.assertTrue(all(sample['sdk_target'] == (np.arange(14, dtype=float) / 100).tolist() for sample in samples))
+        self.assertTrue(all(0 <= sample['elapsed'] - sample['feedback_elapsed'] <= .1 for sample in samples))
+        self.assertFalse(any(r.get('stage')=='completed' for r in self.c.tasks.deliveries))
+        received = []
+        for _ in range(len(self.c.tasks.deliveries)):
+            response = await self.send('task_pulse', run_id=run)
+            if response.get('policy'):
+                received.append(response['policy'])
+        stages = [event.get('stage') for event in received]
+        self.assertIn('rejected', stages)
+        failure = next(event for event in received if event['kind'] == 'task_failed')
+        self.assertIn('did not settle', failure['reason'])
+        self.assertLess(stages.index('rejected'), received.index(failure))
+        held=self.c.target.copy()
+        await self.ticks(120)
+        np.testing.assert_array_equal(held,self.c.target)
+
+    async def test_post_hold_verification_identifies_orientation_failure(self):
+        run=await self.begin(desktop=True,cartesian=True,continuous=False,sequential=True)
+        await self.capture(run)
+        current=native(np.asarray(self.c.state.measured),self.backend.grippers).tolist()
+        self.c.tasks.cycle=dict(id=self.c.tasks.observation['id'],plan_id='verify-test',
+            before=current,target=current,started=self.now-1,stopped=self.now-.1,
+            settled=True,settled_since=self.now-.4)
+        self.c.state=fixtures.replace(self.c.state,phase='holding')
+        bad=dict(settled=False,joint_error_deg=.3,position_error_mm=1.,
+                 orientation_error_deg=.601,jaw_error=0.,surface_clearance_m=.009)
+        with patch('task_executor.endpoint_response',return_value=bad):
+            self.c.tasks.verify_cycle(self.now)
+        self.assertEqual('holding',self.c.state.phase)
+        self.assertIsNone(self.c.tasks.run)
+        failure=self.c.policy_delivery
+        self.assertEqual('task_failed',failure['kind'])
+        self.assertIn('hand orientation error 0.601 deg (maximum 0.600 deg)',failure['reason'])
+
+    async def test_orientation_failure_reports_the_actual_limit_and_holds(self):
+        _,plan=await self.planned_cycle(continuous=False)
+        measured=dict(settled=False,joint_error_deg=.459,position_error_mm=1.19,
+                      orientation_error_deg=.601,jaw_error=0.,surface_clearance_m=.009)
+        with patch('task_executor.endpoint_response',return_value=measured):
+            await self.ticks(math.ceil(plan['duration']*120))
+        self.assertEqual('holding',self.c.state.phase)
+        self.assertIsNone(self.c.tasks.run)
+        self.assertEqual(0,self.c.state.last_authority)
+        self.assertIn('hand orientation error 0.601 deg (maximum 0.600 deg)',self.c.state.reason)
+        self.assertNotIn('joint error',self.c.state.reason)
+        rejected=next(r for r in self.c.tasks.deliveries if r.get('stage')=='rejected')
+        self.assertIn('hand orientation error',rejected['reason'])
+        self.assertEqual(.601,rejected['endpoint_error']['orientation_error_deg'])
+
+    async def test_stationary_tail_tampering_and_missing_contract_are_rejected(self):
+        _,plan=await self.planned_cycle()
+        for change in ('missing','timing','position','velocity','acceleration'):
+            bad=copy.deepcopy(plan)
+            if change=='missing':bad.pop('endpoint_hold')
+            elif change=='timing':bad['endpoint_hold']['seconds']=1.
+            else:
+                key={'position':'path16','velocity':'velocity16','acceleration':'acceleration16'}[change]
+                bad[key][-2][0]+=.00001
+            with self.subTest(change=change),self.assertRaises(ValueError):validate_bounds(self.backend.model,bad)
+
+    async def test_settling_still_enforces_local_feedback_freshness(self):
+        await self.settling_cycle()
+        self.c.state=fixtures.replace(self.c.state,seen=self.now-.101)
+        await self.c.tick()
+        self.assertIn('100 ms',self.c.state.reason)
+        self.assertIsNone(self.c.tasks.run)
+
+    async def test_settling_still_enforces_local_watchdog(self):
+        await self.settling_cycle()
+        self.now+=.051
+        await self.c.tick()
+        self.assertIn('50 ms',self.c.state.reason)
+        self.assertIsNone(self.c.tasks.run)
+
+    async def test_settling_still_enforces_independent_500ms_authority(self):
+        from arm_authority import Lease
+        await self.settling_cycle()
+        self.c.remote_authority.required=True
+        self.c.remote_authority.connected=True
+        self.c.remote_authority.lease=Lease(str(fixtures.uuid.uuid4()),self.c.state.epoch,self.now)
+        await self.c.tick()
+        self.assertIn('500 ms',self.c.state.reason)
+        self.assertIsNone(self.c.tasks.run)
+
+    async def test_settling_still_enforces_two_degree_tracking(self):
+        await self.settling_cycle()
+        self.backend.q[6]+=math.radians(2.1)
+        await self.c.read_state()
+        await self.c.tick()
+        self.assertIn('tracking error exceeds two degrees',self.c.state.reason)
+        self.assertIsNone(self.c.tasks.run)
+
+    async def test_old_desktop_cannot_start_unbounded_settling(self):
+        await self.prepare('arms',True)
+        reply=await self.send('task_begin',run_id=str(fixtures.uuid.uuid4()),source_epoch=self.c.state.epoch,
+            execution_strategy='observe_move_hold_v1',execution_intent='one_chunk',desktop_plan_version=1)
+        self.assertFalse(reply['ok'])
+        self.assertIn('endpoint hold support',reply['error'])
+        self.assertIsNone(self.c.tasks.run)
 
 
 if __name__=='__main__': unittest.main()

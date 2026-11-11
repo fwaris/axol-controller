@@ -22,7 +22,7 @@ module PoseHeightPreferenceTests =
           -1.32150209
           1.047842622 ]
 
-    let private request (model: MotionModel) =
+    let private requestAt (start: float list) (model: MotionModel) =
         Fixture.json
             {| start = start
                action =
@@ -38,6 +38,8 @@ module PoseHeightPreferenceTests =
                     {| carry_policy = "forward_fold_v1"
                        default_pose_policy = DefaultPose.policy
                        location = "unmodeled_scene" |} |} |}
+
+    let private request model = requestAt start model
 
     let private run (model: MotionModel) token =
         MotionPlanning.plan
@@ -91,3 +93,38 @@ module PoseHeightPreferenceTests =
         Assert.ThrowsAny<OperationCanceledException>(fun () ->
             run (RaisedReadyTests.calibrated ()) cancel.Token |> ignore)
         |> ignore
+
+    [<Fact>]
+    let heightPreferredOverrideRetainsContactGuardAtClearStart () =
+        let model = RaisedReadyTests.calibrated ()
+
+        let measured =
+            [ -0.5290465355
+              -0.9285302758
+              -0.7089142799
+              2.570249319
+              -0.1118206978
+              0.8564833999
+              -0.1376419067
+              0.4857121706
+              0.8456963897
+              0.7126822472
+              -2.581753969
+              0.1642918587
+              -0.8271098137
+              0.1921929121 ]
+
+        let plan =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                (requestAt measured model)
+                (Fixture.element {| default_contact_threshold = 6. |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        Assert.Equal(0.570, plan.GetProperty("preferred_scene_height").GetDouble())
+        Assert.False(plan.TryGetProperty("pose_retraction") |> fst)
+        Assert.Equal(PoseSceneOverride.policy, plan.GetProperty("pose_scene_override_policy").GetString())
+        Assert.Equal(6., plan.GetProperty("rest_contact_threshold").GetDouble())

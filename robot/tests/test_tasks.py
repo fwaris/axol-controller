@@ -211,6 +211,22 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("Chunk complete; holding",self.controller.state.reason)
         self.assertEqual(epoch,self.controller.state.epoch)
 
+    async def test_old_generation_heartbeat_does_not_cancel_active_task(self):
+        await self.begin()
+        active_run = self.controller.tasks.run['id']
+        active_epoch = self.controller.state.epoch
+        self.controller.policy_delivery = dict(kind='task_motion_diagnostics', reason='preserve')
+
+        result = await self.controller.handle(dict(
+            version=1, generation='old-generation', sequence=999,
+            epoch=active_epoch, kind='task_pulse', run_id=active_run))
+
+        self.assertFalse(result['ok'])
+        self.assertEqual(active_run, self.controller.tasks.run['id'])
+        self.assertEqual(active_epoch, self.controller.state.epoch)
+        self.assertEqual(dict(kind='task_motion_diagnostics', reason='preserve'),
+                         self.controller.policy_delivery)
+
     async def test_old_heartbeat_does_not_mask_a_local_control_loop_failure(self):
         await self.begin()
         old=self.run

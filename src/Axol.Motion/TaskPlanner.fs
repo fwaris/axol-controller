@@ -263,7 +263,16 @@ module TaskPlanner =
                 |> Option.defaultWith (fun () -> MotionJson.numbers 16 (action.GetProperty "state"))
 
             let repaired =
-                TaskSurfaceRetarget.repairWithReserveEntry (reserveEntry model action anchor) model anchor rows token
+                let repair =
+                    if
+                        (MotionJson.optional "execution_strategy" action |> Option.map MotionJson.text) = Some
+                            "observe_move_hold_v1"
+                    then
+                        TaskSurfaceRetarget.repairShortCycle
+                    else
+                        TaskSurfaceRetarget.repairWithReserveEntry
+
+                repair (reserveEntry model action anchor) model anchor rows token
 
             repaired.Rows,
             [ "surface_repair",
@@ -885,6 +894,12 @@ module TaskPlanner =
 
         let baseDurations = TaskTrajectory.segmentDurations tipDistance rows
 
+        let settlingSeconds =
+            if sequential then
+                TaskTrajectory.EndpointHoldSeconds
+            else
+                0.
+
         let rec build attempt scale blend limit =
             token.ThrowIfCancellationRequested()
 
@@ -894,10 +909,13 @@ module TaskPlanner =
             let spans = baseDurations |> List.map (fun value -> value * scale)
             let reference = TaskTrajectory.reference rows spans
 
-            let duration =
-                floor (min limit (max 2. (reference.Duration - offset + 1.)) * 120.) / 120.
+            let motionDuration =
+                floor (min (limit - settlingSeconds) (max 2. (reference.Duration - offset + 1.)) * 120.)
+                / 120.
 
-            if duration < 2. || (initial.IsSome && blend + 1. >= duration) then
+            let duration = motionDuration + settlingSeconds
+
+            if motionDuration < 2. || (initial.IsSome && blend + 1. >= motionDuration) then
                 invalidOp "Insufficient fresh validated horizon for a smooth handoff"
 
             let join: TaskTrajectory.Join option =
@@ -907,7 +925,13 @@ module TaskPlanner =
                       Offset = offset
                       Blend = blend })
 
-            let samples = TaskTrajectory.sample reference join duration token
+            let samples =
+                TaskTrajectory.sample reference join motionDuration token
+                |> fun path ->
+                    if sequential then
+                        TaskTrajectory.appendEndpointHold path
+                    else
+                        path
 
             try
                 checkDynamics samples
@@ -933,7 +957,15 @@ module TaskPlanner =
         let initialBlend = if initial.IsSome then 1. else 0.
 
         let rec safeBuild limit rejected =
-            let samples, duration, spans, blend = build 0 1. initialBlend limit
+            // A stopped short cycle executes only the opening of a possibly
+            // distant IK posture transition. Timing that entire transition first
+            // repeatedly samples its near-zero quintic acceleration phase and
+            // can reduce a useful prediction to submillimetre movement. Search
+            // the prefix clock itself; build still checks the unchanged reserved
+            // dynamics, tip speed, ten-millimetre travel and complete stop before
+            // safeBuild checks the complete swept geometry.
+            let initialScale = if sequential then 0.125 else 1.
+            let samples, duration, spans, blend = build 0 initialScale initialBlend limit
 
             match geometryResult entry (pathReserve action) model (samples |> List.map _.Position) table token with
             | Ok() -> samples, duration, spans, blend, rejected
@@ -1038,7 +1070,12 @@ module TaskPlanner =
                 "observation_budget", MotionResult.raw budget
                 "description", MotionResult.value "Continuous validated prefix with smooth handoff" ]
             @ (if sequential then
-                   [ "execution_strategy", MotionResult.value "observe_move_hold_v1" ]
+                   [ "execution_strategy", MotionResult.value "observe_move_hold_v1"
+                     "endpoint_hold",
+                     MotionResult.value
+                         {| version = 1
+                            seconds = settlingSeconds
+                            motion_seconds = duration - settlingSeconds |} ]
                else
                    [ "continuity_version", MotionResult.value 1 ])
             @ (rejected

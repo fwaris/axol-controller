@@ -83,6 +83,26 @@ class PoseSceneOverrideTests(unittest.TestCase):
             for marker in (None,'set_pose_scene_override_v1'):
                 with self.assertRaises(ValueError):scene_default_pose_target(action['kind'],model,dict(action,pose_scene_override_policy=marker))
 
+    def test_override_from_clear_reported_pose_includes_contact_guard(self):
+        import tempfile
+        from test_raised_ready import sdk_fixture, plan_sdk
+        from preparation_geometry import DEFAULT_POSE_POLICY
+        measured = [-.5290465355, -.9285302758, -.7089142799, 2.570249319,
+                    -.1118206978, .8564833999, -.1376419067, .4857121706,
+                    .8456963897, .7126822472, -2.581753969, .1642918587,
+                    -.8271098137, .1921929121]
+        with tempfile.TemporaryDirectory() as folder:
+            model, bundle = sdk_fixture(folder)
+            action = dict(kind='preparation_default_table_splayed', model_id=model.id,
+                          operator_direct=True, table_ready_goal_height=.570,
+                          pose_scene_override_policy=POLICY,
+                          default_pose_policy=DEFAULT_POSE_POLICY,
+                          preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY,
+                                                   location='unmodeled_scene'))
+            route = plan_sdk(model, bundle, dict(start=measured, action=action))
+            self.assertEqual(.570, route['preferred_scene_height'])
+            self.assertEqual(6., route['rest_contact_threshold'])
+            self.assertEqual(POLICY, route['pose_scene_override_policy'])
     def test_override_prefers_height_clear_lift_first_route_from_reported_hold(self):
         import tempfile
         from test_raised_ready import sdk_fixture, plan_sdk

@@ -26,6 +26,76 @@ module ReserveEntryTests =
     let private replay = lazy (execute (request ()) CancellationToken.None)
 
     [<Fact>]
+    let ``Recorded long first approach uses short cycle capacity instead of restarting below a millimetre`` () =
+        let input =
+            JsonNode.Parse(
+                File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "short-cycle-progress-request.json"))
+            )
+            |> nonNull
+
+        let model = RaisedReadyTests.calibrated ()
+        let plan = execute input CancellationToken.None
+        let rows = Fixture.rows "path" plan
+        let tips = rows |> List.map (MotionGeometry.tips model)
+
+        let travel =
+            tips
+            |> List.pairwise
+            |> List.map (fun (a, b) -> List.map2 (fun x y -> Geometry.norm (Geometry.subtract x y)) a b)
+            |> List.fold (List.map2 (+)) [ 0.; 0. ]
+
+        // The retained receipt commanded only 0.16 / 0.52 mm. Both hands
+        // must now make useful progress with the same four-second stop/caps.
+        Assert.True(travel |> List.max > 0.001)
+        Assert.All(travel, fun distance -> Assert.InRange(distance, 0., 0.010))
+        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 4.)
+        SurfaceClearance.checkPathWithReserve 0.005 model rows CancellationToken.None
+
+        MotionGeometry.checkPath model rows None None None CancellationToken.None
+        |> ignore
+
+        for name, limit in [ "velocity16", 0.05; "acceleration16", 0.1 ] do
+            let values =
+                plan.GetProperty(name).EnumerateArray()
+                |> Seq.map (MotionJson.numbers 16)
+                |> Seq.toList
+
+            Assert.All(List.last values, fun value -> Assert.InRange(abs value, 0., 1e-10))
+
+            for sample in values do
+                for index in [ 0..6 ] @ [ 8..14 ] do
+                    Assert.InRange(abs sample[index], 0., limit + 1e-6)
+
+        let native =
+            plan.GetProperty("path16").EnumerateArray()
+            |> Seq.map (MotionJson.numbers 16)
+            |> Seq.toList
+
+        let hold = plan.GetProperty "endpoint_hold"
+        Assert.Equal(1, hold.GetProperty("version").GetInt32())
+        Assert.Equal(0.75, hold.GetProperty("seconds").GetDouble())
+        let motionSeconds = hold.GetProperty("motion_seconds").GetDouble()
+        Assert.Equal(plan.GetProperty("duration").GetDouble(), motionSeconds + 0.75)
+        let boundary = int (Math.Round(motionSeconds * 120.))
+        Assert.Equal(91, (native |> List.skip boundary).Length)
+        Assert.All(native |> List.skip boundary, fun row -> Assert.Equal<float list>(List.last native, row))
+
+        for key in [ "velocity16"; "acceleration16" ] do
+            let tail =
+                plan.GetProperty(key).EnumerateArray()
+                |> Seq.skip boundary
+                |> Seq.collect (MotionJson.numbers 16)
+
+            Assert.All(tail, fun value -> Assert.Equal(0., value))
+
+        Assert.All(
+            native,
+            fun row ->
+                Assert.Equal(native.Head[7], row[7])
+                Assert.Equal(native.Head[15], row[15])
+        )
+
+    [<Fact>]
     let ``Read-only sequential preview validates the same entry without exposing an executable plan`` () =
         let input = request ()
         let action = nonNull input["action"]

@@ -22,7 +22,7 @@ def camera_exposure_settings(zed, sdk):
     """Read only supported controls on the already-owned camera handle."""
     result = {}
     for name in ('AEC_AGC', 'EXPOSURE', 'GAIN', 'EXPOSURE_TIME', 'ANALOG_GAIN', 'DIGITAL_GAIN',
-                 'EXPOSURE_COMPENSATION', 'GAMMA'):
+                 'EXPOSURE_COMPENSATION', 'GAMMA', 'SHARPNESS', 'DENOISING', 'SCENE_ILLUMINANCE'):
         setting = getattr(sdk.VIDEO_SETTINGS, name, None)
         if setting is None:
             continue
@@ -58,6 +58,37 @@ def initialize_head_auto_exposure(zed, sdk):
         action = 'unavailable'
         issues.append('Auto exposure readback unavailable; camera settings preserved')
     return dict(action=action, before=before, after=camera_exposure_settings(zed, sdk), issues=issues)
+
+
+def initialize_head_noise_reduction(zed, sdk, model):
+    """Tested ZED X Mini ISP filtering, before the shared preview/inference stream.
+
+    Do not change exposure, gain or gamma. This SDK reports -1 even after a
+    successful DENOISING write; distinguish accepted commands from readback.
+    Other camera models keep their defaults until independently qualified.
+    """
+    setting = getattr(sdk.VIDEO_SETTINGS, 'DENOISING', None)
+    result = dict(action='preserved', requested=None, readback=None, issues=[])
+    if str(model) != 'ZED X Mini':
+        return result
+    if setting is None:
+        result['issues'].append('Head ISP denoising unavailable in this SDK')
+        return result
+    result['requested'] = 75
+    try:
+        status = zed.set_camera_settings(setting, 75)
+        if status != sdk.ERROR_CODE.SUCCESS:
+            result['issues'].append('Head ISP denoising: ' + str(status))
+            return result
+        result['action'] = 'accepted'
+        status, value = zed.get_camera_settings(setting)
+        if status == sdk.ERROR_CODE.SUCCESS and 0 <= value <= 100:
+            result['readback'] = int(value)
+            if value != 75:
+                result['issues'].append('Head ISP denoising readback differs from request')
+    except (AttributeError, RuntimeError, TypeError, ValueError) as error:
+        result['issues'].append('Head ISP denoising: ' + str(error))
+    return result
 
 
 def camera_photometry(images):
@@ -126,6 +157,7 @@ def raw_worker(spec, simulate):
             if stereo:
                 import pyzed.sl as sdk
                 initialization = initialize_head_auto_exposure(camera.zed, sdk)
+                initialization['noise_reduction'] = initialize_head_noise_reduction(camera.zed, sdk, info.camera_model)
                 print('Head camera auto exposure: ' + json.dumps(initialization), file=sys.stderr)
             views = [camera.left_view, camera.right_view] if stereo else [camera]
         calibration=None

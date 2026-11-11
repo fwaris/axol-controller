@@ -525,6 +525,26 @@ module WorkspaceView =
                   | _ -> () ]
         )
 
+    let tabMessage (model: Model) page =
+        let wheelsActive =
+            model.Workspace.Page = ManualPage
+            || (model.Arms.Telemetry |> Option.exists (fun arm -> arm.Phase = OperatorWheelHold))
+            || (model.Runtime.Robot |> Option.exists (fun robot -> robot.Armed))
+            || (match model.Operator.Stage with
+                | OperatorAwaitSupport WheelsMode
+                | OperatorParking WheelsMode
+                | OperatorPreparing WheelsMode
+                | OperatorWaitingNeutral _
+                | OperatorAdjustingHeight _
+                | OperatorReady WheelsMode -> true
+                | _ -> false)
+
+        match page with
+        | TasksPage when wheelsActive -> Operator(RequestOperator(SelectOperatorMode ArmsMode))
+        | TasksPage -> Work(SelectWorkspacePage TasksPage)
+        | ManualPage -> Operator(RequestOperator(SelectOperatorMode WheelsMode))
+        | SetupPage -> Work(SelectWorkspacePage SetupPage)
+
     let view (model: Model) dispatch (observation: Control) =
         let work = model.Workspace
         let connected = model.Session.Stage = Ready
@@ -532,11 +552,7 @@ module WorkspaceView =
         let tab name (title: string) page =
             let selected = work.Page = page
 
-            let message =
-                match page with
-                | TasksPage -> Operator(RequestOperator(SelectOperatorMode ArmsMode))
-                | ManualPage -> Operator(RequestOperator(SelectOperatorMode WheelsMode))
-                | SetupPage -> Work(SelectWorkspacePage SetupPage)
+            let message = tabMessage model page
 
             Button.create
                 [ Button.name name

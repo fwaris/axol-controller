@@ -92,7 +92,8 @@ class DefaultPoseTests(unittest.TestCase):
         self.assertEqual(req,accepted['depth_request'])
         np.testing.assert_allclose(accepted['target'],default_pose_target(profile),atol=1e-12,rtol=0)
         # A mid-sweep obstruction can be avoided without changing either endpoint.
-        obstacle = (11, 29, 15)
+        # A cell on the physical left-finger sweep, not empty legacy box volume.
+        obstacle = (9, 24, 16)
         cells[obstacle]=True
         goal=default_pose_target(profile)
         with self.assertRaisesRegex(ValueError,'Depth return within clearance'):

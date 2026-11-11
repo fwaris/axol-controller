@@ -62,15 +62,21 @@ def blocking_cell(scene, message):
     return None
 
 
+def depth_parts(model, envelope):
+    """Keep arm boxes and separate mesh hulls for the body and both sliding fingers.
+
+    Hull vertices include both jaw extremes. Never remove measured points or
+    treat a point as self merely because it lies inside an arm/gripper envelope.
+    """
+    from tip_height import references
+    arms = [(name, name, corners) for name, corners in envelope.boxes
+            if name.startswith(("left_", "right_")) and not name.endswith("_gripper")]
+    return arms + list(references(model.id))
+
+
 def _swept_boxes(model, envelope, rows):
     from preparation_kinematics import transforms
-    from tip_height import references
-    boxes = []
-    for name, corners in envelope.boxes:
-        if name.startswith(("left_", "right_")):
-            points = np.concatenate([corners] + [p for _, link, p in references(model.id) if link == name])
-            lo, hi = points.min(axis=0), points.max(axis=0)
-            boxes.append((name, (hi+lo)*.5, (hi-lo)*.5))
+    parts = depth_parts(model, envelope)
     radius = .5 + sum(np.linalg.norm(origin[:3,3]) for _, _, origin, _, _ in model.joints)
     samples = np.asarray(rows, dtype=float)
     if samples.ndim != 2 or samples.shape[1] != 14 or not len(samples) or not np.isfinite(samples).all():
@@ -79,11 +85,10 @@ def _swept_boxes(model, envelope, rows):
     for offset in range(0,len(samples),512):
         frames = transforms(model, samples[offset:offset+512])
         pad = (MARGIN + travel[offset:offset+512])[:,None]
-        for name, center, half in boxes:
-            rotation = frames[name][:,:3,:3]
-            world = rotation @ center + frames[name][:,:3,3]
-            extent = np.abs(rotation) @ half + pad
-            lo, hi = world-extent, world+extent
+        for name, link, vertices in parts:
+            rotation = frames[link][:,:3,:3]
+            world = vertices @ np.swapaxes(rotation, 1, 2) + frames[link][:,None,:3,3]
+            lo, hi = world.min(axis=1)-pad, world.max(axis=1)+pad
             first = np.maximum(0, np.ceil((lo-ORIGIN)/CELL).astype(int)-1)
             last = np.minimum(np.array(SHAPE)-1, np.floor((hi-ORIGIN)/CELL).astype(int))
             ranges, inverse = np.unique(np.c_[first,last], axis=0, return_inverse=True)
@@ -107,14 +112,12 @@ def check_path(model, envelope, rows, scene, request):
 
 def approach_report(model, joints, scene, request):
     """Observed height over the first 100 mm of straight approach in this parked frame."""
-    from tip_height import references
     from preparation_geometry import Envelope
     occupied = grid(scene, request)
     frames = model.transforms(np.asarray(joints))
     results = []
-    # Include hulls at both jaw extremes and the SDK bounding boxes of all arm links.
-    parts = list(references(model.id)) + [(name,name,corners) for name,corners in Envelope(model).boxes
-                                          if name.startswith(('left_', 'right_'))]
+    # Match the validator's per-part SDK mesh bounds, including both jaw extremes.
+    parts = depth_parts(model, Envelope(model))
     for side in ('left','right'):
         nearest = None
         finger_low = float('inf')

@@ -547,15 +547,11 @@ module private VideoTransport =
 
                                 if
                                     not inspectionWritten
-                                    && age <= 0.9
-                                    && cameraTimes.Length = 3
-                                    && List.max cameraTimes - List.min cameraTimes <= 0.15
-                                    && (value.GetProperty("cameras").EnumerateArray()
-                                        |> Seq.exists (fun c ->
-                                            c.GetProperty("slot").GetString() = "overhead"
-                                            && c.GetProperty("latest_seen").GetDouble()
-                                               - c.GetProperty("seen").GetDouble()
-                                               <= 0.001))
+                                    // The robot retains frame 1 for this explicit diagnostic.
+                                    // Do not substitute a later frame when startup is slow:
+                                    // native/decoded pixel comparisons require identical IDs.
+                                    // Inference freshness checks remain in StreamFrames.
+                                    && identity = 1L
                                 then
                                     inspectionPath
                                     |> Option.iter (fun directory ->

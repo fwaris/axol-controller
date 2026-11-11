@@ -4,7 +4,8 @@ Real Axol sessions capture four native 960x600 BGRA views once and encode a
 1920x1200 HEVC mosaic on the Jetson NVENC engine. Head left/right occupy the top
 row, wrists the bottom row. The stream targets 10 fps, reducing to 5 fps when
 decoded-frame acknowledgment latency exceeds 600 ms. Five healthy seconds below
-300 ms restore 10 fps. Encoder QP stays bounded to 20–24 to preserve detail.
+300 ms restore 10 fps. Hardware rate control targets 4 Mbps (CBR, 800 kbit VBV);
+QP may vary to meet that budget. The earlier 20–24 QP ceiling is no longer used.
 
 The authenticated /stream WebSocket uses the separate camera SSH connection.
 Each binary message contains a little-endian JSON header length, metadata, and
@@ -86,3 +87,30 @@ authority limits were unchanged.
 This corrects the artificial head/wrist disparity; the room still needs adequate
 lighting for recognizable small objects and reliable depth. Low-light sensor
 noise cannot be recovered into missing detail by increasing display brightness.
+
+## Head grain and H.265 transport comparison
+
+On November 10, matched frame-1 native/decoded captures measured head-left PSNR
+41.82 dB over LiveKit and 41.86 dB over SSH. Each decoded mean luminance was about
+one level below its native input. These are separate captures with their own
+matched identities, not a byte-for-byte comparison of different live moments.
+The LiveKit encoded bridge does not transcode H.265.
+
+Hardware encoding the same retained mosaic with the old QP20–24 profile versus
+the current CBR profile gave average head PSNR 42.28 versus 42.73 dB over twenty
+repeated frames. This stationary-fixture test does not establish moving-scene
+quality; it does show that reverting QP limits is not a demonstrated noise fix.
+
+The native head image itself contained grain. A camera-only ISP test with
+DENOISING=75 reduced temporal noise in the sampled dark gripper patch from 1.61
+to 0.99 luminance levels (about 39%), while scene brightness stayed similar.
+The qualified ZED X Mini head now requests that ISP setting once at startup;
+the wrists, exposure, gamma and transport bitrate are unchanged. Both preview
+and inference consume the filtered sensor pixels, without another app-side
+temporal image buffer. SDK readback remains -1 despite accepting the command;
+diagnostics distinguish the requested value from a confirmed numeric readback.
+
+Explicit inspection exports always retain decoded frame 1 to match the robot's
+native diagnostic cache, even if startup made that frame stale. The diagnostic
+does not make stale frames eligible for inference. A delayed-first-frame
+regression verifies the distinction.

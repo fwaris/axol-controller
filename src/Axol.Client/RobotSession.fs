@@ -423,6 +423,8 @@ type SshRobotSession
                       "pose_scene_override.py"
                       "pose_retraction.py"
                       "pose_depth.py"
+                      "pose_self_filter.py"
+                      "pose_self_alignment.json"
                       "center_lift.py"
                       "pose_obstacles.py"
                       "task_trajectory.py"

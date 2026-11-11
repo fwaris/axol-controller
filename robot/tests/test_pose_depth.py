@@ -43,6 +43,40 @@ class PoseDepthTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'mismatched'):grid(result,str(uuid.uuid4()))
         with self.assertRaisesRegex(ValueError,'Insufficient'):project(depth*0,cal,transform,request)
 
+    def test_mesh_depth_bounds_remove_table_edge_false_positive_but_keep_self_returns(self):
+        import base64
+        from arm_model import Model
+        from preparation_geometry import Envelope
+        from pose_obstacles import check_path, depth_parts, ORIGIN, CELL, SHAPE, grid
+        model = Model()
+        q = np.array([-.43202364444732666, -1.277505874633789, -.7039289474487305, 2.470158576965332,
+                      .048477888107299805, .8126137256622314, -.3318129777908325,
+                      -.3548973798751831, .9162585139274597, 1.2016315460205078, -2.5226967334747314,
+                      .413560152053833, -.8393170237541199, .8872412443161011])
+        request = str(uuid.uuid4())
+        def scene(cell):
+            occupied = np.zeros(SHAPE, bool)
+            occupied[:4, 0, 0] = True
+            occupied[cell] = True
+            return dict(version=1, request=request, occupied=base64.b64encode(
+                np.packbits(occupied.ravel(), bitorder='little')).decode())
+        # Original coarse gripper box reached 0.5128 m; the first false-positive
+        # cell was a visible table edge at 0.541 m, below every real part + margin.
+        check_path(model, Envelope(model), [q, q], scene((8, 23, 23)), request)
+        frames = model.transforms(q)
+        parts = depth_parts(model, Envelope(model))
+        for name, link, vertices in parts:
+            if link not in ('left_gripper', 'right_gripper'):
+                continue
+            for index in (vertices[:,0].argmin(), vertices[:,0].argmax()):
+                point = frames[link][:3,:3] @ vertices[index] + frames[link][:3,3]
+                cell = tuple(np.floor((point-ORIGIN)/CELL).astype(int))
+                observed = scene(cell)
+                with self.subTest(part=name, vertex=int(index)):
+                    with self.assertRaisesRegex(ValueError, 'Depth return within clearance'):
+                        check_path(model, Envelope(model), [q, q], observed, request)
+                    self.assertEqual(5, int(grid(observed, request).sum()))
+
     def test_interpolation_preserves_arm_order_and_requires_bracket(self):
         start = np.arange(16, dtype=float)
         state = pose_depth.pose_at([(10., start), (10.05, start + 2)], 10.025)

@@ -48,7 +48,7 @@ type MotionModel =
       Right: Chain
       Envelope: LinkEnvelope list
       Surfaces: GripperSurface list
-      DepthScene: (PoseDepthGrid * LinkEnvelope list) option
+      DepthScene: (PoseDepthGrid * GripperSurface list) option
       SurfaceRadius: float
       FingerTips: FingerTipReference list
       MinimumTipHeight: float option
@@ -95,6 +95,33 @@ module MotionJson =
         SHA256.HashData bytes |> Convert.ToHexStringLower
 
 module MotionModel =
+    /// Depth envelopes use the six SDK mesh hulls, including both jaw extremes.
+    /// The legacy single gripper box contains empty space far below those meshes.
+    /// Keep every observed depth return; this is geometry refinement, not self masking.
+    let depthSurfaces (model: MotionModel) : GripperSurface list =
+        let grippers =
+            [ for side in [ "left"; "right" ] do
+                  let link = side + "_gripper"
+
+                  for suffix in [ "gripper"; "finger_1"; "finger_2" ] do
+                      let name = side + "_" + suffix
+
+                      match model.Surfaces |> List.filter (fun part -> part.Name = name && part.Link = link) with
+                      | [ part ] when part.Vertices.Length >= 4 -> yield part
+                      | _ -> invalidOp $"Missing SDK depth surface: {name}" ]
+
+        let arms =
+            model.Envelope
+            |> List.filter (fun box ->
+                (box.Link.StartsWith("left_") || box.Link.StartsWith("right_"))
+                && not (box.Link.EndsWith("_gripper")))
+            |> List.map (fun box ->
+                { Name = box.Link
+                  Link = box.Link
+                  Vertices = box.Corners })
+
+        arms @ grippers
+
     let configuration (model: MotionModel) (q: float list) : Map<string, float> =
         if q.Length <> model.NativeJoints.Length || not (List.forall Double.IsFinite q) then
             invalidArg "q" "Fourteen finite native joint positions required"

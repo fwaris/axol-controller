@@ -148,6 +148,7 @@ async def record_pose(c, request, current, *, obstacles=False):
             from pose_obstacles import grid
             scene = result.get("grid")
             grid(scene, request)
+            c.tasks.diagnostic('pose_depth_self_filter', request_id=request, **scene.get('self_filter', {}))
             return scene, seen, (base["generation"], base["frame_epoch"]), binding["measured"]
     finally:
         writer.close()
@@ -163,11 +164,14 @@ def save_observation(directory, images, header, binding, camera_pose, *, obstacl
     files = sorted(directory.glob("pose-*.npz"), key=lambda f:f.stat().st_mtime_ns)
     record = dict(version=1, depth_method="rectified_sgbm_lr", units="optical_z_metres", unknown=0,
                   diagnostic_only=True, camera_to_root=camera_pose.tolist(), **header, binding=binding)
+    from pose_self_filter import filter_observation
+    filtered, self_mask, self_report = filter_observation(z, record, images[0])
+    record['self_filter'] = self_report
     destination = directory / ("pose-" + binding["request"] + ".npz")
     temporary = destination.with_suffix(".tmp")
     try:
         with temporary.open("xb") as f:
-            np.savez_compressed(f, metadata=json.dumps(record, allow_nan=False), depth_m=z,
+            np.savez_compressed(f, metadata=json.dumps(record, allow_nan=False), depth_m=z, self_mask=self_mask,
                                 head_left=images[0,:,:,:3], head_right=images[1,:,:,:3])
         os.replace(temporary, destination)
         for old in files[:-11]:
@@ -176,7 +180,9 @@ def save_observation(directory, images, header, binding, camera_pose, *, obstacl
         temporary.unlink(missing_ok=True)
     if obstacles:
         from pose_obstacles import project
-        return project(z, header["stereo_calibration"], camera_pose, binding["request"])
+        scene = project(filtered, header["stereo_calibration"], camera_pose, binding["request"])
+        scene['self_filter'] = self_report
+        return scene
 
 
 async def start_camera_service(prefix, captures):

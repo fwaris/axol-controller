@@ -21,6 +21,7 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             mode='continuous' if continuous else 'reviewed',
             execution_intent='continuous' if continuous else 'one_chunk',
             execution_strategy='observe_move_hold_v1' if sequential else None,
+            endpoint_hold_version=1 if sequential else None,
             continuity_version=1 if continuous and not sequential else None, desktop_plan_version=1 if desktop else None,
             cartesian_execution_version=1 if cartesian else None,
             cartesian_continuity_version=1 if cartesian and continuous and not sequential else None,

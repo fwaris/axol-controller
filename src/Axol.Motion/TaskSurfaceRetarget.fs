@@ -167,8 +167,9 @@ module TaskSurfaceRetarget =
         | Geometry reason -> reason
         | SearchBudget reason -> "Cartesian search budget exhausted: " + reason
 
-    let repairWithReserveEntry
+    let private repairCore
         allowEntry
+        shortCycle
         (model: MotionModel)
         (start: float list)
         (rows: float list list)
@@ -296,7 +297,16 @@ module TaskSurfaceRetarget =
                     |> Seq.tryPick (fun seed ->
                         checkpoint ()
 
-                        match Solver.solve options chain pose seed with
+                        // Prefer a nearby redundant posture before allowing a
+                        // distant branch. A small tool advance must not require
+                        // restarting a large elbow/wrist rearrangement each cycle.
+                        // The same endpoint and complete approach checks follow.
+                        let solution =
+                            match Solver.solveNear options 0.15 chain pose seed with
+                            | Solved solution -> Solved solution
+                            | Failed _ -> Solver.solve options chain pose seed
+
+                        match solution with
                         | Failed _ -> None
                         | Solved solution ->
                             let arm =
@@ -477,7 +487,11 @@ module TaskSurfaceRetarget =
                 prefix "Cartesian search budget exhausted after four seconds" accepted lifts remaining
             | raw :: tail ->
                 // Reserve time for partial approaches when the first row fails.
-                let deadline = if accepted.IsEmpty then 1.8 else 4.
+                let deadline =
+                    if accepted.IsEmpty then
+                        min 4. (max 1.8 (began.Elapsed.TotalSeconds + 0.9))
+                    else
+                        4.
 
                 let solved =
                     if not accepted.IsEmpty && raw = rows[accepted.Length - 1] then
@@ -547,14 +561,14 @@ module TaskSurfaceRetarget =
                         |> Option.defaultWith (fun () ->
                             invalidOp ("Cartesian table retargeting failed: " + describe floor failure))
 
-        if allowEntry then
+        let boundedApproach maximumSeconds requireEntry fractions =
             // An entry must finish inside the reserve during this short cycle.
             // A distant full target followed by an early stopped prefix can
             // stop before reaching that reserve. Use the existing ordered
             // Cartesian approach, with jaws held, to a nearby corrected target.
-            [ 0.125; 0.0625; 0.03125; 0.015625 ]
+            fractions
             |> List.tryPick (fun fraction ->
-                let deadline = min 4. (began.Elapsed.TotalSeconds + 0.9)
+                let deadline = min maximumSeconds (began.Elapsed.TotalSeconds + 0.9)
 
                 match solveRow deadline initial rows.Head fraction with
                 | Error _ -> None
@@ -572,7 +586,10 @@ module TaskSurfaceRetarget =
                         None
                     else
                         try
-                            SurfaceClearance.checkReserveEntryPath pathReserve true model [ initial; q ] token
+                            if requireEntry then
+                                SurfaceClearance.checkReserveEntryPath pathReserve true model [ initial; q ] token
+                            else
+                                checkApproach [ initial; q ]
 
                             Some
                                 { Rows = List.replicate rows.Length (native q [ start[7]; start[15] ])
@@ -580,15 +597,47 @@ module TaskSurfaceRetarget =
                                   AcceptedSteps = 1
                                   ApproachScale = Some fraction
                                   ApproachLifts = Some lifts
-                                  LimitedBy = Some "Bounded approach into task execution clearance reserve" }
+                                  LimitedBy =
+                                    Some(
+                                        if requireEntry then
+                                            "Bounded approach into task execution clearance reserve"
+                                        else
+                                            "Nearby model approach fits the short execution cycle"
+                                    ) }
                         with
                         | SurfaceRejected _
                         | SurfaceReserveRejected _
                         | :? InvalidOperationException -> None)
+
+        if allowEntry then
+            boundedApproach 4. true [ 0.125; 0.0625; 0.03125; 0.015625 ]
             |> Option.defaultWith (fun () ->
                 invalidOp "No bounded model approach can establish the task execution reserve")
+        elif shortCycle then
+            // Resolve the nearby model-directed destination before searching a
+            // distant elbow configuration that cannot finish in this cycle.
+            // Preserve the existing audited fractions and held jaw commands.
+            let requested =
+                List.map2
+                    (fun a b -> Geometry.norm (Geometry.subtract a b))
+                    (MotionGeometry.tips model initial)
+                    (MotionGeometry.tips model (arms rows.Head))
+                |> List.max
+
+            let fractions =
+                [ 0.75; 0.5; 0.25; 0.125; 0.0625; 0.03125; 0.015625 ]
+                |> List.filter (fun fraction -> requested > 0.009 && requested * fraction <= 0.009)
+
+            boundedApproach 2. false fractions
+            |> Option.defaultWith (fun () -> collect initial [] [] rows)
         else
             collect initial [] [] rows
+
+    let repairWithReserveEntry allowEntry model start rows token =
+        repairCore allowEntry false model start rows token
+
+    let repairShortCycle allowEntry model start rows token =
+        repairCore allowEntry true model start rows token
 
     let repair model start rows token =
         repairWithReserveEntry false model start rows token

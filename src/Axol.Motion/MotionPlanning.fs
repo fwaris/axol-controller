@@ -62,31 +62,7 @@ module MotionPlanning =
 
                     let grid = PoseDepthGrid.Read(action.GetProperty("request_id").GetGuid(), data)
 
-                    let boxes =
-                        model.Envelope
-                        |> List.filter (fun b -> b.Link.StartsWith("left_") || b.Link.StartsWith("right_"))
-                        |> List.map (fun b ->
-                            let hulls =
-                                model.Surfaces
-                                |> List.filter (fun s -> s.Link = b.Link)
-                                |> List.collect _.Vertices
-
-                            if hulls.IsEmpty then
-                                b
-                            else
-                                let points = hulls @ b.Corners
-
-                                let ends axis =
-                                    [ List.map axis points |> List.min; List.map axis points |> List.max ]
-
-                                { b with
-                                    Corners =
-                                        [ for x in ends _.X do
-                                              for y in ends _.Y do
-                                                  for z in ends _.Z do
-                                                      yield FsIK.Geometry.v x y z ] })
-
-                    grid, boxes)
+                    grid, MotionModel.depthSurfaces model)
 
             let model =
                 { model with

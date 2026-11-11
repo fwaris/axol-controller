@@ -317,6 +317,107 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(min(event['measured_heights'].values()),event['measured_height_m'])
         self.assertEqual(min(event['target_heights'].values()),event['target_height_m'])
 
+    async def test_rejected_sdk_command_latches_fault_without_retry_or_epoch_churn(self):
+        await self.enable()
+        failure = "Joint.SHOULDER_1 is in mode None, expected IMPEDANCE"
+        self.backend.command = AsyncMock(side_effect=RuntimeError(failure))
+
+        await self.controller.tick()
+        first_epoch = self.controller.state.epoch
+        self.assertEqual("faulted", self.controller.state.phase)
+        self.assertEqual(failure, self.controller.state.fault)
+        self.assertTrue(self.backend.enabled)
+        self.assertIsNone(self.controller.state.plan)
+        self.assertIsNone(self.controller.operator.token)
+        self.assertEqual(0, self.controller.state.last_authority)
+
+        for _ in range(5):
+            self.now += .01
+            self.base.tick()
+            await self.controller.read_state()
+            await self.controller.tick()
+            reply = await self.send("status")
+            self.assertTrue(reply["ok"])
+            self.assertEqual(first_epoch, self.controller.state.epoch)
+            self.assertEqual(failure, reply["status"]["fault"])
+
+        self.backend.command.assert_awaited_once()
+        rejected = await self.send("enable")
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(first_epoch, self.controller.state.epoch)
+        self.assertEqual(failure, self.controller.state.fault)
+        await self.controller.release()
+        self.backend.command = AsyncMock()
+        await self.controller.claim()
+        self.assertEqual("readonly", self.controller.state.phase)
+        self.assertFalse(self.controller.command_faulted)
+        self.backend.command.assert_not_awaited()
+
+    async def test_concurrent_ticks_do_not_retry_a_failed_sdk_command(self):
+        await self.enable()
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def fail_once(target):
+            started.set()
+            await resume.wait()
+            raise RuntimeError("SDK joint mode unavailable")
+
+        self.backend.command = AsyncMock(side_effect=fail_once)
+        first = asyncio.create_task(self.controller.tick())
+        await started.wait()
+        second = asyncio.create_task(self.controller.tick())
+        await asyncio.sleep(0)
+        resume.set()
+        await asyncio.gather(first, second)
+        self.backend.command.assert_awaited_once()
+        self.assertEqual("faulted", self.controller.state.phase)
+        self.assertEqual("SDK joint mode unavailable", self.controller.state.fault)
+
+    async def test_disconnect_waits_for_inflight_command_before_closing_sdk(self):
+        await self.enable()
+        started, resume = asyncio.Event(), asyncio.Event()
+        original_close = self.backend.close
+
+        async def slow_command(target):
+            started.set()
+            await resume.wait()
+
+        self.backend.command = AsyncMock(side_effect=slow_command)
+        self.backend.close = AsyncMock(side_effect=original_close)
+        ticking = asyncio.create_task(self.controller.tick())
+        await started.wait()
+        releasing = asyncio.create_task(self.controller.release())
+        await asyncio.sleep(0)
+        self.assertTrue(self.controller.closed)
+        self.backend.close.assert_not_awaited()
+
+        resume.set()
+        await asyncio.gather(ticking, releasing)
+        self.backend.close.assert_awaited_once()
+        self.assertIsNone(self.controller.state.generation)
+
+    async def test_sdk_command_failure_during_move_revokes_plan_and_authority(self):
+        plan_id = await self.prepared()
+        self.assertTrue((await self.send('start', plan_id=plan_id, age_ms=0, can_move=True))['ok'])
+        self.backend.command = AsyncMock(side_effect=RuntimeError("SDK command failed"))
+        self.now += .01
+        self.base.tick()
+        await self.controller.read_state()
+        await self.controller.tick()
+
+        self.assertEqual('faulted', self.controller.state.phase)
+        self.assertEqual('SDK command failed', self.controller.state.fault)
+        self.assertIsNone(self.controller.state.plan)
+        self.assertEqual(0, self.controller.state.last_authority)
+        self.assertTrue(self.backend.enabled)
+        failure_epoch = self.controller.state.epoch
+        pulse = await self.send('pulse', age_ms=0, can_move=True)
+        self.assertTrue(pulse['ok'])
+        self.assertEqual('faulted', pulse['status']['phase'])
+        self.assertEqual(0, self.controller.state.last_authority)
+        self.assertEqual(failure_epoch, self.controller.state.epoch)
+        self.backend.command.assert_awaited_once()
+
     async def test_connect_reads_without_enabling_and_enable_holds(self):
         initial = self.backend.q.copy()
         self.assertFalse(self.backend.enabled)
@@ -539,6 +640,25 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(old, self.controller.state.generation)
         self.assertEqual("readonly", self.controller.state.phase)
         self.assertIsNone(self.controller.state.plan)
+
+    async def test_old_generation_and_sequence_cannot_stop_current_session(self):
+        await self.enable()
+        before = self.controller.state
+        self.controller.policy_delivery = {"kind": "task_motion_diagnostics", "reason": "preserve"}
+        stale_generation = await self.controller.handle(dict(
+            version=1, generation="old-generation", sequence=999,
+            epoch=before.epoch, kind="task_visualize_cancel"))
+        self.assertFalse(stale_generation["ok"])
+        self.assertEqual(before, self.controller.state)
+
+        stale_sequence = await self.controller.handle(dict(
+            version=1, generation=before.generation, sequence=before.sequence,
+            epoch=before.epoch, kind="stop"))
+        self.assertFalse(stale_sequence["ok"])
+        self.assertEqual(before, self.controller.state)
+        self.assertTrue(self.backend.enabled)
+        self.assertEqual({"kind": "task_motion_diagnostics", "reason": "preserve"},
+                         self.controller.policy_delivery)
 
     async def test_competing_owner_rejected(self):
         with self.assertRaises(ValueError): await self.controller.claim()

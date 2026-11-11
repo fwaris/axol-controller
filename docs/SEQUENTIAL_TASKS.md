@@ -12,7 +12,8 @@ in this strategy. A new camera exposure must be later than the preceding verifie
 hold. Unused predictions are discarded. There is no scripted cup approach/grasp/place.
 
 The sampled prefix lasts at most four seconds **including its one-second validated
-stop**, with at most 10 mm cumulative hand-tip travel per hand. The planner resolves
+stop and 0.75-second stationary endpoint tail**, with at most 10 mm cumulative
+hand-tip travel per hand. The planner resolves
 only as many early Cartesian targets as the short move can use, with a two-second IK
 budget and measured-posture warm start. It splits each target into an arm approach
 followed by its jaw command. A prefix ending during the approach retains the preceding
@@ -41,6 +42,24 @@ bindings, then uses the unchanged local tracking, contact, freshness, joint and
 collision checks. Observation age includes inference, planning, transfer, validation
 and execution; acceptance and Start recheck the original 30-second expiry. The
 configured remote authority budget (500 ms by default) is separate and unchanged.
+
+The desktop and adapter negotiate `endpoint_hold_version: 1`. The adapter
+independently reconstructs the moving prefix and stationary tail, rejecting missing
+or altered tail metadata, samples or derivatives. The robot stays in its moving
+phase throughout the tail, so the existing 50 ms loop watchdog, 100 ms local
+feedback deadline, 2-degree tracking stop, jaw tracking, contact and scene checks
+remain active. This does not add time after the four-second motion budget.
+
+Completion requires at least 0.20 seconds of stable endpoint response within that
+tail: no more than 0.50 degrees of joint error, 2 mm of tool translation error,
+0.6 degrees of orientation error and 0.01 jaw error. An enabled scene guard also
+requires the existing 5 mm planning reserve to be established in measured geometry.
+The 0.50-degree completion threshold accommodates the measured shoulder offset; the tool, jaw and clearance criteria still apply independently. These completion criteria do not replace or relax the live safety stops. Failure
+retains hold and ends the task; it cannot recapture, extend movement or rearm.
+Successful completion retains the validated joint and jaw endpoint as the hold
+target, rather than replacing it with lagged measurements. Only then may Continuous
+capture the next observation. Completion receipts include endpoint errors and
+stable settling time.
 
 ## Receipts and evidence
 
@@ -190,3 +209,221 @@ override passed in about eight seconds and reported a 0.600 m lowest target
 surface. Local playback reached the destination with all three displayed camera
 views live; the arm session remained ReadOnlyArms. The operator was asked to
 perform the supervised Move before another task cycle.
+
+### November 10 short-cycle progress repair
+
+The retained cup runs executed accepted four-second plans, but repeatedly sampled
+the opening of a roughly 30-second quintic posture transition. One completed
+cycle commanded only 0.16 / 0.52 mm of left/right hand displacement while its raw
+first targets were 48 / 89 mm away. Replanning from rest restarted the slow
+opening phase, preventing the ordered approach from reaching its jaw command.
+
+Short-cycle retargeting now first searches the existing audited partial approaches
+for a nearby destination: at most 9 mm hand displacement and 0.07 rad per joint.
+It holds jaws during that approach and keeps the original fixed-anchor targets.
+IK prefers a nearby redundant solution before an unrestricted branch. The short
+prefix clock is then searched directly, with all existing reserved speed,
+acceleration, tip-speed, ten-millimetre cumulative travel, geometry and complete
+stopping checks. Streamed handoff timing is unchanged.
+
+Eight recent captures replay successfully through F# and independent Python
+acceptance. The formerly submillimetre example produces approximately 4.2 / 5.8 mm
+of hand travel within four seconds. Its installed SDK collision validation also
+passes in a separate camera/motor-free robot process. These are route acceptance
+results; measured execution and cup transfer still require operator commissioning.
+Artifacts are in the ignored `temp/current-progress-replay` directory.
+
+The progress monitor no longer credits feedback jitter as progress after three
+negligible planned commands. Orientation-only and jaw-only meaningful commands
+remain eligible. Authority expiry still requires explicit reactivation; the
+configured remote budget and local guards are unchanged.
+
+Rollout verification passed 551 F# tests and 517 Python tests (two environment
+skips), plus formatting and the benchmark consumer build. A fresh-process
+sequential integration run passed all twelve cases. The normal Debug app was
+rebuilt and reconnected with the matching adapter; arm telemetry remained
+ReadOnlyArms at epoch 1, base enable/arm were false, and fresh live cup Preview
+passed full joint trajectory validation. All three camera tiles remained live.
+No physical movement was initiated by these checks. Supervised cycle receipts
+and an operator-confirmed cup transfer remain the commissioning criteria.
+
+### One-chunk terminal receipt ordering
+
+The first authorized physical short cycle reached Moving and then Holding with
+no tracking fault, but an already-in-flight task heartbeat arrived after the
+one-chunk run had been revoked on successful completion. That heartbeat produced
+a false failure which overtook the queued completed receipt. The desktop then
+stopped the run before retaining its measured outcome.
+
+The adapter now retains a bounded history of successfully completed run/session
+identities. Their late task pulses are terminal no-ops so completion receipts can
+drain in order. They cannot renew movement authority, cancel a newer run or
+change its epoch. Unknown and fault-revoked run pulses retain the existing failure
+behavior. Regression tests exercise the actual command dispatch path, including
+late pulses after completion and while a different run is active.
+
+Sequential task failures retain the same bounded timing/authority trace as streamed
+tasks. In particular, an expired heartbeat reports its UI sample age and robot
+receive gap, allowing input starvation to be distinguished from delayed delivery.
+This changes diagnostic evidence only; authority deadlines and stop behavior are
+unchanged.
+
+### Authorized physical-cycle evidence
+
+After the completion fix, one live One-chunk cycle produced all five execution
+receipts and ended in Holding. Commanded left/right hand displacement was
+1.47 / 2.84 mm; measured displacement was 1.42 / 2.04 mm. A subsequent Continuous
+series completed twelve cycles, with approximately 10 / 27 mm net measured hand
+displacement. It was stopped deliberately for inspection. Another series completed
+five cycles before the configured 500 ms authority deadline stopped it. There
+were no joint-tracking or scene-clearance failures in these eighteen verified
+moves. The cup stack had not been transferred; hand motion alone does not establish
+task completion.
+
+Evidence is retained in the bounded local cycle store. The twelve-cycle run is
+`2ffd49fe-090f-48e7-b1a5-1cf333e572b9`; the subsequent five-cycle run is
+`cb148066-e68e-46a7-a159-e71bf4d394f8`. Offline summaries are in the ignored
+`temp/authorized-progress-*.json` files. A separate post-trial sample of 300
+read-only ICMP probes measured 81 ms median, 94 ms p95 and 208 ms maximum. These
+are network round trips, not WebRTC authority delivery measurements.
+
+With the richer failure diagnostics deployed, a further series completed two
+moves before another authority stop. The decisive robot trace reported fresh
+desktop input (7.8 ms old), a 460.6 ms gap between received authority packets,
+and a lease 59.4 ms overdue. This identifies delayed delivery rather than stale
+UI input for that event. The active WebRTC session also had robot-to-SFU ICE/TCP
+connections; an SSH transport comparison is required before attributing the gap
+to TCP specifically. The 500 ms budget was preserved. Twenty short physical
+cycles now have verified completed receipts, but the cup transfer is unconfirmed.
+
+One read-only reconnect also produced a dark head-left sensor image (native
+mean 22/255) while head-right remained around 118/255. A clean camera reopen
+restored the image without exposure changes. This is an intermittent native
+camera startup issue, separate from the encoded transport and completion fix.
+
+### SSH comparison and endpoint drift
+
+The operator-approved SSH comparison retained the same 500 ms authority budget,
+model, scene height and motion limits. Run
+`2189d920-c9fb-4af7-b40f-1d39b576a8c9` completed ten cycles and reached its
+120-second task limit without an authority expiry. Its net measured hand
+displacement was approximately 16 mm left and 16 mm right. Two command replies
+took over 500 ms, but the independent authority path stayed valid. This short
+trial supports investigating the LiveKit delivery path; it does not prove that
+TCP is the only cause or establish a network latency percentile.
+
+A repeat Start was blocked before movement by the existing scene-floor guard.
+The retained last completed pose puts `left_finger_1` at 0.579890 m against the
+0.580000 m minimum. The planned endpoint was 0.586984 m, while the left elbow
+was still 0.99 degrees short of its target. Across the ten cycles, measured
+finger height fell from 0.588015 m to 0.579890 m despite endpoints near 0.587 m.
+At that time the executor changed its hold target to measured joints at each cycle
+boundary. This can retain the uncompleted tracking error and explains a possible
+accumulating loss of clearance. The next controller change should verify endpoint
+settling while retaining its validated target, within the existing bounded move
+and authority contract; it must not lower the floor or relax tracking limits.
+No recovery or clearance override was commanded during this comparison.
+
+The audit is retained in ignored `temp/ssh-surface-floor-audit.json`, with movement
+and target-drift summaries in `temp/authorized-progress-2189d920.json`. The cup
+stack was not transferred. The original WebRTC selection is restored read-only
+after this temporary comparison.
+
+### Bounded endpoint hold correction
+
+The replacement planner reserves the stationary endpoint tail inside the same
+four-second route. A lagging-servo regression completes three consecutive cycles
+without replacing the endpoint hold target. A stuck-servo case fails at the bound;
+no next prediction or extra settling movement is authorized. Tail tampering and
+old-client capability mismatches reject. Local freshness, watchdog, tracking and
+500 ms independent authority failures still stop during the tail.
+
+All eight retained cup predictions pass the updated desktop planner and independent
+Python replay, with 0.59–5.82 mm cumulative hand travel per hand. A separate read-only
+Jetson process also accepts the complete route using installed SDK collision
+validation. In 1,000 warmed calls, the new endpoint-response calculation measures
+2.53 ms median, 3.03 ms p95 and 3.61 ms maximum on the Jetson. This is the added
+completion calculation, not the entire control-loop cost or a relaxed watchdog.
+Artifacts are in ignored `temp/endpoint-*` logs. Physical settling and the cup
+transfer remain separate commissioning results.
+
+Rollout checks passed 554 F# tests in both Debug and Release, plus the full 528-case
+Python run (two environment skips), Fantomas and the benchmark consumer build.
+The normal Debug app deployed matching adapter hashes and reconnected read-only.
+Fresh cup Preview then rejected the existing measured start: `left_finger_1`
+at 0.5742 m against the unchanged 0.5800 m minimum. Both ordinary and splayed
+Table-ready recovery previews also reported depth returns near the left gripper
+(cells `(8, 22, 22)` and `(8, 24, 22)`). No task or pose trajectory was executed
+in this rollout. Physical endpoint settling and further cup cycles remain blocked
+until a safe recovery/scene correction passes the existing checks; no height,
+depth override, deadline or tracking relaxation was used.
+
+The subsequent recovery audit captured measured `left_finger_1` height 0.573580 m.
+A left-only, orientation-preserving 11.7 mm upward candidate ends at 0.585280 m in
+3.1667 seconds including a 0.75-second stationary tail; the right arm is unchanged.
+It passes F# recovery/body checks and an independent, motor-free process on Axol
+using the installed SDK, Python recovery, cross-arm, velocity, acceleration and tip
+speed checks. This remains a rejected diagnostic candidate: both depth checkers
+find `left_gripper` overlap at cell `(8, 23, 23)` at sample zero. The captured scene
+therefore prevents every route with that same start from passing the unchanged
+depth guard. The candidate was neither submitted for execution nor called safe.
+Local artifacts: ignored `temp/left-recovery-candidates.json`,
+`temp/left-recovery-independent-audit.log` and
+`temp/current-left-recovery-observation.json`. Physical inspection/repositioning and
+a new depth observation are required before another guarded attempt.
+
+### Depth self-return and geometry audit (2026-11-10)
+
+The initial recovery conflict `(8, 23, 23)` came from two pixels on the visible
+front table edge at approximately 0.541 m, not from the gripper. The legacy depth
+box extended to 0.513 m although the lowest SDK finger hull was 0.574 m. The F#
+and independent Python depth validators now bound each SDK gripper body and each
+finger separately, transformed into the robot frame. Finger hulls still cover
+both ends of jaw travel. Arm boxes, the 10 mm depth margin, interpolation padding,
+scene height minimum, tracking and authority checks are unchanged. The forward
+approach diagnostic uses these same part envelopes.
+
+This fix does **not** remove self returns or occupied cells. Regressions retain
+collisions at body/finger vertices and both jaw extremes, and reject missing SDK
+surface geometry. The original table-edge-only fixture passes both validators.
+The complete retained observation still rejects the 11.7 mm / 3.1667 s recovery
+at `left_w1`, cell `(8, 26, 25)`, sample zero. Its pixels include the robot's own
+left gripper near the table edge. A 40 mm cell can mix self and environment
+returns; deleting that whole cell or masking the whole projected jaw envelope
+would also discard possible obstacles.
+
+Four existing exposure-bound captures were compared to rigid gripper hulls. For
+the left body the signed median depth residual varies from 13.4 to 28.6 mm;
+this includes occlusions, background and collision/visible-mesh differences and
+is **not** a calibrated camera-error estimate. It does not establish the accuracy
+needed for automatic self filtering within a 10 mm clearance. No camera transform
+was fitted to make the current path pass. Safe point-level self classification
+needs validated camera/visible-geometry correspondence and measured jaw geometry;
+ambiguous and occluded returns must remain obstacles/unknown.
+
+Local diagnostic artifacts (ignored, no motion authority):
+`temp/self-depth-projection.png`, `temp/self-depth-remaining.png`,
+`temp/self-depth-history-alignment.json`, and
+`temp/refined-left-recovery-candidates.log`.
+
+The matching builds were loaded and the deployed Python depth source hash was
+verified. Fresh read-only Preview (`8ba4ff4e-a63d-4c2c-af7d-aac9d2267389`) still
+rejects `left_w1` at `(8, 26, 25)`. Measured left finger minimum was 0.573737 m.
+A fresh 11.7 mm upward candidate ends at 0.585437 m in 3.1667 s including settling;
+F#, Python and installed SDK mechanics pass, while both depth validators reject
+sample zero. No pose move, recovery or cup-task cycle was executed. The session
+remained ReadOnlyArms (epoch 1), with live cameras and no armed base.
+
+Validation: 557 Release F# tests passed; 529 Python cases were run, with 528
+passing and one obsolete coarse-box obstacle fixture failing. That fixture was
+replaced by a real finger-sweep obstacle `(9, 24, 16)` and its focused integration
+rerun passed, including F# detour planning and independent Python validation.
+The real OpenCV stereo tests ran (no environment skips). Fantomas, the benchmark
+consumer build, Debug app build and `git diff --check` passed. Source changes
+were confined to depth envelopes and corresponding regression/documentation work;
+no occupancy filtering, motor-loop, authority, height or speed policy was changed.
+### Pixel audit of the existing stereo observations
+
+The detailed SDK visual bodies have 3,710 triangles per gripper; the 68-triangle collision proxies are unsuitable as optical surfaces. The recorded fixed camera mount was evaluated without fitting it to the blocked trajectory. Four distinct measured poses from camera 59646110 have three rectified intrinsic calibrations. In the held-out cup-scene capture, **none of 1,463** eligible left-body interior pixels had valid stereo depth. The other held-out left body had 79 measurements and a 14.0 mm p95 absolute depth residual. The two right-hand held-out p95 values were 20.9 and 44.2 mm. Outline agreement also failed. These are image/mesh discrepancies, not a measured camera displacement, and cannot justify discarding the blocking voxel. The shipped alignment report is rejected; the live filter retains all depth pixels. The next useful calibration is several poses within one camera session, in clear space, with texture or known rigid landmarks visible in both eyes.
+
+Live retry: Set pose Preview captured `a2d5800a-ac90-476f-9899-12014f47cbbc` with the updated adapter. The archived mask removed zero pixels and the resulting occupancy was identical to the raw grid. All **337** source pixels for blocking cell `(8, 26, 25)` were outside the rendered rigid robot projection; none could be identified as the left gripper. They lie next to the gripper and the visible table edge. This does not establish physical contact. The measured left finger minimum was 0.573688 m. A left-only 11.7 mm upward path reached 0.585388 m in 3.1667 s including settling. Desktop physics and independent installed SDK checks passed, but both depth validators rejected the start at `left_w1`. No recovery or cup-task movement was issued. See `temp/pixel-self-live-block.png` and `temp/pixel-self-jetson-recovery.log` for the image and independent result.

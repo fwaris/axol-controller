@@ -2812,6 +2812,54 @@ module PoseAuthorityDiagnosticsTests =
         Assert.Empty effects
 
 module OperatorArmDisconnectTests =
+
+    [<Fact>]
+    let armsTabNavigatesReadonlyAndParksActiveWheels () =
+        let ready = TaskFixtures.ready ReviewInference
+
+        let readOnly =
+            { ready with
+                Workspace =
+                    { ready.Workspace with
+                        Page = SetupPage }
+                Operator =
+                    { ready.Operator with
+                        Stage = OperatorInactive }
+                Arms =
+                    ArmsConnected
+                        { ready.Arms.Telemetry.Value with
+                            Phase = ReadOnlyArms
+                            Enabled = false } }
+
+        match WorkspaceView.tabMessage readOnly TasksPage with
+        | Work(SelectWorkspacePage TasksPage) -> ()
+        | other -> failwithf "Read-only navigation sent an operator command: %A" other
+
+        let wheels =
+            { readOnly with
+                Operator =
+                    { readOnly.Operator with
+                        Stage = OperatorReady WheelsMode }
+                Arms =
+                    ArmsConnected
+                        { readOnly.Arms.Telemetry.Value with
+                            Phase = OperatorWheelHold
+                            Enabled = true } }
+
+        match WorkspaceView.tabMessage wheels TasksPage with
+        | Operator(RequestOperator(SelectOperatorMode ArmsMode)) -> ()
+        | other -> failwithf "Wheel-to-arms transition skipped parking: %A" other
+
+        let pending =
+            { readOnly with
+                Operator =
+                    { readOnly.Operator with
+                        Stage = OperatorPreparing WheelsMode } }
+
+        match WorkspaceView.tabMessage pending TasksPage with
+        | Operator(RequestOperator(SelectOperatorMode ArmsMode)) -> ()
+        | other -> failwithf "Pending wheel transition was not stopped: %A" other
+
     [<Theory>]
     [<InlineData(false)>]
     [<InlineData(true)>]
@@ -2888,6 +2936,32 @@ module OperatorArmDisconnectTests =
                                 Phase = phase } }
 
             Assert.False(OperatorControls.poseActionsAvailable busy)
+
+        for phase, fault in [ FaultedArms, Some "SDK mode lost"; HoldingArms, Some "SDK fault" ] do
+            let faulted =
+                { ready with
+                    Arms =
+                        ArmsConnected
+                            { ready.Arms.Telemetry.Value with
+                                Phase = phase
+                                Fault = fault } }
+
+            Assert.False(OperatorControls.poseActionsAvailable faulted)
+
+            for intent in
+                [ MoveOperatorPose Axol.Motion.TableReady
+                  PreviewOperatorPose Axol.Motion.TableReady ] do
+                let rejected, effects = OperatorControls.update (RequestOperator intent) faulted
+                Assert.True(rejected.Operator.Intent.IsNone)
+                Assert.True(rejected.Operator.Request.IsNone)
+
+                Assert.DoesNotContain(
+                    effects,
+                    fun effect ->
+                        match effect with
+                        | SendTaskCommand _ -> true
+                        | _ -> false
+                )
 
         let selected, effects =
             ControllerState.updateCore (PoseControls(SelectDefaultPose Axol.Motion.TableReady)) ready
@@ -3494,6 +3568,25 @@ module TaskLoopRejectionTests =
 
 
 module SequentialCycleUiTests =
+    [<Theory>]
+    [<InlineData(0, false)>]
+    [<InlineData(1, true)>]
+    [<InlineData(2, false)>]
+    let ``Sequential mode requires matching endpoint hold support`` version supported =
+        let payload =
+            JsonSerializer.Serialize
+                {| kind = "task_capabilities"
+                   version = 1
+                   continuous = true
+                   return_to_start = true
+                   sequential_cycle_version = 1
+                   endpoint_hold_version = (if version = 0 then None else Some version) |}
+
+        let after, _ =
+            TaskState.update (TaskWireReceived payload) (TaskFixtures.ready ContinuousTask)
+
+        Assert.Equal(supported, after.Workspace.SequentialSupported)
+
     let private preparing () =
         let initial = TaskFixtures.started ContinuousTask
         let run = initial.Workspace.Run.Value
@@ -3556,6 +3649,28 @@ module SequentialCycleUiTests =
         Assert.Equal("Moving", TaskWorkspace.status delayed.Workspace)
         let verifying, _ = TaskState.update (receipt observation "verifying") moving
         Assert.Equal("Verifying measured movement", TaskWorkspace.status verifying.Workspace)
+
+        let rejectedRaw =
+            JsonSerializer.Serialize
+                {| kind = "task_cycle_receipt"
+                   run_id = string run.Id
+                   cycle_id = string observation
+                   stage = "rejected"
+                   reason = "Endpoint did not settle"
+                   measured_samples =
+                    [ {| elapsed = 3.5
+                         state = [ 0. ]
+                         target = [ 0.1 ] |} ] |}
+
+        let _, rejectedEffects = TaskState.update (TaskWireReceived rejectedRaw) verifying
+
+        Assert.Contains(
+            rejectedEffects,
+            function
+            | RecordCycleReceipt raw -> raw = rejectedRaw
+            | _ -> false
+        )
+
         let completed, _ = TaskState.update (receipt observation "completed") verifying
         Assert.Equal("Holding", TaskWorkspace.status completed.Workspace)
 

@@ -5,6 +5,28 @@ import numpy as np
 STRATEGY = 'observe_move_hold_v1'
 MAX_SECONDS = 4.
 MAX_TRAVEL = .010
+ENDPOINT_HOLD_VERSION = 1
+ENDPOINT_HOLD_SECONDS = .75
+SETTLED_SECONDS = .20
+# Task completion tolerance; the live two-degree tracking stop is unchanged.
+SETTLED_JOINT_DEGREES = .50
+SETTLED_ORIENTATION_DEGREES = .60
+SETTLED_POSITION_MM = 2.
+SETTLED_JAW_ERROR = .01
+SETTLED_CLEARANCE_M = .005
+
+
+def endpoint_hold(plan):
+    value=plan.get('endpoint_hold')
+    if (not isinstance(value,dict) or type(value.get('version')) is not int
+            or value['version']!=ENDPOINT_HOLD_VERSION or value.get('seconds')!=ENDPOINT_HOLD_SECONDS):
+        raise ValueError('Matching bounded endpoint hold support required')
+    motion=value.get('motion_seconds')
+    if (type(motion) not in (int,float) or not math.isfinite(motion) or motion<2.
+            or abs(motion+ENDPOINT_HOLD_SECONDS-plan['duration'])>1e-9
+            or abs(motion*120-round(motion*120))>1e-8):
+        raise ValueError('Endpoint settling must fit inside the four-second motion budget')
+    return motion
 
 
 def strategy(value):
@@ -33,6 +55,12 @@ def validate_bounds(model, plan):
     if not 0 < plan['duration'] <= MAX_SECONDS + 1e-9:
         raise ValueError('Sequential move exceeds four seconds including stop')
     path = np.asarray(plan['path16'])
+    boundary=round(endpoint_hold(plan)*120)
+    if (len(path)!=round(plan['duration']*120)+1
+            or not np.array_equal(path[boundary:],np.broadcast_to(path[-1],path[boundary:].shape))
+            or any(np.abs(np.asarray(plan[key])[boundary:]).max()>1e-10
+                   for key in ('velocity16','acceleration16'))):
+        raise ValueError('Endpoint hold must remain stationary with zero velocity and acceleration')
     points = np.asarray([model.tips(np.r_[row[:7], row[8:15]]) for row in path])
     travel = np.linalg.norm(np.diff(points, axis=0), axis=2).sum(axis=0)
     if np.any(travel > MAX_TRAVEL + 1e-9):
@@ -40,6 +68,49 @@ def validate_bounds(model, plan):
     if any(np.abs(np.asarray(plan[key])[-1]).max() > 1e-10 for key in ('velocity16', 'acceleration16')):
         raise ValueError('Sequential move lacks a complete validated stop')
     return travel.tolist()
+
+
+def endpoint_response(model, measured, target, minimum):
+    """Completion evidence, separate from the unchanged two-degree live stop."""
+    measured,target=np.asarray(measured),np.asarray(target)
+    error=describe(model,measured,target)
+    joint=error['maximum_joint_change_deg']
+    position=max(error['displacement_mm'])
+    orientation=max(error['rotation_deg'])
+    jaw=float(np.max(np.abs(error['jaw_change'])))
+    clearance=None
+    if minimum is not None:
+        from tip_height import lows,MARGIN
+        values=lows(model,model.transforms(measured[np.r_[0:7,8:15]]))
+        clearance=min(float(height) for _,height in values)-(minimum+MARGIN)
+    return dict(settled=(joint<=SETTLED_JOINT_DEGREES and position<=SETTLED_POSITION_MM
+                        and orientation<=SETTLED_ORIENTATION_DEGREES and jaw<=SETTLED_JAW_ERROR
+                        and (clearance is None or clearance>=SETTLED_CLEARANCE_M)),
+        joint_error_deg=joint,position_error_mm=position,orientation_error_deg=orientation,
+        jaw_error=jaw,surface_clearance_m=clearance)
+
+
+def endpoint_failure_summary(response):
+    """Explain every currently failing completion criterion, or the stable-time requirement."""
+    if not response:
+        return 'endpoint feedback unavailable'
+    failures=[]
+    for key,limit,label,unit in (
+        ('joint_error_deg',SETTLED_JOINT_DEGREES,'joint error','deg'),
+        ('position_error_mm',SETTLED_POSITION_MM,'hand position error','mm'),
+        ('orientation_error_deg',SETTLED_ORIENTATION_DEGREES,'hand orientation error','deg'),
+        ('jaw_error',SETTLED_JAW_ERROR,'jaw error','')):
+        value=response.get(key)
+        if value is None or not math.isfinite(value):
+            failures.append(f'{label} unavailable')
+        elif value>limit:
+            failures.append(f'{label} {value:.3f} {unit} (maximum {limit:.3f} {unit})'.replace('  ', ' '))
+    clearance=response.get('surface_clearance_m')
+    if clearance is not None and (not math.isfinite(clearance) or clearance<SETTLED_CLEARANCE_M):
+        failures.append(f'height clearance reserve {clearance*1000:.1f} mm (minimum {SETTLED_CLEARANCE_M*1000:.1f} mm)')
+    if not failures:
+        return f'endpoint criteria were not continuously satisfied for {SETTLED_SECONDS:.2f} seconds'
+    return '; '.join(failures)
 
 
 def describe(model, before, after):
@@ -74,8 +145,11 @@ def progress_outcome(history):
     if all(np.linalg.norm(c) >= 1. and np.linalg.norm(a) < .2 * np.linalg.norm(c)
            for c, a in zip(command, actual)):
         return 'Robot did not follow the target'
-    if all(np.linalg.norm(c) < 1. for c in command) and all(np.linalg.norm(a) < 1. for a in actual):
-        return 'No feasible movement: three negligible predictions'
+    # Encoder/feedback jitter cannot make three negligible commands productive.
+    # Meaningful orientation-only and jaw-only commands use the same scaled
+    # feature vector and remain eligible for the response checks above.
+    if all(np.linalg.norm(c) < 1. for c in command):
+        return 'No feasible movement: three negligible planned moves'
     lengths = sum(np.linalg.norm(a) for a in actual)
     if (lengths >= 3. and np.linalg.norm(sum(actual)) < .25 * lengths
             and any(np.dot(a, b) < 0 for a, b in zip(actual, actual[1:]))):

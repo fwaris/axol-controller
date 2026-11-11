@@ -110,7 +110,14 @@ def accept(model,source,predictions,action,plan):
         changes=np.diff(values,axis=0)
         if np.any(np.any(changes>1e-7,axis=0)&np.any(changes< -1e-7,axis=0)):
             raise ValueError('Continuous join would skip a gripper reversal')
-    expected=reconstruct(reference_source,rows,spans,offset,blend,splice,plan['duration'])
+    if sequential:
+        from sequential_cycle import endpoint_hold,ENDPOINT_HOLD_SECONDS
+        expected=reconstruct(reference_source,rows,spans,offset,blend,splice,endpoint_hold(plan))
+        count=round(ENDPOINT_HOLD_SECONDS*120)
+        expected=tuple(np.vstack((values,np.repeat(values[-1:],count,axis=0) if i==0
+                         else np.zeros((count,16)))) for i,values in enumerate(expected))
+    else:
+        expected=reconstruct(reference_source,rows,spans,offset,blend,splice,plan['duration'])
     for key,wanted in zip(('path16','velocity16','acceleration16'),expected):
         actual=np.asarray(plan.get(key))
         if actual.shape!=wanted.shape or not np.allclose(actual,wanted,atol=1e-9,rtol=0.):

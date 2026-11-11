@@ -309,7 +309,7 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(43, first)
+            Assert.Equal(45, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 
@@ -326,6 +326,8 @@ module SshTests =
             Assert.True(File.Exists(Path.Combine(directory, "pose_retraction.py")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_scene_override.py")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_depth.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "pose_self_filter.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "pose_self_alignment.json")))
             Assert.True(File.Exists(Path.Combine(directory, "pose_obstacles.py")))
             Assert.True(File.Exists(Path.Combine(directory, "center_lift.py")))
             let planner = Path.Combine(directory, "planning_worker.py")

@@ -209,12 +209,14 @@ module MotionGeometry =
     let private checkDepth model frames travel =
         match model.DepthScene with
         | None -> ()
-        | Some(grid, boxes) ->
-            for box in boxes do
+        | Some(grid, surfaces) ->
+            for surface in surfaces do
                 let lo, hi =
-                    box.Corners |> List.map (transform (Map.find box.Link frames)) |> extrema
+                    surface.Vertices
+                    |> List.map (transform (Map.find surface.Link frames))
+                    |> extrema
 
-                grid.CheckBox(box.Link, lo, hi, travel)
+                grid.CheckBox(surface.Name, lo, hi, travel)
 
     /// Expanding each starting box by an upper bound on joint-induced displacement
     /// covers linear interpolation all the way to the next controller sample.

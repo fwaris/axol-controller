@@ -29,6 +29,48 @@ class CalibrationTests(unittest.TestCase):
 
 
 class ExposureTests(unittest.TestCase):
+    def test_head_noise_reduction_only_writes_qualified_isp_control(self):
+        from types import SimpleNamespace as N
+        from unittest.mock import Mock
+        from video_stream import initialize_head_noise_reduction
+        sdk=N(VIDEO_SETTINGS=N(DENOISING='noise'),ERROR_CODE=N(SUCCESS=0))
+        camera=Mock()
+        camera.set_camera_settings.return_value=0
+        camera.get_camera_settings.return_value=(0,-1)
+        result=initialize_head_noise_reduction(camera,sdk,'ZED X Mini')
+        camera.set_camera_settings.assert_called_once_with('noise',75)
+        self.assertEqual('accepted',result['action'])
+        self.assertIsNone(result['readback'])
+        self.assertEqual([],result['issues'])
+        camera.set_camera_settings.reset_mock()
+        self.assertEqual('preserved',initialize_head_noise_reduction(camera,sdk,'ZED XOne GS')['action'])
+        camera.set_camera_settings.assert_not_called()
+
+    def test_head_noise_reduction_failure_is_diagnostic_and_keeps_capture_alive(self):
+        from types import SimpleNamespace as N
+        from unittest.mock import Mock
+        from video_stream import initialize_head_noise_reduction
+        camera=Mock()
+        sdk=N(VIDEO_SETTINGS=N(),ERROR_CODE=N(SUCCESS=0))
+        self.assertTrue(initialize_head_noise_reduction(camera,sdk,'ZED X Mini')['issues'])
+        camera.set_camera_settings.assert_not_called()
+        sdk.VIDEO_SETTINGS.DENOISING='noise'
+        camera.set_camera_settings.return_value=1
+        self.assertTrue(initialize_head_noise_reduction(camera,sdk,'ZED X Mini')['issues'])
+        camera.close.assert_not_called()
+        camera.set_camera_settings.side_effect=RuntimeError('Unsupported')
+        self.assertTrue(initialize_head_noise_reduction(camera,sdk,'ZED X Mini')['issues'])
+
+    def test_noise_controls_are_read_without_changing_sensor_settings(self):
+        from types import SimpleNamespace as N
+        from unittest.mock import Mock
+        from video_stream import camera_exposure_settings
+        sdk=N(VIDEO_SETTINGS=N(SHARPNESS='sharp',DENOISING='noise',SCENE_ILLUMINANCE='light'),ERROR_CODE=N(SUCCESS=0))
+        camera=Mock()
+        camera.get_camera_settings.side_effect=lambda setting:(0,{'sharp':1,'noise':-1,'light':80}[setting])
+        self.assertEqual({'SHARPNESS':1,'DENOISING':-1,'SCENE_ILLUMINANCE':80},camera_exposure_settings(camera,sdk))
+        camera.set_camera_settings.assert_not_called()
+
     def test_automatic_head_camera_receives_no_reset_or_metering_writes(self):
         from types import SimpleNamespace as N
         from unittest.mock import Mock

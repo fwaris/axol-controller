@@ -325,6 +325,12 @@ module PosePlanner =
                             result["pose_scene_override_policy"] <- MotionResult.value PoseSceneOverride.policy
                             preview["pose_scene_override_policy"] <- MotionResult.value PoseSceneOverride.policy
                             result["preferred_scene_height"] <- MotionResult.value height
+                            let threshold = MotionJson.number (context.GetProperty "default_contact_threshold")
+
+                            if threshold <= 0. then
+                                invalidOp "Positive SDK contact threshold required"
+
+                            result["rest_contact_threshold"] <- MotionResult.value threshold
 
                             let path =
                                 route.GetProperty("path").EnumerateArray()

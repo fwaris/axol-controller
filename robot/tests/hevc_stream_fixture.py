@@ -30,9 +30,9 @@ async def handle(socket):
                 return
             if skip and frame_id==3:
                 frame_id+=1
-            seen=time.monotonic()
+            seen=time.monotonic()-(1.2 if hello.get('token')=='inspection_late_first' and frame_id==1 else 0.)
             cameras=[dict(slot=slot,source_id=f"00000000-0000-0000-0000-{index:012d}",sequence=frame_id,seen=seen,latest_seen=seen,stream_generation=GEN,frame_id=frame_id,native_sequence=frame_id) for index,slot in enumerate(("overhead","left_arm","right_arm"),1)]
-            header=json.dumps(dict(version=2,codec="hevc",width=1920,height=1200,generation=GEN,frame_id=frame_id,keyframe="K" in packet['flags'],sent_at=time.monotonic(),clock_proof=clock_proof,cameras=cameras,feeds=[dict(slot=c['slot'],serial=str(i),status="live") for i,c in enumerate(cameras)],age_ms=0)).encode()
+            header=json.dumps(dict(version=2,codec="hevc",width=1920,height=1200,generation=GEN,frame_id=frame_id,keyframe="K" in packet['flags'],sent_at=time.monotonic(),clock_proof=clock_proof,cameras=cameras,feeds=[dict(slot=c['slot'],serial=str(i),status="live") for i,c in enumerate(cameras)],age_ms=int((time.monotonic()-seen)*1000))).encode()
             await socket.send(struct.pack('<I',len(header))+header+DATA[int(packet['pos']):int(packet['pos'])+int(packet['size'])])
             await asyncio.sleep(.1)
 async def main():

@@ -287,6 +287,7 @@ module TaskState =
                            Some "observe_move_hold_v1"
                        else
                            None)
+                     endpoint_hold_version = (if run.Strategy = ObserveMoveHold then Some 1 else None)
                      continuity_version = (if run.Stitching then Some 1 else None)
                      desktop_plan_version = (if OperatorPolicy.armsReady model then Some 1 else None)
                      cartesian_execution_version =
@@ -661,6 +662,9 @@ module TaskState =
                                 SequentialSupported =
                                     supported
                                     && (match value.TryGetProperty "sequential_cycle_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | _ -> false)
+                                    && (match value.TryGetProperty "endpoint_hold_version" with
                                         | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
                                         | _ -> false)
                                 CartesianContinuitySupported =
