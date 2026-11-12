@@ -247,7 +247,7 @@ module TaskPlanner =
 
         repaired, metadata
 
-    let private repairMetadata model (action: JsonElement) start rows token =
+    let private repairMetadata preprocessingSeconds model (action: JsonElement) start rows token =
         match MotionJson.optional "surface_retarget_policy" action with
         | None ->
             let repaired, metadata = legacyRepairMetadata model start rows token
@@ -272,7 +272,23 @@ module TaskPlanner =
                     else
                         TaskSurfaceRetarget.repairWithReserveEntry
 
-                repair (reserveEntry model action anchor) model anchor rows token
+                if MotionJson.optional "cartesian" action |> Option.isSome then
+                    let seconds = TaskSurfaceRetarget.ikBudgetSeconds - preprocessingSeconds
+
+                    let shortCycle =
+                        (MotionJson.optional "execution_strategy" action |> Option.map MotionJson.text) = Some
+                            "observe_move_hold_v1"
+
+                    TaskSurfaceRetarget.repairWithinBudget
+                        (reserveEntry model action anchor)
+                        shortCycle
+                        seconds
+                        model
+                        anchor
+                        rows
+                        token
+                else
+                    repair (reserveEntry model action anchor) model anchor rows token
 
             repaired.Rows,
             [ "surface_repair",
@@ -464,7 +480,9 @@ module TaskPlanner =
                     else
                         None
 
-                let repaired, metadata, _ = repairMetadata model action approach rows.Tail token
+                let repaired, metadata, _ =
+                    repairMetadata preprocessingSeconds model action approach rows.Tail token
+
                 rows.Head :: repaired, metadata
 
         let rec retime duration =
@@ -783,7 +801,7 @@ module TaskPlanner =
                 None
 
         let repaired, surfaceMetadata, partialApproach =
-            repairMetadata model action approach projected token
+            repairMetadata preprocessingSeconds model action approach projected token
 
         // Cartesian waypoints have already passed the tighter tool-space audit.
         // A second joint-space smoother could violate its 1 mm / 5 degree bounds.
@@ -1073,7 +1091,7 @@ module TaskPlanner =
                    [ "execution_strategy", MotionResult.value "observe_move_hold_v1"
                      "endpoint_hold",
                      MotionResult.value
-                         {| version = 1
+                         {| version = TaskTrajectory.EndpointHoldVersion
                             seconds = settlingSeconds
                             motion_seconds = duration - settlingSeconds |} ]
                else

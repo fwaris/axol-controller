@@ -7,8 +7,9 @@ DATA=(ROOT/"stream.hevc").read_bytes()
 PACKETS=json.loads((ROOT/"packets.json").read_text())
 GEN="00000000-0000-0000-0000-000000000010"
 DROPPED=False
+REPEATED_DROPS=0
 async def handle(socket):
-    global DROPPED
+    global DROPPED,REPEATED_DROPS
     hello=json.loads(await socket.recv())
     skip=hello.get("token")=="skip"
     clock_proof=None
@@ -27,6 +28,11 @@ async def handle(socket):
                 DROPPED=True
                 receiver.cancel()
                 await socket.close(1011,'Fixture transient link loss')
+                return
+            if hello.get('token')=='disconnect_repeated' and REPEATED_DROPS<5 and frame_id==35:
+                REPEATED_DROPS+=1
+                receiver.cancel()
+                await socket.close(1011,'Fixture recovered link hiccup')
                 return
             if skip and frame_id==3:
                 frame_id+=1

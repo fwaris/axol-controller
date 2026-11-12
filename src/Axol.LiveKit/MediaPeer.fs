@@ -1,179 +1,177 @@
 namespace Axol.LiveKit
 
 open System
-open System.Collections.Generic
-open System.IO
-open System.Net.WebSockets
 open System.Threading
 open System.Threading.Tasks
-open Google.Protobuf
-open Livekit.Server.Sdk.Dotnet
-open SIPSorcery.Net
+open LiveKit.Rtc
 
-/// Receive-only LiveKit signaling plus an encoded H.265 WebRTC peer. The room
-/// SDK continues handling data elsewhere; this boundary never enables motors.
-type MediaPeer(server: Uri, roomName: string, identity: string, token: string) =
-    let socket = new ClientWebSocket()
-
-    let peer =
-        new RTCPeerConnection(RTCConfiguration(iceServers = List<RTCIceServer>()))
-
+/// Standard native LiveKit Room + VideoStream. No custom SDP, RTP peer or
+/// encoded-video data channel. Native libwebrtc owns loss recovery and decoding.
+type MediaPeer(server: Uri, roomName: string, identity: string, token: string, remoteIdentity: string) =
+    let room = new Room()
     let lifetime = new CancellationTokenSource()
-    let sendGate = new SemaphoreSlim(1, 1)
     let frames = Event<byte array>()
-    let frameGate = obj ()
-    let mutable closing = false
     let failed = Event<string>()
+    let gate = obj ()
+    let mutable pairing = NativeFrames.empty
+    let mutable stream: VideoStream option = None
+    let mutable receiving: Task = Task.CompletedTask
+    let mutable ended = false
 
-    let joined =
-        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let fail reason =
+        let first =
+            lock gate (fun () ->
+                if ended then
+                    false
+                else
+                    ended <- true
+                    true)
 
-    let mutable receiveTask: Task = Task.CompletedTask
-    let mutable videoAdded = false
+        if first then
+            lifetime.Cancel()
+            failed.Trigger reason
 
-    let send (message: SignalRequest) =
-        task {
-            do! sendGate.WaitAsync(lifetime.Token)
+    let pair update =
+        let output =
+            lock gate (fun () ->
+                if ended then
+                    None
+                else
+                    let state, output = update pairing
+                    pairing <- state
+                    output)
 
-            try
-                let bytes = message.ToByteArray()
-                do! socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Binary, true, lifetime.Token)
-            finally
-                sendGate.Release() |> ignore
-        }
+        output |> Option.iter frames.Trigger
 
-    let receive () =
-        task {
-            use buffer = new MemoryStream()
-            let bytes = Array.zeroCreate<byte> 16384
-            let mutable completed = false
-
-            while not completed do
-                let! packet = socket.ReceiveAsync(bytes.AsMemory(), lifetime.Token)
-
-                if packet.MessageType = WebSocketMessageType.Close then
-                    raise (IOException "LiveKit media signaling closed")
-
-                if packet.MessageType <> WebSocketMessageType.Binary then
-                    invalidOp "Expected LiveKit protobuf signaling"
-
-                buffer.Write(bytes, 0, packet.Count)
-
-                if buffer.Length > 1024L * 1024L then
-                    invalidOp "LiveKit signaling exceeds bound"
-
-                completed <- packet.EndOfMessage
-
-            return SignalResponse.Parser.ParseFrom(buffer.ToArray())
-        }
-
-    let pump () =
+    let receive (video: VideoStream) =
         task {
             try
-                while not lifetime.IsCancellationRequested do
-                    let! message = receive ()
+                let iterator = video.GetAsyncEnumerator(lifetime.Token)
 
-                    match message.MessageCase with
-                    | SignalResponse.MessageOneofCase.Join ->
-                        if
-                            message.Join.Room.Name <> roomName
-                            || message.Join.Participant.Identity <> identity
-                        then
-                            invalidOp "LiveKit media room identity changed"
+                try
+                    let mutable running = true
 
-                        joined.TrySetResult() |> ignore
-                    | SignalResponse.MessageOneofCase.Offer ->
-                        if
-                            not videoAdded
-                            && message.Offer.Sdp.Contains("m=video ", StringComparison.Ordinal)
-                        then
-                            peer.addTrack (
-                                MediaStreamTrack(
-                                    SDPMediaTypesEnum.video,
-                                    false,
-                                    List<SDPAudioVideoMediaFormat>(
-                                        [ SDPAudioVideoMediaFormat(SDPMediaTypesEnum.video, 98, "H265", 90000, 0, null) ]
-                                    ),
-                                    MediaStreamStatusEnum.RecvOnly
-                                )
+                    while running do
+                        let! more = iterator.MoveNextAsync().AsTask()
+                        running <- more
+
+                        if more then
+                            let frame = iterator.Current
+
+                            let metadata =
+                                frame.Metadata
+                                |> Option.ofObj
+                                |> Option.defaultWith (fun () ->
+                                    invalidOp "Native H.265 frame lacks capture identity; matching publisher required")
+
+                            let binding = metadata.UserData.ToByteArray()
+
+                            if
+                                binding.Length <> 48
+                                || frame.Frame.Width <> 1920
+                                || frame.Frame.Height <> 1200
+                                || frame.Frame.Type <> LiveKit.Proto.VideoBufferType.Bgra
+                            then
+                                invalidOp "Invalid native H.265 capture binding or pixels"
+
+                            pair (
+                                NativeFrames.decoded
+                                    { Generation = Guid(binding[..15])
+                                      Sequence = int64 metadata.FrameId
+                                      HeaderDigest = binding[16..]
+                                      Bgra = frame.Frame.Data.ToArray() }
                             )
+                finally
+                    iterator.DisposeAsync().AsTask().GetAwaiter().GetResult()
 
-                            peer.MaxReconstructedVideoFrameSize <- 8 * 1024 * 1024
-                            videoAdded <- true
-
-                        let result =
-                            peer.setRemoteDescription (
-                                RTCSessionDescriptionInit(``type`` = RTCSdpType.offer, sdp = message.Offer.Sdp)
-                            )
-
-                        if result <> SetDescriptionResultEnum.OK then
-                            invalidOp $"LiveKit video offer rejected: {result}"
-
-                        let answer = peer.createAnswer ()
-                        do! peer.setLocalDescription answer
-                        do! send (SignalRequest(Answer = SessionDescription(Type = "answer", Sdp = answer.sdp)))
-                    | SignalResponse.MessageOneofCase.Trickle when message.Trickle.Target = SignalTarget.Subscriber ->
-                        let mutable candidate = Unchecked.defaultof<RTCIceCandidateInit>
-
-                        if RTCIceCandidateInit.TryParse(message.Trickle.CandidateInit, &candidate) then
-                            peer.addIceCandidate candidate
-                    | SignalResponse.MessageOneofCase.Leave -> invalidOp "LiveKit media participant was removed"
-                    | _ -> ()
+                if not lifetime.IsCancellationRequested then
+                    fail "Native LiveKit video track ended"
             with
-            | _ when lifetime.IsCancellationRequested -> ()
-            | error ->
-                joined.TrySetException(error) |> ignore
-                failed.Trigger error.Message
-                lifetime.Cancel()
+            | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
+            | error -> fail error.Message
         }
 
     do
-        peer.add_OnVideoFrameReceived (fun _ _ payload _ ->
-            lock frameGate (fun () ->
-                if not closing then
-                    frames.Trigger payload))
+        room.DataReceived.Add(fun packet ->
+            if packet.Topic = "axol.video.frame.v1" then
+                try
+                    if
+                        (packet.Participant |> Option.ofObj |> Option.map _.Identity)
+                        <> Some remoteIdentity
+                    then
+                        invalidOp "Unexpected native video metadata sender"
 
-        peer.add_onicecandidate (fun candidate ->
-            if not lifetime.IsCancellationRequested && socket.State = WebSocketState.Open then
-                send (
-                    SignalRequest(
-                        Trickle = TrickleRequest(CandidateInit = candidate.toJSON (), Target = SignalTarget.Subscriber)
-                    )
-                )
-                |> ignore)
+                    pair (NativeFrames.header packet.Data)
+                with error ->
+                    fail error.Message)
+
+        room.TrackSubscribed.Add(fun args ->
+            try
+                if
+                    args.Participant.Identity <> remoteIdentity
+                    || args.Publication.Name <> "axol-mosaic-h265"
+                    || args.Track.Kind <> LiveKit.Proto.TrackKind.KindVideo
+                then
+                    invalidOp "Unexpected native video track"
+
+                if
+                    args.Publication.MimeType <> ""
+                    && not (args.Publication.MimeType.Equals("video/H265", StringComparison.OrdinalIgnoreCase))
+                then
+                    invalidOp $"Native LiveKit negotiated {args.Publication.MimeType}, expected H.265"
+
+                lock gate (fun () ->
+                    if stream.IsSome then
+                        invalidOp "Duplicate native video track"
+
+                    let video =
+                        new VideoStream(args.Track, Nullable LiveKit.Proto.VideoBufferType.Bgra, 1)
+
+                    stream <- Some video
+                    receiving <- receive video)
+            with error ->
+                fail error.Message)
+
+        room.Reconnecting.Add(fun _ -> fail "Native LiveKit video reconnecting; reconnect explicitly")
+
+        room.Disconnected.Add(fun reason ->
+            if not lifetime.IsCancellationRequested then
+                fail $"Native LiveKit video disconnected: {reason}")
 
     member _.Frames = frames.Publish
     member _.Failed = failed.Publish
 
     member _.StartAsync(cancellation: CancellationToken) =
         task {
-            let endpoint = UriBuilder(server)
-            endpoint.Path <- "/rtc"
+            let rtc =
+                LiveKit.Proto.RtcConfig(IceTransportType = LiveKit.Proto.IceTransportType.TransportAll)
 
-            endpoint.Query <-
-                $"access_token={Uri.EscapeDataString token}&auto_subscribe=1&protocol=15&sdk=axol-encoded&version=1"
+            let discovery = LiveKit.Proto.IceServer()
+            discovery.Urls.Add($"stun:{server.Host}:7882")
+            rtc.IceServers.Add discovery
 
-            do! socket.ConnectAsync(endpoint.Uri, cancellation)
-            receiveTask <- pump ()
-            do! joined.Task.WaitAsync(TimeSpan.FromSeconds 10., cancellation)
+            do!
+                room
+                    .ConnectAsync(string server, token, RoomOptions(AutoSubscribe = true, RtcConfig = rtc))
+                    .WaitAsync(cancellation)
 
-            task {
-                try
-                    while not lifetime.IsCancellationRequested do
-                        do! Task.Delay(5000, lifetime.Token)
-                        do! send (SignalRequest(Ping = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
-                with :? OperationCanceledException ->
-                    ()
-            }
-            |> ignore
+            if
+                room.Name <> roomName
+                || (room.LocalParticipant |> Option.ofObj |> Option.map _.Identity)
+                   <> Some identity
+            then
+                invalidOp "Native LiveKit media identity changed"
         }
 
     member _.StopAsync() =
         task {
-            lock frameGate (fun () -> closing <- true)
+            lock gate (fun () ->
+                ended <- true
+                pairing <- NativeFrames.empty)
+
             lifetime.Cancel()
-            peer.Close "Session ending"
-            socket.Abort()
-            do! receiveTask
-            socket.Dispose()
+            stream |> Option.iter _.Dispose()
+            do! receiving
+            do! room.DisconnectAsync()
+            room.Dispose()
         }

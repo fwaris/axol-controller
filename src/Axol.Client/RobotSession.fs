@@ -443,6 +443,7 @@ type SshRobotSession
                       "arm_server.py"
                       "arm_authority.py"
                       "remote_link.py"
+                      "task_completion.py"
                       "task_executor.py"
                       "pose_history.py"
                       "cartesian_preview.py"
@@ -610,7 +611,7 @@ type SshRobotSession
 
                 let remote =
                     ssh.CreateCommand(
-                        $"sudo -S -p '__AXOL_SUDO_PASSWORD__' -- python3 -u '{directory}/session.py' run --stdin-control --port {settings.RemotePort} --remote-timeout-ms {settings.RemoteTimeoutMilliseconds}{flags}"
+                        $"sudo -S -p '__AXOL_SUDO_PASSWORD__' -- python3 -u '{directory}/session.py' run --stdin-control --port {settings.RemotePort} --remote-timeout-ms {settings.RemoteTimeoutMilliseconds} --endpoint-joint-degrees {EndpointJointTolerance.format (EndpointJointTolerance.require settings.EndpointJointToleranceDegrees)}{flags}"
                     )
 
                 command <- Some remote

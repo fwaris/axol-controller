@@ -420,6 +420,26 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(reply['ok']);self.backend.enable.assert_not_awaited()
         self.assertEqual('Fixture latched fault',self.c.state.fault)
 
+    async def test_sdk_initialization_failure_returns_bounded_diagnostics_without_task_start(self):
+        await self.prepare('arms')
+        failure = "Fixture SDK initialization failure"
+        self.backend.enable_policy = AsyncMock(side_effect=RuntimeError(failure))
+        for i in range(40):self.c.tasks.diagnostic('fixture', index=i)
+        reply = await self.send('task_operator_prepare', mode='arms', token=str(uuid.uuid4()), initialize_grippers=True)
+        self.assertTrue(reply['ok'], reply['error'])
+        await self.c.operation
+        receipt = self.c.policy_delivery
+        self.assertEqual('failed', receipt['stage'])
+        self.assertEqual(failure, receipt['reason'])
+        self.assertLessEqual(len(receipt['diagnostics']), 24)
+        event = receipt['diagnostics'][-1]
+        self.assertEqual('sdk_enable_failed', event['kind'])
+        self.assertEqual('initialize_grippers', event['operation'])
+        self.assertEqual(failure, event['reason'])
+        self.assertEqual(failure, self.c.state.fault)
+        self.assertFalse(self.c.policy_initialized)
+        self.assertIsNone(self.c.tasks.run)
+
     async def test_preview_does_not_enable_or_initialize_and_failure_is_reported(self):
         self.c.planning_session.request=AsyncMock(return_value=dict(ok=False,error='Fixture geometry rejection'))
         reply=await self.send('task_operator_preview',request_id=str(uuid.uuid4()),destination='vr_ready',table_mode='model_led',workspace=None)

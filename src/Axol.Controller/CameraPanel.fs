@@ -31,8 +31,19 @@ type private CameraTileLayout =
     | HeadBesideWrists
     | CamerasInRow
 
+type CameraPresentationView =
+    { Slot: string
+      Sequence: int64
+      AgeMilliseconds: float }
+
+type CameraPresentationStatistics =
+    { PresentedFrames: int64
+      BlankTransitions: int64
+      MaxPresentationGapMilliseconds: float
+      Views: CameraPresentationView list }
+
 /// Framework boundary: images update outside Elmish, with one pending decoded frame per camera.
-type CameraPanel(video: VideoRuntime) as this =
+type CameraPanel(video: VideoRuntime, ?diagnostic: CameraPresentationStatistics -> unit) as this =
     inherit Grid(RowDefinitions = RowDefinitions("Auto,Auto,*,Auto,Auto"))
     let timer = DispatcherTimer(Interval = TimeSpan.FromMilliseconds 100.0)
 
@@ -107,6 +118,9 @@ type CameraPanel(video: VideoRuntime) as this =
     let mutable lastPresentation = Map.empty<CameraSlot, int64>
     let mutable maxPresentationGap = 0.
     let mutable lastDiagnostic = Stopwatch.GetTimestamp()
+    let mutable lastHealthDiagnostic = Stopwatch.GetTimestamp()
+    let mutable lastCounterRefresh = 0L
+    let mutable displayedCounters: Map<CameraSlot, int64> = Map.empty
 
     let diagnosticPath =
         Environment.GetEnvironmentVariable "AXOL_VIDEO_DIAGNOSTICS_PATH" |> Option.ofObj
@@ -168,6 +182,7 @@ type CameraPanel(video: VideoRuntime) as this =
 
         image.Source <- null
         presented <- Map.remove slot presented
+        displayedCounters <- Map.remove slot displayedCounters
 
         shown
         |> Map.tryFind slot
@@ -176,6 +191,10 @@ type CameraPanel(video: VideoRuntime) as this =
         shown <- Map.remove slot shown
 
     let presentState () =
+        if Stopwatch.GetElapsedTime(lastCounterRefresh).TotalSeconds >= 1. then
+            displayedCounters <- presented |> Map.map (fun _ frame -> frame.Sequence)
+            lastCounterRefresh <- Stopwatch.GetTimestamp()
+
         summary.Text <-
             match state with
             | VideoStopped -> "Connect to view cameras. Wheels stay disarmed."
@@ -212,7 +231,13 @@ type CameraPanel(video: VideoRuntime) as this =
                         | DisabledCamera -> "DISABLED"
                         | CameraFault _ -> "FAULT"
 
-                    status.Text <- $"{condition} · {feed.Serial}\n{feed.Detail}"
+                    let counter =
+                        displayedCounters
+                        |> Map.tryFind slot
+                        |> Option.map (fun sequence -> $" · frame {sequence}")
+                        |> Option.defaultValue ""
+
+                    status.Text <- $"{condition} · {feed.Serial}\n{feed.Detail}{counter}"
 
                     if feed.Condition = UnassignedCamera || feed.Condition = DisabledCamera then
                         clear slot (FeedUnavailable feed.Condition)
@@ -388,6 +413,23 @@ type CameraPanel(video: VideoRuntime) as this =
             // Apply fresh decoded frames before deciding whether a displayed
             // image expired. A delayed UI tick must not flash an old frame clear.
             presentState ()
+
+            if Stopwatch.GetElapsedTime(lastHealthDiagnostic).TotalSeconds >= 5. then
+                diagnostic
+                |> Option.iter (fun report ->
+                    report
+                        { PresentedFrames = presentedFrames
+                          BlankTransitions = blankTransitions
+                          MaxPresentationGapMilliseconds = maxPresentationGap
+                          Views =
+                            presented
+                            |> Map.toList
+                            |> List.map (fun (slot, frame) ->
+                                { Slot = CameraSlot.label slot
+                                  Sequence = frame.Sequence
+                                  AgeMilliseconds = Stopwatch.GetElapsedTime(frame.ReceivedAt).TotalMilliseconds }) })
+
+                lastHealthDiagnostic <- Stopwatch.GetTimestamp()
         finally
             images |> List.iter release
 

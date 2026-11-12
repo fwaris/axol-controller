@@ -7,6 +7,27 @@ open System.Text
 open System.Text.Json
 open System.Text.RegularExpressions
 
+/// Uniform completion tolerance for all fourteen task arm joints, separate from live tracking.
+type EndpointJointTolerance = private EndpointJointTolerance of float
+
+module EndpointJointTolerance =
+    let defaults = EndpointJointTolerance 0.60
+
+    let degrees (EndpointJointTolerance value) : float = value
+
+    let create (value: float) : Result<EndpointJointTolerance, string> =
+        if Double.IsFinite value && value >= 0.10 && value <= 1.00 then
+            Ok(EndpointJointTolerance value)
+        else
+            Error "Task endpoint joint tolerance must be between 0.10 and 1.00 degrees."
+
+    let require (value: float) : EndpointJointTolerance =
+        create value
+        |> Result.defaultWith (fun reason -> invalidArg (nameof value) reason)
+
+    let format (value: EndpointJointTolerance) : string =
+        (degrees value).ToString("R", Globalization.CultureInfo.InvariantCulture)
+
 type LoginSecrets(password: string, sudoPassword: string) =
     member _.Password = password
     member _.SudoPassword = sudoPassword
@@ -20,6 +41,7 @@ type ConnectionSettings =
       LocalPort: int
       RemotePort: int
       RemoteTimeoutMilliseconds: int
+      EndpointJointToleranceDegrees: float
       RememberPassword: bool
       SameSudoPassword: bool
       HostKey: string
@@ -35,6 +57,7 @@ module ConnectionSettings =
           LocalPort = 8766
           RemotePort = 8766
           RemoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds RemoteLinkTimeout.defaults
+          EndpointJointToleranceDegrees = EndpointJointTolerance.degrees EndpointJointTolerance.defaults
           RememberPassword = true
           SameSudoPassword = true
           HostKey = ""
@@ -56,6 +79,11 @@ module ConnectionSettings =
             Error "Ports must be between 1 and 65535."
         elif RemoteLinkTimeout.create settings.RemoteTimeoutMilliseconds |> Result.isError then
             Error "Remote link timeout must be between 100 and 1,000 ms."
+        elif
+            EndpointJointTolerance.create settings.EndpointJointToleranceDegrees
+            |> Result.isError
+        then
+            Error "Task endpoint joint tolerance must be between 0.10 and 1.00 degrees."
         elif String.IsNullOrEmpty secrets.Password then
             Error "Enter the SSH password in Settings."
         elif not settings.SameSudoPassword && String.IsNullOrEmpty secrets.SudoPassword then
@@ -202,10 +230,17 @@ type SettingsRepository(path: string, vault: ICredentialStore) =
 
                 use document = JsonDocument.Parse json
 
-                match document.RootElement.TryGetProperty "RemoteTimeoutMilliseconds" with
+                let restored =
+                    match document.RootElement.TryGetProperty "RemoteTimeoutMilliseconds" with
+                    | false, _ ->
+                        { restored with
+                            RemoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds RemoteLinkTimeout.defaults }
+                    | _ -> restored
+
+                match document.RootElement.TryGetProperty "EndpointJointToleranceDegrees" with
                 | false, _ ->
                     { restored with
-                        RemoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds RemoteLinkTimeout.defaults }
+                        EndpointJointToleranceDegrees = EndpointJointTolerance.degrees EndpointJointTolerance.defaults }
                 | _ -> restored
             else
                 ConnectionSettings.defaults

@@ -315,6 +315,39 @@ module ControllerView =
                   [ ContentControl.create [ Grid.column 0; ContentControl.content controls ]
                     ContentControl.create [ Grid.column 1; ContentControl.content cameras ] ] ]
 
+    let taskCompletionSettings (model: Model) dispatch : IView =
+        let value = model.Settings.EndpointJointToleranceDegrees
+
+        let choices =
+            value :: [ for step in 2..20 -> float step / 20. ] |> List.distinct |> List.sort
+
+        StackPanel.create
+            [ StackPanel.spacing 6.
+              StackPanel.children
+                  [ label "Task endpoint joint tolerance (degrees)" text 14.
+                    ComboBox.create
+                        [ ComboBox.name "EndpointJointTolerance"
+                          ComboBox.dataItems (
+                              choices
+                              |> List.map (fun value ->
+                                  value.ToString("F2", Globalization.CultureInfo.InvariantCulture))
+                          )
+                          ComboBox.selectedIndex (choices |> List.findIndex ((=) value))
+                          ComboBox.isEnabled (model.Session.Stage = Offline)
+                          ComboBox.onSelectedIndexChanged (fun index ->
+                              if index >= 0 && index < choices.Length && choices[index] <> value then
+                                  dispatch (EndpointJointToleranceChanged choices[index])) ]
+                    :> IView
+                    label
+                        "All 14 arm joints. Default 0.60 degrees. Disconnect to edit; saves automatically and applies on reconnect."
+                        muted
+                        12.
+                    label
+                        "Task completion only. Live tracking, hand position/orientation and clearance checks remain separate."
+                        muted
+                        12. ] ]
+        :> IView
+
     let connectionSettings (model: Model) dispatch =
         let settings = model.Settings
         let offline = model.Session.Stage = Offline

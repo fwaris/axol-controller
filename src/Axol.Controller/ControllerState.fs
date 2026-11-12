@@ -291,6 +291,7 @@ type Msg =
     | PolicyServerStarted of Result<string, string>
     | SettingsChanged of ConnectionSettings
     | RemoteTimeoutChanged of int
+    | EndpointJointToleranceChanged of float
     | HostChanged of string
     | UsernameChanged of string
     | UseSshPasswordForSudoChanged of bool
@@ -1297,6 +1298,18 @@ module ControllerState =
                         (SettingsChanged
                             { model.Settings with
                                 RemoteTimeoutMilliseconds = value })
+                        model
+
+                next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
+        | EndpointJointToleranceChanged value when model.Session.Stage = Offline ->
+            match EndpointJointTolerance.create value with
+            | Error reason -> { model with Error = Some reason }, []
+            | Ok _ ->
+                let next, effects =
+                    updateCore
+                        (SettingsChanged
+                            { model.Settings with
+                                EndpointJointToleranceDegrees = value })
                         model
 
                 next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]

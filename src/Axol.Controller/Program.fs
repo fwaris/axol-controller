@@ -96,7 +96,13 @@ type MainWindow
     let workspace = defaultArg armWorkspace (ArmWorkspace.Default())
     let http = new Net.Http.HttpClient()
     let chat = defaultArg armChat (CosmosArmChat(http) :> IArmChat)
-    let cameras = CameraPanel(video)
+
+    let cameras =
+        CameraPanel(
+            video,
+            diagnostic = fun statistics -> logs.Write(LogInformation, "camera", "presentation", box statistics)
+        )
+
     let motionCanvas = MotionCanvas()
 
     let taskServices =
@@ -147,7 +153,8 @@ type MainWindow
                 (fun settings ->
                     LocalSimulationSession(
                         planningHost = planningHost,
-                        remoteTimeoutMilliseconds = settings.RemoteTimeoutMilliseconds
+                        remoteTimeoutMilliseconds = settings.RemoteTimeoutMilliseconds,
+                        endpointJointToleranceDegrees = settings.EndpointJointToleranceDegrees
                     )
                     :> IRobotSession)
         )

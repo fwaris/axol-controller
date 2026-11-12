@@ -354,7 +354,8 @@ async def serve(args):
         nonlocal owner, captures, native_captures
         try:
             hello = json.loads(await asyncio.wait_for(socket.recv(), 5))
-            if hello != {"version": 1, "kind": "hello", "token": token}:
+            delivery=hello.pop('delivery','ordered')
+            if delivery not in ('ordered','rtp') or (delivery=='rtp' and socket.request.path!='/stream') or hello != {"version": 1, "kind": "hello", "token": token}:
                 await socket.close(1008, "Invalid camera session")
                 return
             if not args.simulate and socket.request.path != "/stream":
@@ -369,7 +370,7 @@ async def serve(args):
                 owner = socket
                 from video_stream import stream
                 try:
-                    await stream(socket, specs, args.simulate, args.lock_fd, native_captures)
+                    await stream(socket, specs, args.simulate, args.lock_fd, native_captures, rtp=delivery=="rtp")
                 except Exception as error:
                     await socket.close(1011, str(error)[:120])
                 finally:

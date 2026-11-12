@@ -1,0 +1,81 @@
+diff --git a/livekit/src/room/mod.rs b/livekit/src/room/mod.rs
+index e0f7a3c..ee04f6a 100644
+--- a/livekit/src/room/mod.rs
++++ b/livekit/src/room/mod.rs
+@@ -1379,11 +1379,14 @@ impl RoomSession {
+                     );
+                     track_id = resolved_track_id.into();
+                 } else {
+-                    log::warn!(
+-                        "could not resolve track_id for mid={}, using track.id()={}",
+-                        mid,
+-                        track_id
+-                    );
++                    // Some SFU offers arrive before the single-PC MID map.
++                    // Use the authenticated MSID track SID, as dual-PC mode does;
++                    // add_subscribed_media_track still resolves the publication.
++                    if stream_id.starts_with("TR") {
++                        track_id = stream_id.into();
++                    } else {
++                        log::warn!("could not resolve track_id for mid={}", mid);
++                    }
+                 }
+             }
+         } else if stream_id.starts_with("TR") {
+diff --git a/webrtc-sys/build.rs b/webrtc-sys/build.rs
+index 3791253..de60217 100644
+--- a/webrtc-sys/build.rs
++++ b/webrtc-sys/build.rs
+@@ -136,6 +136,7 @@ fn main() {
+     println!("cargo:rustc-link-lib=static=webrtc");
+     match target_os.as_str() {
+         "windows" => {
++            builder.file("src/h265_decoder.cpp").include(env::var("LK_FFMPEG_INCLUDE").expect("LK_FFMPEG_INCLUDE required for Axol H265"));
+             println!("cargo:rustc-link-lib=dylib=msdmo");
+             println!("cargo:rustc-link-lib=dylib=wmcodecdspuuid");
+             println!("cargo:rustc-link-lib=dylib=dmoguids");
+@@ -658,3 +659,4 @@ fn add_gio_headers(builder: &mut cc::Build) {
+     let glib_path_config = glib_path_config.join("glib-2.0/include");
+     builder.include(&glib_path_config);
+ }
++
+diff --git a/webrtc-sys/src/video_decoder_factory.cpp b/webrtc-sys/src/video_decoder_factory.cpp
+index d22ae70..9bc60d6 100644
+--- a/webrtc-sys/src/video_decoder_factory.cpp
++++ b/webrtc-sys/src/video_decoder_factory.cpp
+@@ -15,6 +15,9 @@
+  */
+ 
+ #include "livekit/video_decoder_factory.h"
++#ifdef _WIN32
++#include "h265_decoder.h"
++#endif
+ 
+ #include <modules/video_coding/codecs/av1/av1_svc_config.h>
+ #include "api/environment/environment.h"
+@@ -101,6 +104,9 @@ std::vector<webrtc::SdpVideoFormat> VideoDecoderFactory::GetSupportedFormats()
+                    supported_formats.end());
+   }
+ 
++#ifdef _WIN32
++  if (AxolH265DecoderAvailable()) formats.push_back(webrtc::SdpVideoFormat("H265"));
++#endif
+   formats.push_back(webrtc::SdpVideoFormat(webrtc::kVp8CodecName));
+   for (const webrtc::SdpVideoFormat& format :
+        webrtc::SupportedVP9DecoderCodecs())
+@@ -164,6 +170,10 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
+     }
+   }
+ 
++#ifdef _WIN32
++  if (absl::EqualsIgnoreCase(format.name, "H265") && AxolH265DecoderAvailable())
++    return CreateAxolH265Decoder();
++#endif
+   if (absl::EqualsIgnoreCase(format.name, webrtc::kVp8CodecName))
+     return webrtc::CreateVp8Decoder(env);
+   if (absl::EqualsIgnoreCase(format.name, webrtc::kVp9CodecName))
+@@ -185,3 +195,4 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
+ }
+ 
+ }  // namespace livekit_ffi
++

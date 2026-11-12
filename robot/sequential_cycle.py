@@ -1,15 +1,17 @@
 """Observe/move/hold contract and progress evidence. No motor authority."""
 import math
+from dataclasses import dataclass
 import numpy as np
+from task_completion import DEFAULT_JOINT_DEGREES, validate_joint_degrees
 
 STRATEGY = 'observe_move_hold_v1'
 MAX_SECONDS = 4.
 MAX_TRAVEL = .010
-ENDPOINT_HOLD_VERSION = 1
-ENDPOINT_HOLD_SECONDS = .75
+ENDPOINT_HOLD_VERSION = 2
+ENDPOINT_HOLD_SECONDS = 1.5
 SETTLED_SECONDS = .20
 # Task completion tolerance; the live two-degree tracking stop is unchanged.
-SETTLED_JOINT_DEGREES = .50
+SETTLED_JOINT_DEGREES = DEFAULT_JOINT_DEGREES
 SETTLED_ORIENTATION_DEGREES = .60
 SETTLED_POSITION_MM = 2.
 SETTLED_JAW_ERROR = .01
@@ -70,8 +72,34 @@ def validate_bounds(model, plan):
     return travel.tolist()
 
 
-def endpoint_response(model, measured, target, minimum):
+
+@dataclass(frozen=True)
+class EndpointSettling:
+    since: float | None = None
+    last_feedback: float | None = None
+    stable_seconds: float = 0.
+    longest_seconds: float = 0.
+    last_failure: dict | None = None
+
+
+def advance_settling(previous, response, feedback_time, hold_started):
+    """Count distinct, fresh measured feedback, never repeated control-loop reads."""
+    if feedback_time < hold_started or (previous.last_feedback is not None
+                                        and feedback_time <= previous.last_feedback):
+        return previous
+    continuous=(previous.last_feedback is not None
+                and feedback_time-previous.last_feedback <= .1+1e-9)
+    since=(previous.since if continuous else None) if response['settled'] else None
+    if response['settled'] and since is None:
+        since=feedback_time
+    stable=feedback_time-since if since is not None else 0.
+    return EndpointSettling(since,feedback_time,stable,max(previous.longest_seconds,stable),
+                            previous.last_failure if response['settled'] else dict(response))
+
+
+def endpoint_response(model, measured, target, minimum, joint_tolerance=SETTLED_JOINT_DEGREES):
     """Completion evidence, separate from the unchanged two-degree live stop."""
+    joint_tolerance=validate_joint_degrees(joint_tolerance)
     measured,target=np.asarray(measured),np.asarray(target)
     error=describe(model,measured,target)
     joint=error['maximum_joint_change_deg']
@@ -83,20 +111,21 @@ def endpoint_response(model, measured, target, minimum):
         from tip_height import lows,MARGIN
         values=lows(model,model.transforms(measured[np.r_[0:7,8:15]]))
         clearance=min(float(height) for _,height in values)-(minimum+MARGIN)
-    return dict(settled=(joint<=SETTLED_JOINT_DEGREES and position<=SETTLED_POSITION_MM
+    return dict(settled=(joint<=joint_tolerance and position<=SETTLED_POSITION_MM
                         and orientation<=SETTLED_ORIENTATION_DEGREES and jaw<=SETTLED_JAW_ERROR
                         and (clearance is None or clearance>=SETTLED_CLEARANCE_M)),
-        joint_error_deg=joint,position_error_mm=position,orientation_error_deg=orientation,
+        joint_error_deg=joint,joint_tolerance_deg=joint_tolerance,position_error_mm=position,orientation_error_deg=orientation,
         jaw_error=jaw,surface_clearance_m=clearance)
 
 
-def endpoint_failure_summary(response):
+def endpoint_failure_summary(response, joint_tolerance=SETTLED_JOINT_DEGREES):
     """Explain every currently failing completion criterion, or the stable-time requirement."""
+    joint_tolerance=validate_joint_degrees(joint_tolerance)
     if not response:
         return 'endpoint feedback unavailable'
     failures=[]
     for key,limit,label,unit in (
-        ('joint_error_deg',SETTLED_JOINT_DEGREES,'joint error','deg'),
+        ('joint_error_deg',joint_tolerance,'joint error','deg'),
         ('position_error_mm',SETTLED_POSITION_MM,'hand position error','mm'),
         ('orientation_error_deg',SETTLED_ORIENTATION_DEGREES,'hand orientation error','deg'),
         ('jaw_error',SETTLED_JAW_ERROR,'jaw error','')):
@@ -109,6 +138,13 @@ def endpoint_failure_summary(response):
     if clearance is not None and (not math.isfinite(clearance) or clearance<SETTLED_CLEARANCE_M):
         failures.append(f'height clearance reserve {clearance*1000:.1f} mm (minimum {SETTLED_CLEARANCE_M*1000:.1f} mm)')
     if not failures:
+        stable=response.get('stable_seconds')
+        if stable is not None:
+            message=f'endpoint in tolerance for {stable:.3f} seconds (requires {SETTLED_SECONDS:.2f} seconds)'
+            previous=response.get('last_unsettled_error')
+            if previous:
+                message+='; last blocker: '+endpoint_failure_summary(previous,joint_tolerance)
+            return message
         return f'endpoint criteria were not continuously satisfied for {SETTLED_SECONDS:.2f} seconds'
     return '; '.join(failures)
 

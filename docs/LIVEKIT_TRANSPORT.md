@@ -1,23 +1,30 @@
 # LiveKit transport over Tailscale
 
-The current default uses `data_v1`: the original length-prefixed H.265 access
-units and capture metadata travel as reliable 8 KiB fragments on the separate
-media WebRTC room. The existing two-frame camera receipt window bounds delivery
-and supplies backpressure. The PC decodes the original bitstream once for
-display and inference. There is no transcoding or per-inference image transfer.
-Control and bulk retain their separate room connections. Reliable video delivery
-can stall on packet loss; image-age/skew guards and adaptive 10-to-5 fps behavior
-remain in place. This is a WebRTC data bridge, rather than RTP video publication.
+All controller traffic now joins **one session-scoped LiveKit room**. Control,
+media and bulk retain distinct participants/connections and explicit destination
+identities. The desktop's native video subscriber is a fourth desktop participant;
+with three robot workers this gives seven participants in one room. This reduces
+room management, not the number of peer connections. Independent queues and
+connections keep bulk reliability from sharing the control send gate.
 
-The retained optional `rtp_v1` experiment had a startup problem: the initial
-`LocalTrackPublication.mime_type` can be empty for a non-simulcast
-publication before SDP negotiation. Treating that as an incompatible codec
-closed the media worker and then the whole session during the November 9
-read-only check. Pending metadata is now allowed; an explicit incompatible
-MIME is still rejected. The robot requests the pinned pre-encoded H.265 backend
-and the experimental desktop encoded peer accepts only H.265. Successful decoded frames and
-their capture metadata verify the full media path, rather than an empty early
-publication field. See the upstream [publication sequence](https://github.com/livekit/rust-sdks/blob/main/livekit/src/room/participant/local_participant.rs).
+The default video uses **`rtp_v1` with native LiveKit H.265 decoding**. The robot
+publishes its pre-encoded mosaic as a normal video track, and the patched Windows
+`livekit_ffi.dll` receives and decodes it through .NET `Room` / `VideoStream`.
+There is no custom RTP/signaling peer or video-over-data fallback in production.
+The source, package versions, reproducible build and test results are documented
+in [Native LiveKit H.265](LIVEKIT_H265.md).
+
+Capture generation, frame ID and a SHA-256 header binding travel as negotiated
+native frame metadata. Only the matching small capture header uses a reliable
+data channel; encoded video uses RTP. Pending pixels/headers are bounded and
+never paired by arrival time. Preview and inference share the decoded stream,
+with no per-inference image transfer. Clock proofs, image-age/skew guards and
+adaptive 10-to-5 fps behavior remain in place. Existing explicit legacy tests
+retain `data_v1`; it is not selected automatically or used as a codec fallback.
+
+An initial publication MIME can be empty before negotiation. Pending metadata
+is allowed; an explicitly incompatible MIME or missing native capture identity
+ends the media session. No H.264/VP8 substitution is permitted.
 
 Select **Setup → Live transport → LiveKit · H.265 over Tailscale** while disconnected, save, then Connect. Connect remains read-only. **SSH tunnels** is the rollback option; transport changes require disconnecting and never restore movement authority.
 
@@ -27,31 +34,29 @@ The first rollout uses a local LiveKit SFU on the desktop PC. Signaling uses TCP
 flowchart LR
     C[Desktop app] <-->|WebRTC data: control and authority| S[Local LiveKit SFU]
     C <-->|WebRTC data: planning and bulk| S
-    S <-->|Three isolated room connections| R[Robot LiveKit workers]
+    S <-->|One room, independent participant links| R[Robot LiveKit workers]
     R <-->|Authenticated loopback protocols| A[Existing robot adapters]
     A -->|Encoded H.265 mosaic| R
-    S -->|WebRTC media data: bounded H.265 packets| B[Encoded receive bridge]
-    B --> F[Existing FFmpeg decoder]
-    F --> V[Camera tiles and timestamped inference buffer]
+    S -->|H.265 RTP video track| B[Native LiveKit VideoStream + H.265 decoder]
+    R -->|Small capture headers via SFU| B
+    B --> V[Camera tiles and timestamped inference buffer]
     C <-. SSH bootstrap, deployment and shutdown .-> A
 ```
 
-Control, media and bulk each have a separate SDK connection/room. Commands retain their existing session tokens, epochs, deadlines and acknowledgements. Authority updates use bounded non-retransmitted packets; application handshake messages use reliable delivery. Bulk messages are fragmented into 8 KB packets, with a 32 MB message bound and bounded reassembly. A peer-ready handshake prevents data arriving before authenticated participant registration.
+Control, media and bulk use separate SDK participant connections inside the same room. Commands retain their existing session tokens, epochs, deadlines and acknowledgements. Authority updates use bounded non-retransmitted packets; application handshake messages use reliable delivery. Bulk messages are fragmented into 8 KB packets, with a 32 MB message bound and bounded reassembly. A peer-ready handshake prevents data arriving before authenticated participant registration. Bootstrap version 2 explicitly negotiates `single_room_separate_links_v1`; the supervisor binds the room name to its session and verifies each worker joined that same room. Old topology bootstraps are rejected before service ownership is claimed. Topic names do not grant command authority: receivers still enforce the exact sender identity and permitted lane routes.
 
 SDK reconnect, participant loss or bridge failure ends the connection lifetime. Explicit reconnect and motion reactivation are required. Independent heartbeats, configured remote-link tolerance, robot-local watchdogs, tracking limits and trajectory validation are unchanged. Robot workers import no motor drivers and cannot mint movement authority. SSH still owns supervised startup/shutdown and service restoration, but it carries no regular video/control/planning payload in LiveKit mode.
 
 ## Preserving H.265
 
-The packaged .NET libwebrtc decoder does not advertise H.265. The default data
-bridge passes encoded access units directly to the existing FFmpeg decoder.
-The optional RTP experiment retains a SIPSorcery receive-only subscriber.
-Neither path substitutes VP8 or re-encodes camera images.
-
-Data mode preserves capture metadata in the original frame envelope; RTP mode
-uses UUID-tagged H.265 SEI metadata. Frame generation, camera identities,
-sequences and robot capture times remain intact. Missing/ambiguous metadata
-cannot become an inference observation. Backlogs are bounded; a slow receiver
-resumes at a recovery keyframe and retains the last display image through gaps.
+The patched native Windows decoder factory advertises and decodes H.265 using
+our pinned LGPL FFmpeg runtime. The app consumes decoded BGRA through standard
+LiveKit VideoStream; the Jetson's original encoded video is never transcoded.
+Native frame metadata plus its hashed capture header preserves generation,
+camera identities, sequences and robot capture times. Missing or mismatched
+provenance cannot become an inference observation. VideoStream and local
+presentation queues are bounded; native WebRTC handles RTP recovery and the
+UI retains the last display image through brief gaps.
 
 On camera startup, the head stereo pair preserves already-enabled automatic exposure/gain without resetting metering. The qualified ZED X Mini requests ISP denoising 75. No software brightening is applied: display and inference receive the same sensor pixels. Camera workers keep one latest `camera-<slot>-diagnostics.json` file per assigned slot beside the deployed adapter. These bounded files record supported exposure/gain settings and native luminance every two seconds, plus before/after head initialization settings, so dim capture can be distinguished from encoding/display problems. Unsupported camera controls are reported without stopping otherwise healthy video.
 
@@ -72,7 +77,7 @@ The first script builds `Livekit.Rtc.Dotnet 0.1.7-axol.2` from the SHA256-pinned
 
 `Start-LiveKit.ps1` installs the pinned Windows SFU into `D:\s\axol-runtime\livekit`. Its default loopback mode is for local testing; stop that test server before first connecting through Tailscale. The app starts a Tailscale-bound managed server automatically. Configuration and API secrets have a user-only Windows ACL. Per-session robot tokens travel over authenticated SSH stdin, never command-line arguments or normal logs.
 
-The robot installer creates an isolated `~/.local/share/axol-controller/livekit-venv` (`livekit==1.2.1`, `websockets==15.0.1`) and uploads the pinned ARM64 FFI runtime. It does not update the installed Almond SDK. The FFI override supports the retained RTP experiment because the older native runtime bundled with Python 1.2.1 did not correctly publish pre-encoded H.265. RTP mode rejects an explicitly incompatible published MIME; the default data mode does not publish a video track.
+The robot installer creates an isolated `~/.local/share/axol-controller/livekit-venv` (`livekit==1.2.1`, `websockets==15.0.1`) and uploads the pinned ARM64 FFI runtime. It does not update the installed Almond SDK. The FFI override supports pre-encoded H.265 publication. The Windows package is 0.1.7-axol.4; the ARM64 FFI remains the pinned upstream 0.13.4 binary. RTP mode rejects an explicitly incompatible published MIME and requests timestamp/frame-ID/user-data metadata features.
 
 Planner forwarding keeps 8 KiB blocks in a bounded 1 MiB inbox. This permits
 normal reliable-data bursts while the consumer wakes; the former four-message
@@ -99,3 +104,34 @@ cup-task Cartesian Preview resolved 30 of 32 targets and passed complete joint
 trajectory validation. The arm channel remained `ReadOnlyArms`, epoch 1. This
 checks transport and read-only planning; no motors were enabled or movement
 started, and it does not establish manipulation success or a latency percentile.
+
+## Single-room verification (2026-11-11)
+
+The isolated native integration test audited exactly one room, seven participants
+and one H.265 track. It round-tripped 2,000,000 bytes unchanged while 33 native
+decoded frames and simulated disarmed control were active. Three repeated
+read-only control reconnects succeeded. The purpose-route and sender checks,
+500 ms remote authority budget, independent heartbeats, robot-local feedback,
+tracking, collision and watchdog checks are unchanged. Separate participant
+connections do not reserve network bandwidth; congestion can still cause a
+controlled stop at the configured deadline.
+
+This follows LiveKit's [room/participant/track model](https://docs.livekit.io/intro/basics/rooms-participants-tracks/).
+Consolidating the seven participants into fewer connections would be a separate
+change to scheduling, congestion and failure isolation, and is not implied by
+using one room.
+
+The matching live app/adapter also passed a read-only server audit: one active
+Axol room, seven participants (two control, two media, two bulk and one native
+video subscriber) and one H.265 track. Live video remained at 10 fps through a
+fresh Cartesian Preview; its bounded preview trajectory passed full validation
+and execution remained disabled. A representative 119-second camera diagnostic
+had 1,125 frames including startup, a trusted capture clock, 312 ms current
+image-age upper estimate and 477 ms maximum. These are frame-age measurements,
+not RTT or movement-authority percentiles. No physical movement was requested.
+
+Final validation for this topology: **564 F# tests passed**. Python ran **560
+tests**, with **543 passed and 17 skipped**. The benchmark consumer and matching
+Debug/Release builds passed; Fantomas and `git diff --check` were clean. The
+updated adapter was deployed by the standard authenticated bootstrap and the
+app was left connected read-only with a validated Cartesian Preview.

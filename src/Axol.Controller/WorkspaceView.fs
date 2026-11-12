@@ -290,7 +290,8 @@ module WorkspaceView =
                   details
                       "SetupAdvanced"
                       "Advanced"
-                      [ label "Scene height clearance" 16. false
+                      [ ControllerView.taskCompletionSettings model dispatch
+                        label "Scene height clearance" 16. false
                         row
                             [ button
                                   "TipHeightOff"

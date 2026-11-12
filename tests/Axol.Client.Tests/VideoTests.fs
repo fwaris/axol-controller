@@ -110,6 +110,37 @@ module VideoTests =
                 video.StopAsync().GetAwaiter().GetResult()
         }
 
+    [<Fact>]
+    let ``Frame reads do not wait for a blocked lifecycle subscriber`` () =
+        task {
+            use simulator = new VideoSimulator(requiresPipeline = true)
+            let video = VideoRuntime()
+            use release = new Threading.ManualResetEventSlim(false)
+
+            let entered =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            video.Changed.Add (function
+                | VideoStreaming _ when entered.TrySetResult() -> release.Wait(TimeSpan.FromSeconds 2.) |> ignore
+                | _ -> ())
+
+            try
+                video.Start simulator.Access
+                do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                let timer = Stopwatch.StartNew()
+                let _, state = video.Snapshot
+                video.TakeFrames() |> ignore
+                video.PeekFrames() |> ignore
+                Assert.True(timer.Elapsed.TotalMilliseconds < 100., $"Frame reads waited {timer.Elapsed}")
+
+                match state with
+                | VideoStreaming _ -> ()
+                | other -> failwithf "Expected already-published state: %A" other
+            finally
+                release.Set()
+                video.StopAsync().GetAwaiter().GetResult()
+        }
+
     let private feeds =
         "\"feeds\":[{\"slot\":\"overhead\",\"serial\":\"1\",\"status\":\"live\",\"detail\":\"preview\"},{\"slot\":\"left_arm\",\"serial\":\"2\",\"status\":\"opening\",\"detail\":\"preview\"},{\"slot\":\"right_arm\",\"serial\":\"3\",\"status\":\"disabled\",\"detail\":\"preview\"}]"
 
@@ -407,6 +438,41 @@ module StreamClockTests =
                 Assert.All(video.PeekFrames().Values, fun frame -> Assert.True(frame.Sequence >= 8L))
                 Assert.Equal(before, fst video.Snapshot)
                 Assert.Empty failures
+            finally
+                video.StopAsync().GetAwaiter().GetResult()
+        }
+
+    [<Fact>]
+    let ``Healthy HEVC recovery resets the consecutive retry budget across five later hiccups`` () =
+        task {
+            use simulator = new VideoSimulator(hevc = true)
+            let video = VideoRuntime()
+
+            let access =
+                { simulator.Access with
+                    Token = "disconnect_repeated" }
+
+            let failures = System.Collections.Concurrent.ConcurrentQueue<string>()
+
+            video.Changed.Add (function
+                | VideoFailed reason -> failures.Enqueue reason
+                | _ -> ())
+
+            try
+                video.Start access
+                let before = fst video.Snapshot
+                let deadline = DateTime.UtcNow.AddSeconds 35.
+
+                while (video.PeekFrames() |> Map.forall (fun _ frame -> frame.Sequence < 40L))
+                      && DateTime.UtcNow < deadline
+                      && failures.IsEmpty do
+                    do! Task.Delay 50
+
+                Assert.Empty failures
+                let current = video.PeekFrames()
+                Assert.Equal(3, current.Count)
+                Assert.All(current.Values, fun frame -> Assert.True(frame.Sequence >= 40L))
+                Assert.Equal(before, fst video.Snapshot)
             finally
                 video.StopAsync().GetAwaiter().GetResult()
         }

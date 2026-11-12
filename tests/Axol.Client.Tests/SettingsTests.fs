@@ -166,3 +166,66 @@ module SettingsTests =
         Assert.Equal(57, RemoteLinkTimeout.outstandingCapacity extended)
         Assert.Equal(TimeSpan.FromMilliseconds 750., RemoteLinkTimeout.acknowledgementTimeout standard)
         Assert.Equal(TimeSpan.FromMilliseconds 1250., RemoteLinkTimeout.acknowledgementTimeout extended)
+
+
+    [<Theory>]
+    [<InlineData(0.10)>]
+    [<InlineData(0.60)>]
+    [<InlineData(0.85)>]
+    [<InlineData(1.00)>]
+    let ``endpoint tolerance persists independently of authority`` degrees =
+        let path =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString(), "settings.json")
+
+        let repository = SettingsRepository(path, MemoryVault())
+
+        repository.Save(
+            { ConnectionSettings.defaults with
+                EndpointJointToleranceDegrees = degrees
+                RemoteTimeoutMilliseconds = 1000 },
+            LoginSecrets("", "")
+        )
+
+        let restored, _ = repository.Load()
+        Assert.Equal(degrees, restored.EndpointJointToleranceDegrees)
+        Assert.Equal(1000, restored.RemoteTimeoutMilliseconds)
+        Assert.DoesNotContain("authority", File.ReadAllText path, StringComparison.OrdinalIgnoreCase)
+
+    [<Fact>]
+    let ``legacy endpoint settings default to point six and malformed explicit values stay invalid`` () =
+        let path =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString(), "settings.json")
+
+        Directory.CreateDirectory(Path.GetDirectoryName(path) |> Option.ofObj |> Option.get)
+        |> ignore
+
+        let repository = SettingsRepository(path, MemoryVault())
+
+        let json =
+            System.Text.Json.Nodes.JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize ConnectionSettings.defaults)
+            |> Option.ofObj
+            |> Option.get
+
+        json.AsObject().Remove("EndpointJointToleranceDegrees") |> ignore
+        File.WriteAllText(path, json.ToJsonString())
+        let restored, _ = repository.Load()
+        Assert.Equal(0.60, restored.EndpointJointToleranceDegrees)
+        json["EndpointJointToleranceDegrees"] <- System.Text.Json.Nodes.JsonValue.Create(0.)
+        File.WriteAllText(path, json.ToJsonString())
+        let invalid, _ = repository.Load()
+
+        Assert.True(
+            EndpointJointTolerance.create invalid.EndpointJointToleranceDegrees
+            |> Result.isError
+        )
+
+        for value in [ -0.1; 0.; 0.099; 1.001; Double.NaN; Double.PositiveInfinity ] do
+            Assert.True(EndpointJointTolerance.create value |> Result.isError)
+
+        let culture = Globalization.CultureInfo.CurrentCulture
+
+        try
+            Globalization.CultureInfo.CurrentCulture <- Globalization.CultureInfo "fr-FR"
+            Assert.Equal("0.6", EndpointJointTolerance.format (EndpointJointTolerance.require 0.6))
+        finally
+            Globalization.CultureInfo.CurrentCulture <- culture

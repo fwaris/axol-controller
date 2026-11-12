@@ -89,6 +89,15 @@ module TaskState =
         let work = stopCard AttentionTask reason model.Workspace
 
         { model with
+            Operator =
+                { model.Operator with
+                    Stage = OperatorInactive
+                    Token = None
+                    Intent = None
+                    Request = None
+                    PreviewDestination = None
+                    DepthRequest = None
+                    Notice = "Holding · select a mode to reactivate" }
             Workspace =
                 { work with
                     Run = None
@@ -287,7 +296,13 @@ module TaskState =
                            Some "observe_move_hold_v1"
                        else
                            None)
-                     endpoint_hold_version = (if run.Strategy = ObserveMoveHold then Some 1 else None)
+                     endpoint_hold_version = (if run.Strategy = ObserveMoveHold then Some 2 else None)
+                     endpoint_tolerance_version = (if run.Strategy = ObserveMoveHold then Some 1 else None)
+                     endpoint_joint_tolerance_degrees =
+                      (if run.Strategy = ObserveMoveHold then
+                           Some model.Settings.EndpointJointToleranceDegrees
+                       else
+                           None)
                      continuity_version = (if run.Stitching then Some 1 else None)
                      desktop_plan_version = (if OperatorPolicy.armsReady model then Some 1 else None)
                      cartesian_execution_version =
@@ -665,7 +680,20 @@ module TaskState =
                                         | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
                                         | _ -> false)
                                     && (match value.TryGetProperty "endpoint_hold_version" with
-                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 2
+                                        | _ -> false)
+                                    && (match
+                                            value.TryGetProperty "endpoint_tolerance_version",
+                                            value.TryGetProperty "endpoint_joint_tolerance_degrees"
+                                        with
+                                        | (true, version), (true, tolerance) when
+                                            version.ValueKind = JsonValueKind.Number
+                                            && tolerance.ValueKind = JsonValueKind.Number
+                                            ->
+                                            version.GetInt32() = 1
+                                            && abs (
+                                                tolerance.GetDouble() - model.Settings.EndpointJointToleranceDegrees
+                                            ) < 1e-9
                                         | _ -> false)
                                 CartesianContinuitySupported =
                                     supported
@@ -825,11 +853,43 @@ module TaskState =
                             else
                                 updated.Workspace.CycleReport
 
+                        let notice =
+                            let distances (metrics: JsonElement) =
+                                match metrics.TryGetProperty "displacement_mm" with
+                                | true, values when
+                                    values.ValueKind = JsonValueKind.Array && values.GetArrayLength() = 2
+                                    ->
+                                    let left, right = values[0].GetDouble(), values[1].GetDouble()
+
+                                    if Double.IsFinite left && Double.IsFinite right && left >= 0. && right >= 0. then
+                                        Some(left, right)
+                                    else
+                                        None
+                                | _ -> None
+
+                            let metric =
+                                if stage = "moving" && state = CycleMoving cycleId then
+                                    match value.TryGetProperty "planned_motion" with
+                                    | true, metrics ->
+                                        distances metrics |> Option.map (fun pair -> "Moving · planned hands", pair)
+                                    | _ -> None
+                                elif stage = "completed" then
+                                    match value.GetProperty("outcome").TryGetProperty "achieved" with
+                                    | true, metrics ->
+                                        distances metrics |> Option.map (fun pair -> "Holding · hands moved", pair)
+                                    | _ -> None
+                                else
+                                    None
+
+                            match metric with
+                            | Some(label, (left, right)) -> $"{label}: L {left:F1} mm / R {right:F1} mm"
+                            | None -> TaskWorkspace.status updated.Workspace
+
                         { updated with
                             Workspace =
                                 { updated.Workspace with
                                     CycleReport = report
-                                    Notice = TaskWorkspace.status updated.Workspace } },
+                                    Notice = notice } },
                         [ RecordCycleReceipt(value.GetRawText()) ]
                 | "task_cycle_retry" when run.Strategy = ObserveMoveHold ->
                     let matches =

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 import test_continuous_executor as fixtures
-from sequential_cycle import strategy, ordered_rows, progress_outcome, validate_bounds, endpoint_hold, endpoint_response, endpoint_failure_summary
+from sequential_cycle import strategy, ordered_rows, progress_outcome, validate_bounds, endpoint_hold, endpoint_response, endpoint_failure_summary, EndpointSettling, advance_settling
 from native_actions import native
 
 
@@ -51,7 +51,7 @@ class ProgressTests(unittest.TestCase):
         with patch('sequential_cycle.describe', return_value=errors), \
              patch('tip_height.lows', return_value=[('finger',.586)]):
             self.assertTrue(endpoint_response(Model(),state,state,.57)['settled'])
-            for key,value in [('maximum_joint_change_deg',.51),
+            for key,value in [('maximum_joint_change_deg',.601),
                               ('displacement_mm',[2.01,0.]),
                               ('rotation_deg',[.61,0.]),
                               ('jaw_change',[.011,0.])]:
@@ -85,6 +85,37 @@ class ProgressTests(unittest.TestCase):
         self.assertIn('height clearance reserve 4.0 mm (minimum 5.0 mm)',
             endpoint_failure_summary(dict(joint_error_deg=.4,position_error_mm=1.,
                 orientation_error_deg=.55,jaw_error=0.,surface_clearance_m=.004)))
+
+
+    def test_settling_requires_distinct_fresh_feedback_after_the_stationary_boundary(self):
+        good=dict(settled=True)
+        evidence=EndpointSettling()
+        self.assertEqual(evidence,advance_settling(evidence,good,2.49,2.5))
+        evidence=advance_settling(evidence,good,2.5,2.5)
+        for _ in range(40):
+            evidence=advance_settling(evidence,good,2.5,2.5)
+        self.assertEqual(0.,evidence.stable_seconds)
+        for time in [2.55,2.60,2.65,2.71]:
+            evidence=advance_settling(evidence,good,time,2.5)
+        self.assertGreaterEqual(evidence.stable_seconds,.2)
+        bad=dict(settled=False,orientation_error_deg=.6057)
+        evidence=advance_settling(evidence,bad,2.75,2.5)
+        self.assertEqual(0.,evidence.stable_seconds)
+        self.assertEqual(bad,evidence.last_failure)
+        self.assertGreaterEqual(evidence.longest_seconds,.2)
+        evidence=advance_settling(evidence,good,2.8,2.5)
+        evidence=advance_settling(evidence,good,2.95,2.5)
+        self.assertEqual(0.,evidence.stable_seconds)  # missing feedback is not stability
+
+    def test_late_in_tolerance_endpoint_reports_last_real_blocker(self):
+        response=dict(settled=True,joint_error_deg=.494,position_error_mm=1.68,
+            orientation_error_deg=.587,jaw_error=.0001,surface_clearance_m=.0094,
+            stable_seconds=.075,last_unsettled_error=dict(joint_error_deg=.516,
+                position_error_mm=1.699,orientation_error_deg=.6057,jaw_error=0.,surface_clearance_m=.009))
+        reason=endpoint_failure_summary(response,.65)
+        self.assertIn('0.075 seconds (requires 0.20 seconds)',reason)
+        self.assertIn('last blocker: hand orientation error 0.606 deg',reason)
+        self.assertNotIn('joint error',reason)
 
     def test_unknown_or_mixed_strategy_rejected(self):
         for value in ({'execution_strategy':'unknown'}, {'execution_strategy':'observe_move_hold_v1','continuity_version':1}):
@@ -122,6 +153,19 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('holding',self.c.state.phase)
         self.c.tasks.feedback()
         return list(self.c.tasks.deliveries)
+
+    async def test_moving_receipt_reports_the_bound_command_without_crediting_execution(self):
+        run=await self.begin(desktop=True,cartesian=True,sequential=True)
+        observed=await self.capture(run)
+        self.assertTrue((await self.submit_desktop(run,observed,cartesian=True))['ok'])
+        await self.c.operation
+        receipt=next(r for r in self.c.tasks.deliveries if r.get('kind')=='task_cycle_receipt' and r.get('stage')=='moving')
+        self.assertIn('planned_motion',receipt)
+        self.assertEqual(self.c.tasks.cycle['commanded'],receipt['planned_motion'])
+        self.assertNotIn('outcome',receipt)
+        from sequential_cycle import describe
+        expected=describe(self.backend.model,receipt['state'],receipt['target'])
+        self.assertEqual(expected,receipt['planned_motion'])
 
     async def test_one_chunk_has_separate_receipts_and_revokes_on_verified_hold(self):
         run=await self.begin(desktop=True,cartesian=True,continuous=False,sequential=True)
@@ -310,6 +354,43 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.c.tasks.run)
         self.assertEqual(0,self.c.state.last_authority)
 
+
+    async def test_one_second_servo_settling_fits_without_extending_the_four_second_cycle(self):
+        _,plan=await self.planned_cycle(continuous=False)
+        self.assertEqual(2,plan['endpoint_hold']['version'])
+        self.assertEqual(1.5,plan['endpoint_hold']['seconds'])
+        self.assertLessEqual(endpoint_hold(plan),2.5)
+        started=self.c.state.started
+        def response(*args):
+            ready=self.now-started >= endpoint_hold(plan)+1.05
+            return dict(settled=ready,joint_error_deg=.4,position_error_mm=1.,
+                orientation_error_deg=.55 if ready else .6057,jaw_error=0.,surface_clearance_m=.009)
+        with patch('task_executor.endpoint_response',side_effect=response):
+            await self.ticks(math.ceil(plan['duration']*120)+1)
+            self.c.tasks.feedback()
+        completed=next(r for r in self.c.tasks.deliveries if r.get('stage')=='completed')
+        self.assertGreaterEqual(completed['settled_seconds'],.2)
+        self.assertLessEqual(completed['seconds'],4.+1/120+1e-8)
+        self.assertIsNone(self.c.tasks.run)
+        self.assertEqual(0,self.c.state.last_authority)
+
+    async def test_entering_tolerance_too_late_still_rejects_with_stability_and_last_blocker(self):
+        _,plan=await self.planned_cycle(continuous=False)
+        started=self.c.state.started
+        def response(*args):
+            ready=self.now-started >= 3.90
+            return dict(settled=ready,joint_error_deg=.494,position_error_mm=1.68,
+                orientation_error_deg=.587 if ready else .6057,jaw_error=0.,surface_clearance_m=.0094)
+        with patch('task_executor.endpoint_response',side_effect=response):
+            await self.ticks(math.ceil(plan['duration']*120))
+        rejected=next(r for r in self.c.tasks.deliveries if r.get('stage')=='rejected')
+        self.assertIn('requires 0.20 seconds',rejected['reason'])
+        self.assertIn('last blocker: hand orientation error 0.606 deg',rejected['reason'])
+        self.assertLess(rejected['endpoint_error']['stable_seconds'],.2)
+        self.assertFalse(any(r.get('stage')=='completed' for r in self.c.tasks.deliveries))
+        self.assertIsNone(self.c.tasks.run)
+        self.assertEqual(0,self.c.state.last_authority)
+
     async def test_stuck_servo_stops_at_budget_without_another_prediction(self):
         run,plan=await self.planned_cycle()
         self.backend.q=np.asarray(plan['native_target'])[np.r_[0:7,8:15]].copy()
@@ -381,9 +462,10 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stationary_tail_tampering_and_missing_contract_are_rejected(self):
         _,plan=await self.planned_cycle()
-        for change in ('missing','timing','position','velocity','acceleration'):
+        for change in ('missing','legacy','timing','position','velocity','acceleration'):
             bad=copy.deepcopy(plan)
             if change=='missing':bad.pop('endpoint_hold')
+            elif change=='legacy':bad['endpoint_hold'].update(version=1,seconds=.75)
             elif change=='timing':bad['endpoint_hold']['seconds']=1.
             else:
                 key={'position':'path16','velocity':'velocity16','acceleration':'acceleration16'}[change]

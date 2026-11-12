@@ -22,7 +22,7 @@ type AssemblyState =
     private
         { Parts: Map<Guid, StreamPart list> }
 
-/// Bounded framing shared with robot/rtc_wire.py. Rooms authenticate the sender;
+/// Bounded framing shared with robot/rtc_wire.py. Targeted participant links authenticate the sender;
 /// existing robot messages retain their own tokens, epochs and deadlines.
 module Wire =
     let empty = { Parts = Map.empty }

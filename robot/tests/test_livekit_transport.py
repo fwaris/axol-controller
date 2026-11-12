@@ -120,4 +120,64 @@ class EncodedMediaDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((stream,2,b'hello',False,False),bridge.send.await_args_list[0].args)
         self.assertEqual((stream,2,b'renew',False,True),bridge.send.await_args_list[1].args)
 
+
+class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
+    def make(self,accepted=True):
+        from types import SimpleNamespace as N
+        room=N(on=lambda *_:None,local_participant=N(publish_data=AsyncMock()))
+        rtc=N(Room=lambda:room,VideoCodec=N(H265=3),EncodedFrameType=N(ENCODED_FRAME_KEY=0,ENCODED_FRAME_DELTA=1),
+            FrameMetadata=lambda **kw:N(**kw),EncodedVideoFrame=lambda *args,**kw:N(args=args,**kw))
+        with patch.dict(sys.modules,{'livekit':N(rtc=rtc)}):
+            bridge=Bridge({'desktop_identity':'desktop-session','encoded_video_transport':'rtp_v1'},'media',8766)
+        bridge.source=N(capture_frame=lambda frame:accepted)
+        bridge.status=lambda *_:None
+        return bridge,room
+
+    async def test_native_video_uses_rtp_pixels_and_exact_hashed_capture_header(self):
+        import hashlib
+        bridge,room=self.make()
+        seen=[]
+        bridge.source.capture_frame=lambda frame:seen.append(frame) or True
+        generation=uuid.uuid4()
+        header=json.dumps(dict(version=2,codec='hevc',width=1920,height=1200,generation=str(generation),frame_id=42,keyframe=True,sent_at=123.)).encode()
+        pixels=b'\0\0\0\1\x26\1example'
+        await bridge.forward_video(struct.pack('<I',len(header))+header+pixels)
+        room.local_participant.publish_data.assert_awaited_once_with(header,reliable=True,destination_identities=['desktop-session-video'],topic='axol.video.frame.v1')
+        self.assertEqual(pixels,seen[0].args[0])
+        self.assertEqual(42,seen[0].metadata.frame_id)
+        self.assertEqual(generation.bytes_le+hashlib.sha256(header).digest(),seen[0].metadata.user_data)
+        self.assertEqual(1,bridge.frame_count)
+
+    async def test_native_source_rejection_is_not_reported_as_sent(self):
+        bridge,_=self.make(False)
+        header=json.dumps(dict(version=2,codec='hevc',width=1920,height=1200,generation=str(uuid.uuid4()),frame_id=1,keyframe=True,sent_at=1.)).encode()
+        with self.assertRaisesRegex(ValueError,'source rejected'):
+            await bridge.forward_video(struct.pack('<I',len(header))+header+b'hevc')
+        self.assertEqual(0,bridge.frame_count)
+
+
+
+class SingleRoomBootstrapTests(unittest.TestCase):
+    def test_all_participants_require_the_matching_single_room_contract(self):
+        from livekit_bridge import validate_bootstrap
+        valid=dict(version=2,topology='single_room_separate_links_v1',room='axol-scoped',room_prefix='axol-scoped')
+        validate_bootstrap(valid)
+        for changes in (dict(version=1),dict(topology='multi_room'),dict(room='other'),dict(room=''),dict(room_prefix='other')):
+            with self.subTest(changes=changes),self.assertRaises(ValueError):validate_bootstrap(dict(valid,**changes))
+
+    def test_supervisor_binds_the_room_to_the_session_before_claiming_hardware(self):
+        import io,session
+        identity=uuid.uuid4().hex
+        valid=dict(version=2,topology='single_room_separate_links_v1',room='axol-'+identity,room_prefix='axol-'+identity,
+            session=identity,server='ws://100.64.0.1:7880',robot_tokens=dict(control='c',media='m',bulk='b'))
+        def authorize(config,tail='AXOL_START\n'):
+            target={}
+            result=session.authorize_stdin(io.StringIO('AXOL_LIVEKIT '+json.dumps(config)+'\n'+tail),io.StringIO(),livekit=target)
+            return result,target
+        result,target=authorize(valid)
+        self.assertTrue(result);self.assertEqual(valid,target)
+        self.assertFalse(authorize(valid,'AXOL_STOP\n')[0])
+        for changes in (dict(version=1),dict(room='axol-old'),dict(room_prefix='axol-other'),dict(topology='multi_room')):
+            with self.subTest(changes=changes),self.assertRaises(ValueError):authorize(dict(valid,**changes))
+
 if __name__=='__main__':unittest.main()

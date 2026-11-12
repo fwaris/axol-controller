@@ -17,6 +17,8 @@ class OperatorControl:
         self.c=owner;self.token=None;self.mode=None;self.binding=None;self.table=None;self.stereo_review=None;self.splay_review=None
 
     def event(self,stage,**values):
+        if stage == 'failed':
+            values.setdefault('diagnostics', list(self.c.tasks.trace)[-24:])
         self.c.policy_delivery=dict(kind="task_operator",version=VERSION,token=self.token,stage=stage,**values)
 
     def revoke(self):

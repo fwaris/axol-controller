@@ -445,32 +445,50 @@ class ArmController:
                 reason=reason,diagnostics=list(self.tasks.trace)[-24:])
 
     async def enable(self, policy=False, notify=True):
+        generation, epoch = self.state.generation, self.state.epoch
+        operation = "initialize_grippers" if policy else "enable_hold"
+        began = self.clock()
         try:
             deadline = self.clock() + 3
             while not self.interlock.stationary():
                 if self.clock() >= deadline:
                     raise RuntimeError("Base has not confirmed stationary/parked status")
                 await asyncio.sleep(.02)
-            # Re-read after waiting for the base; do not enable from the older
-            # snapshot that accepted the request.
-            q, age = await self.backend.read()
-            self.backend.model.validate_measured(q)
-            if age > .100:
-                raise ValueError("Arm telemetry is stale")
-            if self.backend.fault:
-                raise RuntimeError(self.backend.fault)
-            if policy:
-                await self.backend.enable_policy()
-                self.policy_initialized = True
-                if notify:self.policy_delivery = {"kind":"initialized"}
-            else:
-                await self.backend.enable()
-            q, age = await self.backend.read()
-            self.backend.model.validate_measured(q)
-            self.target = q.copy()
-            self.state = replace(self.state, phase="holding", measured=tuple(q), seen=self.clock()-age,
-                                 plan=None, reason=("Holding measured pose; no movement authorized" if self.state.baseline is not None else "Holding measured pose; choose a joint/hand plan or optional VR baseline reset"))
+            # SDK disconnect removes the realtime command sinks. Join any
+            # in-flight hold command before replacing/enabling that SDK, and
+            # keep the same gate through the new measured hold target.
+            async with self.command_gate:
+                if (self.closed or self.state.generation != generation
+                        or self.state.epoch != epoch):
+                    return
+                if self.state.fault or self.command_faulted:
+                    raise RuntimeError(self.state.fault or "SDK command failed; reconnect before enabling")
+                # Re-read after parking and joining the command, rather than
+                # enabling from the snapshot that accepted the request.
+                q, age = await self.backend.read()
+                self.backend.model.validate_measured(q)
+                if age > .100:
+                    raise ValueError("Arm telemetry is stale")
+                if self.backend.fault:
+                    raise RuntimeError(self.backend.fault)
+                self.tasks.diagnostic("sdk_enable_started", operation=operation,
+                                      epoch=epoch, grippers_initialized=self.policy_initialized)
+                if policy:
+                    await self.backend.enable_policy()
+                    self.policy_initialized = True
+                    if notify:self.policy_delivery = {"kind":"initialized"}
+                else:
+                    await self.backend.enable()
+                q, age = await self.backend.read()
+                self.backend.model.validate_measured(q)
+                self.target = q.copy()
+                self.state = replace(self.state, phase="holding", measured=tuple(q), seen=self.clock()-age,
+                                     plan=None, reason=("Holding measured pose; no movement authorized" if self.state.baseline is not None else "Holding measured pose; choose a joint/hand plan or optional VR baseline reset"))
+                self.tasks.diagnostic("sdk_enable_completed", operation=operation,
+                                      seconds=self.clock()-began, grippers_initialized=self.policy_initialized)
         except Exception as error:
+            self.tasks.diagnostic("sdk_enable_failed", operation=operation,
+                                  seconds=self.clock()-began, reason=str(error))
             self.state = replace(self.state, phase="faulted", fault=str(error), reason=str(error), plan=None)
 
     async def make_plan(self, action, epoch, planner="sdk", extra_checks=True):
@@ -672,11 +690,14 @@ class ArmController:
             async with self.command_gate:
                 if (self.command_faulted or self.closed or self.state.generation != generation
                         or self.state.epoch != epoch or self.target is None
+                        or self.state.phase in ("connecting", "enabling")
                         or not np.array_equal(self.target, target)):
                     return
                 try:
                     await self.backend.command(target)
                 except Exception as error:
+                    self.tasks.diagnostic("sdk_command_failed", phase=self.state.phase,
+                                          epoch=self.state.epoch, reason=str(error))
                     self.command_faulted = True
                     if self.state.fault is None:
                         self.state = replace(self.state, fault=str(error))

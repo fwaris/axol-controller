@@ -9,6 +9,7 @@ from dataclasses import replace
 import hmac
 import json
 import math
+from task_completion import configured_joint_degrees, VERSION as ENDPOINT_TOLERANCE_VERSION
 import uuid
 import numpy as np
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace, TASK_EXECUTION_POLICY, JOINT_TARGET_POLICY, TASK_OBSERVATION_TIMEOUT, TASK_OBSERVATION_RESERVE
@@ -16,7 +17,7 @@ from task_trajectory import sample, braking_samples, STOP_TIME
 from tip_height import height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
 from pose_history import at_exposure, PoseHistoryUnavailable
 from sequential_cycle import (STRATEGY, strategy, describe, progress_outcome,
-                              endpoint_hold, endpoint_response, endpoint_failure_summary, ENDPOINT_HOLD_VERSION, SETTLED_SECONDS)
+                              endpoint_hold, endpoint_response, endpoint_failure_summary, ENDPOINT_HOLD_VERSION, SETTLED_SECONDS, EndpointSettling, advance_settling)
 
 def desktop_upload_budget(age):
     """Transfer only; never renews observation lifetime or movement authority."""
@@ -36,6 +37,7 @@ def handoff_delay(planning_seconds):
 class TaskExecutor:
     def __init__(self, owner):
         self.owner=owner
+        self.endpoint_joint_tolerance=configured_joint_degrees()
         self.run=None
         self.pending=None
         self.latest_prediction=None
@@ -157,7 +159,7 @@ class TaskExecutor:
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,sequential_cycle_version=1,endpoint_hold_version=ENDPOINT_HOLD_VERSION,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,sequential_cycle_version=1,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -173,6 +175,12 @@ class TaskExecutor:
             if sequential and (type(message.get('endpoint_hold_version')) is not int
                                or message['endpoint_hold_version']!=ENDPOINT_HOLD_VERSION):
                 raise ValueError('Matching bounded endpoint hold support required; update the desktop app')
+            if sequential and (type(message.get('endpoint_tolerance_version')) is not int
+                    or message['endpoint_tolerance_version']!=ENDPOINT_TOLERANCE_VERSION
+                    or type(message.get('endpoint_joint_tolerance_degrees')) not in (int,float)
+                    or abs(message['endpoint_joint_tolerance_degrees']-self.endpoint_joint_tolerance)>1e-9
+                    or not math.isfinite(message['endpoint_joint_tolerance_degrees'])):
+                raise ValueError('Task endpoint joint tolerance does not match this session; reconnect matching app and adapter')
             continuity=message.get('continuity_version')
             if continuity is not None and (type(continuity) is not int or continuity!=1 or intent!='continuous'):
                 raise ValueError('Matching explicit continuous stitching support required')
@@ -897,11 +905,13 @@ class TaskExecutor:
         if self.sequential():
             self.cycle_rejections=0
             initial=native(np.asarray(c.state.measured),c.backend.grippers).tolist()
+            commanded=describe(c.backend.model,initial,plan['native_target'])
             self.cycle=dict(id=observation['id'],plan_id=plan['id'],before=initial,
                 target=plan['native_target'],started=c.clock(),duration=plan['duration'],
+                commanded=commanded,
                 settling_at=endpoint_hold(plan),settled_since=None,settled=False)
             self.event('cycle_receipt',stage='moving',plan_id=plan['id'],started=c.state.started,
-                state=initial,target=plan['native_target'])
+                state=initial,target=plan['native_target'],planned_motion=commanded)
 
     def verify_cycle(self,now):
         c=self.owner;cycle=self.cycle
@@ -910,17 +920,19 @@ class TaskExecutor:
         if c.state.phase!='holding' or c.remote_authority.expired(c.state.last_authority):
             self.pause('Cycle verification lost holding authority',failed=True);return
         measured=native(np.asarray(c.state.measured),c.backend.grippers).tolist()
-        response=endpoint_response(c.backend.model,measured,cycle['target'],height_floor(self.run))
+        response=endpoint_response(c.backend.model,measured,cycle['target'],height_floor(self.run),self.endpoint_joint_tolerance)
         if not cycle.get('settled') or not response['settled']:
-            self.pause('Cycle endpoint lost settling before verification: '+endpoint_failure_summary(response)+'; hold retained',failed=True)
+            self.pause('Cycle endpoint lost settling before verification: '+endpoint_failure_summary(response,self.endpoint_joint_tolerance)+'; hold retained',failed=True)
             return
-        outcome=dict(commanded=describe(c.backend.model,cycle['before'],cycle['target']),
+        commanded=cycle.get('commanded')
+        if commanded is None:commanded=describe(c.backend.model,cycle['before'],cycle['target'])
+        outcome=dict(commanded=commanded,
                      achieved=describe(c.backend.model,cycle['before'],measured))
         self.cycle_history=(self.cycle_history+[outcome])[-3:]
         reason=progress_outcome(self.cycle_history)
         self.event('cycle_receipt',stage='completed',plan_id=cycle['plan_id'],state=measured,
                    seconds=now-cycle['started'],outcome=outcome,endpoint_error=response,
-                   settled_seconds=cycle['stopped']-cycle['settled_since'],
+                   settled_seconds=cycle.get('endpoint_error',{}).get('stable_seconds',cycle['stopped']-cycle['settled_since']),
                    measured_samples=cycle.get('samples',[]))
         self.diagnostic('cycle_completed',cycle_id=cycle['id'],plan_id=cycle['plan_id'],outcome=outcome)
         self.cycle=None
@@ -1044,13 +1056,17 @@ class TaskExecutor:
                     cycle['settling_started']=now
                     self.event('cycle_receipt',stage='verifying',plan_id=plan['id'])
                 response=endpoint_response(c.backend.model,native(np.asarray(c.state.measured),c.backend.grippers),
-                                           cycle['target'],height_floor(self.run))
+                                           cycle['target'],height_floor(self.run),self.endpoint_joint_tolerance)
                 cycle['endpoint_error']=response
-                if response['settled']:
-                    if cycle['settled_since'] is None:cycle['settled_since']=now
-                else:cycle['settled_since']=None
-                cycle['settled']=(cycle['settled_since'] is not None
-                                  and now-cycle['settled_since']>=SETTLED_SECONDS)
+                evidence=advance_settling(cycle.get('settling_evidence',EndpointSettling()),response,
+                                         c.state.seen,c.state.started+cycle['settling_at'])
+                cycle['settling_evidence']=evidence
+                cycle['settled_since']=evidence.since
+                cycle['settled']=evidence.stable_seconds>=SETTLED_SECONDS
+                response.update(stable_seconds=evidence.stable_seconds,
+                    longest_stable_seconds=evidence.longest_seconds,
+                    stationary_seconds=elapsed-cycle['settling_at'],
+                    last_unsettled_error=evidence.last_failure)
         if elapsed>=plan["duration"]:
             run_id=self.run["id"];returning=self.run["returning"];mode=self.run["mode"]
             stopped=self.braking;reason=self.run.get("stop_reason","")
@@ -1065,7 +1081,7 @@ class TaskExecutor:
                 if not self.cycle['settled']:
                     response=self.cycle.get('endpoint_error',{})
                     reason=('Cycle endpoint did not settle inside the four-second budget: '
-                            f'{endpoint_failure_summary(response)}; hold retained')
+                            f'{endpoint_failure_summary(response,self.endpoint_joint_tolerance)}; hold retained')
                     self.diagnostic('endpoint_settling_failed',plan_id=plan['id'],**response)
                     self.event('cycle_receipt',stage='rejected',plan_id=plan['id'],reason=reason,
                                endpoint_error=response,state=native(np.asarray(c.state.measured),c.backend.grippers).tolist(),

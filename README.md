@@ -298,3 +298,5 @@ Get-Content -LiteralPath .\desktop.jsonl -Tail 50 -Wait
 ```
 ### Real Time Chunking (RTC)
 https://www.pi.website/research/real_time_chunking
+
+Native Windows LiveKit H.265 receive support and reproducible DLL builds: [LIVEKIT_H265.md](docs/LIVEKIT_H265.md).

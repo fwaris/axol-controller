@@ -59,7 +59,11 @@ module private LocalSimulation =
             failwith "No free local simulator ports. Close older simulator sessions and retry.")
 
 /// Owns only local simulator processes; it never opens SSH or imports the hardware SDK.
-type LocalSimulationSession(?planningHost: AppPlanningHost, ?remoteTimeoutMilliseconds: int) =
+type LocalSimulationSession
+    (?planningHost: AppPlanningHost, ?remoteTimeoutMilliseconds: int, ?endpointJointToleranceDegrees: float) =
+    let endpointTolerance =
+        EndpointJointTolerance.require (defaultArg endpointJointToleranceDegrees 0.60)
+
     let remoteTimeout =
         RemoteLinkTimeout.require (defaultArg remoteTimeoutMilliseconds 500)
 
@@ -97,6 +101,9 @@ type LocalSimulationSession(?planningHost: AppPlanningHost, ?remoteTimeoutMillis
 
             info.Environment["AXOL_CONTROLLER_REMOTE_TIMEOUT_MS"] <-
                 string (RemoteLinkTimeout.milliseconds remoteTimeout)
+
+            info.Environment["AXOL_CONTROLLER_ENDPOINT_JOINT_DEGREES"] <-
+                EndpointJointTolerance.format endpointTolerance
 
             if file = "arm_server.py" then
                 info.Environment["AXOL_APP_PLANNER_PORT"] <- string planner.Value.Port

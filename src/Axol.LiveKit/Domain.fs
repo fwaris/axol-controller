@@ -12,7 +12,7 @@ module EncodedVideoTransport =
         | EncodedDataChannel -> "data_v1"
         | EncodedRtp -> "rtp_v1"
 
-/// Separate room connections keep bulk transfers away from movement authority.
+/// Independent participant connections keep bulk away from movement authority.
 type LinkPurpose =
     | Control
     | Media
@@ -38,5 +38,8 @@ module RoomNames =
         | Media -> "media"
         | Bulk -> "bulk"
 
-    let name (binding: SessionBinding) purpose =
-        binding.RoomPrefix + "-" + suffix purpose
+    let topology = "single_room_separate_links_v1"
+
+    /// All lanes and the native video subscriber join one session-scoped room.
+    /// Purpose remains in participant identities and targeted data delivery.
+    let name (binding: SessionBinding) (_purpose: LinkPurpose) : string = binding.RoomPrefix

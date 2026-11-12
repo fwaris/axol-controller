@@ -10,6 +10,9 @@ module TaskSurfaceRetarget =
     let policy = "cartesian_table_retarget_v6"
     let maximumLift = 0.200
 
+    /// Shared Cartesian IK allowance; execution and observation deadlines are separate.
+    let ikBudgetSeconds = 10.
+
     /// Keep tracking room through the complete retimed path, not only its targets.
     let pathReserve = 0.005
 
@@ -170,6 +173,7 @@ module TaskSurfaceRetarget =
     let private repairCore
         allowEntry
         shortCycle
+        searchSeconds
         (model: MotionModel)
         (start: float list)
         (rows: float list list)
@@ -192,7 +196,9 @@ module TaskSurfaceRetarget =
                 SurfaceClearance.checkPathWithReserve pathReserve model path token
 
         let checkpoint () = token.ThrowIfCancellationRequested()
-        let exhausted () = began.Elapsed.TotalSeconds >= 4.
+
+        let exhausted () =
+            began.Elapsed.TotalSeconds >= searchSeconds
 
         let inject full offset arm =
             List.take offset full @ arm @ List.skip (offset + 7) full
@@ -484,14 +490,14 @@ module TaskSurfaceRetarget =
                   ApproachLifts = None
                   LimitedBy = None }
             | _ when exhausted () && not accepted.IsEmpty ->
-                prefix "Cartesian search budget exhausted after four seconds" accepted lifts remaining
+                prefix $"Cartesian search budget exhausted after {searchSeconds:F1} seconds" accepted lifts remaining
             | raw :: tail ->
                 // Reserve time for partial approaches when the first row fails.
                 let deadline =
                     if accepted.IsEmpty then
-                        min 4. (max 1.8 (began.Elapsed.TotalSeconds + 0.9))
+                        min searchSeconds (max 1.8 (began.Elapsed.TotalSeconds + 0.9))
                     else
-                        4.
+                        searchSeconds
 
                 let solved =
                     if not accepted.IsEmpty && raw = rows[accepted.Length - 1] then
@@ -524,7 +530,7 @@ module TaskSurfaceRetarget =
                                 if best |> Option.exists (fun found -> found.ApproachScale.Value >= fraction) then
                                     best
                                 else
-                                    let remaining = max 0. (4. - began.Elapsed.TotalSeconds)
+                                    let remaining = max 0. (searchSeconds - began.Elapsed.TotalSeconds)
 
                                     let slice =
                                         if nearBoundary && index = 0 then
@@ -561,56 +567,253 @@ module TaskSurfaceRetarget =
                         |> Option.defaultWith (fun () ->
                             invalidOp ("Cartesian table retargeting failed: " + describe floor failure))
 
+        // Search in the joint box that can finish inside a stopped short cycle.
+        // A far IK branch can otherwise consume the cycle rearranging the elbow
+        // while the hand remains almost stationary. The final trajectory still
+        // passes the unchanged dynamics, swept geometry and stopping checks.
+        let nearbyApproach deadline fraction =
+            let goals = targets rows.Head fraction
+            let finalGoals = targets rows.Head 1.
+            let localOptions = { options with MaxIterations = 80 }
+
+            let orientationError a b =
+                let delta = Geometry.multiply (Geometry.conjugate a) b
+                2. * acos (min 1. (abs delta.W))
+
+            let progress side (pose: Pose) =
+                let before = initialFrames[side + "_gripper"]
+                let goal = finalGoals |> List.find (fun target -> target.Side = side) |> _.Pose
+
+                let position =
+                    Geometry.norm (Geometry.subtract before.Position goal.Position)
+                    - Geometry.norm (Geometry.subtract pose.Position goal.Position)
+
+                let rotation =
+                    orientationError before.Orientation goal.Orientation
+                    - orientationError pose.Orientation goal.Orientation
+
+                max 0. (1000. * position) + max 0. (rotation * 180. / Math.PI)
+
+            let solveLocal sideDeadline (target: Target) =
+                let high = initial |> List.skip target.Offset |> List.take 7
+                let chain = if target.Offset = 0 then model.Left else model.Right
+                let pose = Geometry.forward chain high
+
+                let columns =
+                    [ for joint in 0..6 ->
+                          let changed = high |> List.mapi (fun i q -> q + (if i = joint then 0.00001 else 0.))
+                          let other = Geometry.forward chain changed
+                          let dp = Geometry.subtract other.Position pose.Position
+                          let qr = Geometry.multiply (Geometry.conjugate pose.Orientation) other.Orientation
+                          let sign = if qr.W < 0. then -1. else 1.
+
+                          [ dp.X; dp.Y; dp.Z; 0.5 * sign * qr.X; 0.5 * sign * qr.Y; 0.5 * sign * qr.Z ]
+                          |> List.map (fun x -> x / 0.00001) ]
+
+                let jacobian = Matrix<float>.Build.Dense(6, 7, fun row col -> columns[col][row])
+                let direction = jacobian.Svd(true).VT.Row(6).ToArray() |> Array.toList
+                let scale = direction |> List.map abs |> List.max |> max 1e-12
+
+                let seeds =
+                    [ yield high
+                      for step in [ 0.03; -0.03; 0.06; -0.06 ] do
+                          yield
+                              List.mapi2
+                                  (fun i q d ->
+                                      let limit = model.Limits[target.Offset + i]
+                                      Math.Clamp(q + step * d / scale, limit.Lower, limit.Upper))
+                                  high
+                                  direction ]
+                    |> List.distinct
+
+                let orientations =
+                    seq {
+                        yield 0., target.Pose.Orientation
+                        // Stay inside the existing one-degree repair audit,
+                        // including the numerical solver's angular tolerance.
+                        for degrees in [ 0.5; 0.9 ] do
+                            for axis in [ Geometry.v 1. 0. 0.; Geometry.v 0. 1. 0.; Geometry.v 0. 0. 1. ] do
+                                for sign in [ -1.; 1. ] do
+                                    let half = sign * degrees * Math.PI / 360.
+
+                                    let delta =
+                                        { W = cos half
+                                          X = axis.X * sin half
+                                          Y = axis.Y * sin half
+                                          Z = axis.Z * sin half }
+
+                                    yield degrees, Geometry.multiply target.Pose.Orientation delta
+                    }
+
+                seq {
+                    for correction, orientation in orientations do
+                        for extraLift in [ 0.; 0.002; 0.004; 0.006; 0.008 ] do
+                            if began.Elapsed.TotalSeconds < sideDeadline then
+                                checkpoint ()
+                                let lift = target.Lift + extraLift
+
+                                if lift <= maximumLift then
+                                    let pose =
+                                        { target.Pose with
+                                            Orientation = orientation
+                                            Position = Geometry.add target.Pose.Position (Geometry.v 0. 0. extraLift) }
+
+                                    for seed in seeds do
+                                        if began.Elapsed.TotalSeconds < sideDeadline then
+                                            match Solver.solveNear localOptions 0.07 chain pose seed with
+                                            | Failed _ -> ()
+                                            | Solved solution ->
+                                                let q = inject initial target.Offset solution.Angles
+                                                let frames = MotionModel.frames model q
+                                                let hand = frames[target.Side + "_gripper"]
+                                                let dp = Geometry.subtract hand.Position pose.Position
+                                                let actualLift = hand.Position.Z - target.Pose.Position.Z + target.Lift
+
+                                                let jointChange =
+                                                    List.map2 (fun a b -> abs (a - b)) high solution.Angles |> List.max
+
+                                                let beforeTip = (MotionGeometry.tips model initial)[target.Offset / 7]
+                                                let afterTip = (MotionGeometry.tips model q)[target.Offset / 7]
+
+                                                if
+                                                    actualLift >= -1e-9
+                                                    && actualLift <= maximumLift + 1e-9
+                                                    && Geometry.norm dp <= 0.001
+                                                    && orientationError target.Pose.Orientation hand.Orientation
+                                                       <= Math.PI / 180.
+                                                    && SurfaceClearance.elbowHeight model frames target.Side
+                                                       >= floor + reserve - 1e-9
+                                                    && gripperLow model target.Side hand >= floor + reserve - 0.0002
+                                                    && jointChange <= 0.07 + 1e-12
+                                                    && Geometry.norm (Geometry.subtract beforeTip afterTip) <= 0.009
+                                                then
+                                                    yield
+                                                        solution.Angles,
+                                                        lift,
+                                                        progress target.Side hand,
+                                                        jointChange,
+                                                        correction,
+                                                        min
+                                                            0.005
+                                                            (SurfaceClearance.elbowHeight model frames target.Side
+                                                             - floor
+                                                             - reserve)
+                }
+                |> Seq.distinctBy (fun (q, _, _, _, _, _) -> q)
+                |> Seq.groupBy (fun (_, _, _, _, correction, _) -> correction)
+                |> Seq.map (fun (_, candidates) ->
+                    // Extra lift and rotation are clearance corrections, not a
+                    // way to inflate progress when the requested pose is clear.
+                    candidates
+                    |> Seq.minBy (fun (_, lift, score, change, _, headroom) -> lift, -headroom, -score, change))
+                |> Seq.toList
+
+            let leftDeadline =
+                began.Elapsed.TotalSeconds
+                + max 0. (deadline - began.Elapsed.TotalSeconds) * 0.5
+
+            let leftCandidates = solveLocal leftDeadline goals[0]
+            let rightCandidates = solveLocal deadline goals[1]
+
+            [ for l, ll, lp, lc, la, _ in leftCandidates do
+                  for r, rl, rp, rc, ra, _ in rightCandidates do
+                      checkpoint ()
+                      let q = l @ r
+
+                      try
+                          checkApproach [ initial; q ]
+
+                          MotionGeometry.checkPath geometryModel [ initial; q ] None None None token
+                          |> ignore
+
+                          yield q, [ ll; rl ], lp + rp, max lc rc, max la ra
+                      with
+                      | SurfaceRejected _
+                      | SurfaceReserveRejected _
+                      | MotionGeometryRejected _
+                      | :? InvalidOperationException -> () ]
+            |> List.sortBy (fun (_, lifts, score, change, correction) -> correction, List.sum lifts, -score, change)
+            |> List.tryHead
+            |> Option.map (fun (q, lifts, _, _, _) -> q, lifts)
+
         let boundedApproach maximumSeconds requireEntry fractions =
-            // An entry must finish inside the reserve during this short cycle.
-            // A distant full target followed by an early stopped prefix can
-            // stop before reaching that reserve. Use the existing ordered
-            // Cartesian approach, with jaws held, to a nearby corrected target.
-            fractions
-            |> List.tryPick (fun fraction ->
-                let deadline = min maximumSeconds (began.Elapsed.TotalSeconds + 0.9)
+            let accept fraction (q, lifts) =
+                let distance =
+                    List.map2
+                        (fun a b -> Geometry.norm (Geometry.subtract a b))
+                        (MotionGeometry.tips model initial)
+                        (MotionGeometry.tips model q)
+                    |> List.max
 
-                match solveRow deadline initial rows.Head fraction with
-                | Error _ -> None
-                | Ok(q, lifts) ->
-                    let distance =
-                        List.map2
-                            (fun a b -> Geometry.norm (Geometry.subtract a b))
-                            (MotionGeometry.tips model initial)
-                            (MotionGeometry.tips model q)
-                        |> List.max
+                let delta = List.map2 (fun a b -> abs (a - b)) initial q |> List.max
 
-                    let delta = List.map2 (fun a b -> abs (a - b)) initial q |> List.max
+                if distance > 0.009 || delta > 0.07 then
+                    None
+                else
+                    try
+                        if requireEntry then
+                            SurfaceClearance.checkReserveEntryPath pathReserve true model [ initial; q ] token
+                        else
+                            checkApproach [ initial; q ]
 
-                    if distance > 0.009 || delta > 0.07 then
+                        Some
+                            { Rows = List.replicate rows.Length (native q [ start[7]; start[15] ])
+                              HandLifts = List.replicate rows.Length lifts
+                              AcceptedSteps = 1
+                              ApproachScale = Some fraction
+                              ApproachLifts = Some lifts
+                              LimitedBy = Some "Nearby IK selected for useful hand progress within the short cycle" }
+                    with
+                    | SurfaceRejected _
+                    | SurfaceReserveRejected _
+                    | :? InvalidOperationException -> None
+
+            let ranked =
+                fractions
+                |> List.indexed
+                |> List.choose (fun (index, fraction) ->
+                    let remaining = max 0. (maximumSeconds - began.Elapsed.TotalSeconds)
+
+                    if remaining <= 0. then
                         None
                     else
-                        try
-                            if requireEntry then
-                                SurfaceClearance.checkReserveEntryPath pathReserve true model [ initial; q ] token
-                            else
-                                checkApproach [ initial; q ]
+                        let deadline =
+                            began.Elapsed.TotalSeconds + remaining / float (fractions.Length - index)
 
-                            Some
-                                { Rows = List.replicate rows.Length (native q [ start[7]; start[15] ])
-                                  HandLifts = List.replicate rows.Length lifts
-                                  AcceptedSteps = 1
-                                  ApproachScale = Some fraction
-                                  ApproachLifts = Some lifts
-                                  LimitedBy =
-                                    Some(
-                                        if requireEntry then
-                                            "Bounded approach into task execution clearance reserve"
-                                        else
-                                            "Nearby model approach fits the short execution cycle"
-                                    ) }
-                        with
-                        | SurfaceRejected _
-                        | SurfaceReserveRejected _
-                        | :? InvalidOperationException -> None)
+                        nearbyApproach deadline fraction |> Option.bind (accept fraction))
+                |> List.sortByDescending (fun found ->
+                    let q = arms found.Rows.Head
+                    let before = initialFrames
+                    let after = MotionModel.frames model q
+
+                    let score =
+                        targets rows.Head 1.
+                        |> List.sumBy (fun target ->
+                            let a = before[target.Side + "_gripper"].Position
+                            let b = after[target.Side + "_gripper"].Position
+
+                            Geometry.norm (Geometry.subtract a target.Pose.Position)
+                            - Geometry.norm (Geometry.subtract b target.Pose.Position))
+
+                    let change = List.map2 (fun a b -> abs (a - b)) initial q |> List.max
+                    score, -change)
+
+            match ranked with
+            | found :: _ -> Some found
+            | [] ->
+                fractions
+                |> List.tryPick (fun fraction ->
+                    let deadline = min searchSeconds (began.Elapsed.TotalSeconds + 0.9)
+
+                    if deadline <= began.Elapsed.TotalSeconds then
+                        None
+                    else
+                        match solveRow deadline initial rows.Head fraction with
+                        | Error _ -> None
+                        | Ok found -> accept fraction found)
 
         if allowEntry then
-            boundedApproach 4. true [ 0.125; 0.0625; 0.03125; 0.015625 ]
+            boundedApproach searchSeconds true [ 0.125; 0.0625; 0.03125; 0.015625 ]
             |> Option.defaultWith (fun () ->
                 invalidOp "No bounded model approach can establish the task execution reserve")
         elif shortCycle then
@@ -628,16 +831,23 @@ module TaskSurfaceRetarget =
                 [ 0.75; 0.5; 0.25; 0.125; 0.0625; 0.03125; 0.015625 ]
                 |> List.filter (fun fraction -> requested > 0.009 && requested * fraction <= 0.009)
 
-            boundedApproach 2. false fractions
+            boundedApproach (min searchSeconds 4.) false fractions
             |> Option.defaultWith (fun () -> collect initial [] [] rows)
         else
             collect initial [] [] rows
 
     let repairWithReserveEntry allowEntry model start rows token =
-        repairCore allowEntry false model start rows token
+        repairCore allowEntry false 4. model start rows token
 
     let repairShortCycle allowEntry model start rows token =
-        repairCore allowEntry true model start rows token
+        repairCore allowEntry true ikBudgetSeconds model start rows token
+
+    /// The first Cartesian solve and surface IK share one bounded allowance.
+    let repairWithinBudget allowEntry shortCycle seconds model start rows token =
+        if not (Double.IsFinite seconds) || seconds <= 0. || seconds > ikBudgetSeconds then
+            invalidArg "seconds" "Cartesian IK budget exhausted before clearance retargeting"
+
+        repairCore allowEntry shortCycle seconds model start rows token
 
     let repair model start rows token =
         repairWithReserveEntry false model start rows token

@@ -32,6 +32,16 @@ def require_hevc_publication(mime_type):
     if mime_type and mime_type.lower()!='video/h265':
         raise ValueError('H.265 publication negotiated a different codec; install the pinned FFI runtime')
 
+TOPOLOGY='single_room_separate_links_v1'
+
+def validate_bootstrap(config):
+    # Reject old multi-room launchers before joining or taking loopback ownership.
+    if (config.get('version')!=2 or config.get('topology')!=TOPOLOGY
+        or not isinstance(config.get('room'),str) or not config['room']
+        or config['room']!=config.get('room_prefix')):
+        raise ValueError('Matching single-room LiveKit bootstrap required')
+
+
 def route(path,purpose,base_port):
     routes={
         '/control':('control',base_port),'/arms':('control',base_port+2),
@@ -106,7 +116,7 @@ class Bridge:
             async with self.send_lock:await publish()
 
     async def forward_video(self,packet):
-        from rtc_hevc import attach
+        import hashlib
         if len(packet)<5:raise ValueError('Truncated HEVC frame')
         length=struct.unpack_from('<I',packet)[0]
         if not 1<=length<=32768 or len(packet)<=4+length:raise ValueError('Invalid HEVC frame envelope')
@@ -117,15 +127,21 @@ class Bridge:
             self.source=self.rtc.EncodedVideoSource(1920,1200)
             track=self.rtc.LocalVideoTrack.create_video_track('axol-mosaic-h265',self.source)
             self.video_track=await self.room.local_participant.publish_track(track,self.rtc.TrackPublishOptions(
-                video_codec=self.rtc.VideoCodec.H265,video_encoder=self.rtc.VideoEncoderBackend.ENCODER_BACKEND_PRE_ENCODED,simulcast=False))
+                video_codec=self.rtc.VideoCodec.H265,video_encoder=self.rtc.VideoEncoderBackend.ENCODER_BACKEND_PRE_ENCODED,simulcast=False,frame_metadata_features=[self.rtc.FrameMetadataFeature.FMF_USER_TIMESTAMP,self.rtc.FrameMetadataFeature.FMF_FRAME_ID,self.rtc.FrameMetadataFeature.FMF_USER_DATA]))
             require_hevc_publication(self.video_track.mime_type)
             self.status('video_published','pending' if not self.video_track.mime_type else 'h265')
-        data=attach(packet[4+length:],header)
+        sequence=value['frame_id']
+        if not isinstance(sequence,int) or not 1<=sequence<=0xffffffff:raise ValueError('Native frame identity outside bounds')
+        binding=uuid.UUID(value['generation']).bytes_le+hashlib.sha256(header).digest()
+        metadata=self.rtc.FrameMetadata(frame_id=sequence,user_timestamp=int(value['sent_at']*1_000_000),user_data=binding)
+        await self.room.local_participant.publish_data(header,reliable=True,
+            destination_identities=[self.config['desktop_identity']+'-video'],topic='axol.video.frame.v1')
+        data=packet[4+length:]
         frame=self.rtc.EncodedVideoFrame(data,1920,1200,self.rtc.VideoCodec.H265,
             self.rtc.EncodedFrameType.ENCODED_FRAME_KEY if value['keyframe'] else self.rtc.EncodedFrameType.ENCODED_FRAME_DELTA,
-            int(value['sent_at']*1_000_000))
+            int(value['sent_at']*1_000_000),metadata=metadata)
         if self.frame_count==0:self.status('first_frame_submit')
-        self.source.capture_frame(frame)
+        if not self.source.capture_frame(frame):raise ValueError('Native H.265 source rejected frame')
         self.frame_count+=1
         if self.frame_count==1 or self.frame_count%100==0:self.status('frames_sent')
 
@@ -191,7 +207,13 @@ class Bridge:
                 if path=='/planner':
                     if not binary:raise ValueError('Binary planning stream required')
                     socket.write(data);await socket.drain()
-                else:await socket.send(data if binary else data.decode('utf-8'))
+                else:
+                    if path=='/stream' and not binary and self.video_transport=='rtp_v1':
+                        hello=json.loads(data)
+                        if hello.get('kind')=='hello':
+                            hello['delivery']='rtp'
+                            data=json.dumps(hello,separators=(',',':')).encode()
+                    await socket.send(data if binary else data.decode('utf-8'))
             elif kind==3:
                 current=self.streams.pop(stream,None)
                 if current:
@@ -207,7 +229,8 @@ class Bridge:
         host=urlparse(self.config['server']).hostname
         rtc_config=self.rtc.RtcConfiguration(ice_servers=[self.rtc.IceServer(urls=[f'stun:{host}:7882'])])
         await self.room.connect(self.config['server'],self.config['robot_tokens'][self.purpose],self.rtc.RoomOptions(auto_subscribe=False,rtc_config=rtc_config))
-        if self.room.local_participant.identity!=identity:raise ValueError('LiveKit participant identity changed')
+        if self.room.local_participant.identity!=identity or self.room.name!=self.config['room']:
+            raise ValueError('LiveKit room or participant identity changed')
         # Signaling and data travel independently. Wait for the desktop to
         # acknowledge our authenticated participant before publishing data.
         await asyncio.wait_for(self.peer_ready.wait(),10)
@@ -215,7 +238,7 @@ class Bridge:
         if self.purpose=='bulk':
             self.listener=await asyncio.start_server(lambda r,w:self.spawn(self.planner(r,w)),'127.0.0.1',0)
             port=self.listener.sockets[0].getsockname()[1]
-        print('LIVEKIT_READY '+json.dumps(dict(purpose=self.purpose,planner_port=port)),flush=True)
+        print('LIVEKIT_READY '+json.dumps(dict(purpose=self.purpose,planner_port=port,room=self.config['room'])),flush=True)
         self.status('ready')
         self.spawn(self.dispatch())
         try:await self.stopped.wait()
@@ -233,7 +256,8 @@ async def main():
     parser=argparse.ArgumentParser();parser.add_argument('--purpose',choices=['control','media','bulk'],required=True);parser.add_argument('--base-port',type=int,default=8766)
     args=parser.parse_args();line=sys.stdin.readline(32768)
     config=json.loads(line)
-    if config.get('version')!=1 or len(line)>32767:raise ValueError('Invalid LiveKit bootstrap')
+    if len(line)>32767:raise ValueError('Invalid LiveKit bootstrap')
+    validate_bootstrap(config)
     bridge=Bridge(config,args.purpose,args.base_port)
     loop=asyncio.get_running_loop()
     def parent_closed():

@@ -72,12 +72,12 @@ module ReserveEntryTests =
             |> Seq.toList
 
         let hold = plan.GetProperty "endpoint_hold"
-        Assert.Equal(1, hold.GetProperty("version").GetInt32())
-        Assert.Equal(0.75, hold.GetProperty("seconds").GetDouble())
+        Assert.Equal(2, hold.GetProperty("version").GetInt32())
+        Assert.Equal(1.5, hold.GetProperty("seconds").GetDouble())
         let motionSeconds = hold.GetProperty("motion_seconds").GetDouble()
-        Assert.Equal(plan.GetProperty("duration").GetDouble(), motionSeconds + 0.75)
+        Assert.Equal(plan.GetProperty("duration").GetDouble(), motionSeconds + 1.5)
         let boundary = int (Math.Round(motionSeconds * 120.))
-        Assert.Equal(91, (native |> List.skip boundary).Length)
+        Assert.Equal(181, (native |> List.skip boundary).Length)
         Assert.All(native |> List.skip boundary, fun row -> Assert.Equal<float list>(List.last native, row))
 
         for key in [ "velocity16"; "acceleration16" ] do
@@ -236,4 +236,86 @@ module ReserveEntryTests =
 
         Assert.ThrowsAny<Exception>(fun () ->
             SurfaceClearance.checkReserveEntryPath 0.005 true altered [ start; finish ] CancellationToken.None)
+        |> ignore
+
+
+module IkProgressTests =
+    [<Fact>]
+    let ``Recorded cup approach gains tool progress inside the unchanged short-cycle limits`` () =
+        let model = RaisedReadyTests.calibrated ()
+
+        let text =
+            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "ik-progress-cup-request.json"))
+
+        let plan =
+            MotionPlanning.plan MotionPlanning.defaults model text (Fixture.element {| |}) ignore CancellationToken.None
+            |> Async.RunSynchronously
+
+        let path = Fixture.rows "path" plan
+        let tips = path |> List.map (MotionGeometry.tips model)
+
+        let travel =
+            tips
+            |> List.pairwise
+            |> List.map (fun (a, b) -> List.map2 (fun x y -> Geometry.norm (Geometry.subtract x y)) a b)
+            |> List.fold (List.map2 (+)) [ 0.; 0. ]
+        // The retained route commanded less than one millimetre at the right
+        // hand. This exact request has a fully validated nearby alternative.
+        Assert.InRange(travel[1], 0.002, 0.010)
+        let first = MotionModel.frames model path.Head
+        let last = MotionModel.frames model (List.last path)
+
+        let rightTranslation =
+            Geometry.norm (Geometry.subtract last["right_gripper"].Position first["right_gripper"].Position)
+        // Tool-centre translation must improve too; wrist tilt alone is not progress.
+        Assert.InRange(rightTranslation, 0.0015, 0.010)
+        Assert.All(travel, fun value -> Assert.InRange(value, 0., 0.010))
+        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 4.)
+        Assert.Equal(10., plan.GetProperty("cartesian_ik").GetProperty("ik_budget_seconds").GetDouble())
+        Assert.Contains("Nearby IK", plan.GetProperty("surface_repair").GetProperty("limited_by").GetString())
+        SurfaceClearance.checkPathWithReserve 0.005 model path CancellationToken.None
+
+        MotionGeometry.checkPath model path None None None CancellationToken.None
+        |> ignore
+
+        let rows16 name =
+            plan.GetProperty(name: string).EnumerateArray()
+            |> Seq.map (MotionJson.numbers 16)
+            |> Seq.toList
+
+        let native = rows16 "path16"
+
+        Assert.All(
+            native,
+            fun row ->
+                Assert.Equal(native.Head[7], row[7])
+                Assert.Equal(native.Head[15], row[15])
+        )
+
+        let hold = plan.GetProperty "endpoint_hold"
+        let boundary = int (hold.GetProperty("motion_seconds").GetDouble() * 120. + 0.5)
+        Assert.All(native |> List.skip boundary, fun row -> Assert.Equal<float list>(List.last native, row))
+
+        for name, limit in [ "velocity16", 0.05; "acceleration16", 0.1 ] do
+            for row in rows16 name do
+                for joint in [ 0..6 ] @ [ 8..14 ] do
+                    Assert.InRange(abs row[joint], 0., limit + 1e-6)
+
+            Assert.All(List.last (rows16 name), fun value -> Assert.InRange(abs value, 0., 1e-10))
+
+    [<Theory>]
+    [<InlineData(0.)>]
+    [<InlineData(-1.)>]
+    [<InlineData(10.1)>]
+    let ``Clearance retargeting cannot reset an exhausted or oversized IK allowance`` seconds =
+        Assert.Throws<ArgumentException>(fun () ->
+            TaskSurfaceRetarget.repairWithinBudget
+                false
+                true
+                seconds
+                Fixture.model
+                Fixture.native
+                (List.replicate 32 Fixture.native)
+                CancellationToken.None
+            |> ignore)
         |> ignore

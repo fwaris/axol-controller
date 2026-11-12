@@ -7,7 +7,10 @@ open FsMotion
 /// Pure processing of model waypoints. Numerical buffers never escape this module.
 module TaskTrajectory =
     [<Literal>]
-    let EndpointHoldSeconds = 0.75
+    let EndpointHoldSeconds = 1.5
+
+    [<Literal>]
+    let EndpointHoldVersion = 2
 
     /// Stationary, validated endpoint samples. This time belongs to the same
     /// execution window; it is never added after the four-second deadline.

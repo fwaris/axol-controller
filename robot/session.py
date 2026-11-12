@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from remote_link import parse_timeout_ms, DEFAULT_TIMEOUT_MS
+from task_completion import parse_joint_degrees, DEFAULT_JOINT_DEGREES
 import contextlib
 import json
 import os
@@ -34,7 +35,9 @@ def authorize_stdin(stream, output, planning=None, livekit=None):
         import ipaddress
         endpoint=urlparse(data.get('server',''))
         address=ipaddress.ip_address(endpoint.hostname or '')
-        if (data.get('version')!=1 or endpoint.scheme!='ws' or endpoint.username or endpoint.password
+        if (data.get('version')!=2 or data.get('topology')!='single_room_separate_links_v1'
+            or data.get('room')!='axol-'+data.get('session','') or data.get('room_prefix')!=data.get('room')
+            or endpoint.scheme!='ws' or endpoint.username or endpoint.password
             or not (address.is_loopback or address in ipaddress.ip_network('100.64.0.0/10'))
             or not re.fullmatch('[0-9a-f]{32}',data.get('session',''))
             or set(data.get('robot_tokens',{}))!={'control','media','bulk'}):
@@ -313,7 +316,8 @@ def run_session(args):
             if wheel_processes():
                 raise RuntimeError("A Rust controller remained after service stop")
             environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1", AXOL_CONTROLLER_INTERLOCK=str(interlock),
-                               AXOL_CONTROLLER_REMOTE_TIMEOUT_MS=str(getattr(args,'remote_timeout_ms',DEFAULT_TIMEOUT_MS)))
+                               AXOL_CONTROLLER_REMOTE_TIMEOUT_MS=str(getattr(args,'remote_timeout_ms',DEFAULT_TIMEOUT_MS)),
+                               AXOL_CONTROLLER_ENDPOINT_JOINT_DEGREES=str(getattr(args,'endpoint_joint_degrees',DEFAULT_JOINT_DEGREES)))
             if isinstance(getattr(args,'livekit',None),dict):
                 root=Path(__file__).parent
                 interpreter=root/'livekit-venv/bin/python'
@@ -329,7 +333,10 @@ def run_session(args):
                     if not select.select([bridge.stdout],[],[],15)[0]:raise RuntimeError('LiveKit bridge startup timed out')
                     line=bridge.stdout.readline(4096).decode().strip()
                     if not line.startswith('LIVEKIT_READY '):raise RuntimeError('LiveKit bridge did not join its room')
-                    if purpose=='bulk':args.app_planning['port']=json.loads(line[len('LIVEKIT_READY '):])['planner_port']
+                    joined=json.loads(line[len('LIVEKIT_READY '):])
+                    if joined.get('room')!=args.livekit['room'] or joined.get('purpose')!=purpose:
+                        raise RuntimeError('LiveKit bridge joined an unexpected room or purpose')
+                    if purpose=='bulk':args.app_planning['port']=joined['planner_port']
             if args.port <= 65533:
                 arm_token = secrets.token_hex(32)
                 arms = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("arm_server.py")), "--port", str(args.port + 2)],
@@ -401,6 +408,7 @@ def main():
     parser.add_argument("--almond-home")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--remote-timeout-ms",type=parse_timeout_ms,default=DEFAULT_TIMEOUT_MS)
+    parser.add_argument("--endpoint-joint-degrees",type=parse_joint_degrees,default=DEFAULT_JOINT_DEGREES)
     parser.add_argument("--stdin-control", action="store_true")
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() != 0:

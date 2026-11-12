@@ -1321,6 +1321,59 @@ module ViewTests =
         finally
             window.Close()
 
+    let private assertTimeoutRestoresControlsWithoutResizing () =
+        for width, height in [ 1000., 730.; 1360., 940.; 1600., 760. ] do
+            let initial = TaskFixtures.started ContinuousTask
+            let run = initial.Workspace.Run.Value
+            let token = System.Guid.NewGuid()
+
+            let initial =
+                { initial with
+                    Operator =
+                        { initial.Operator with
+                            Token = Some token
+                            Supported = true
+                            Stage = OperatorReady ArmsMode } }
+
+            let host = ContentControl()
+            let observation = ObservationPanel(StackPanel(), MotionCanvas())
+            let mutable previous = None
+
+            let render model =
+                observation.Update(model, ignore)
+                let next = WorkspaceView.view model ignore observation
+                Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
+                previous <- Some next
+                Dispatcher.UIThread.RunJobs()
+                AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+
+            let button name =
+                host.GetVisualDescendants()
+                |> Seq.choose (function
+                    | :? Button as b when b.Name = name -> Some b
+                    | _ -> None)
+                |> Seq.exactlyOne
+
+            let window = Window(Content = host, Width = width, Height = height)
+
+            try
+                window.Show()
+                render initial
+                Assert.False((button "OneChunkMode").IsEnabled)
+
+                let expired, _ =
+                    TaskState.update
+                        (TaskClock(run.Started + int64 (float System.Diagnostics.Stopwatch.Frequency * 121.)))
+                        initial
+
+                render expired
+                Assert.True((button "OneChunkMode").IsEnabled)
+                Assert.True((button "OpenPosePanel").IsEnabled)
+                Assert.True((button "FreezeRobot").IsEffectivelyVisible)
+                Assert.True(expired.Operator.Token.IsNone)
+            finally
+                window.Close()
+
     [<Fact>]
     let ``desktop renders and reconnects with cameras without enabling hardware`` () =
         AppBuilder
@@ -1330,8 +1383,10 @@ module ViewTests =
             .SetupWithoutStarting()
         |> ignore
 
+        EndpointToleranceViewTests.``endpoint setting renders consistently and cannot edit an online session`` ()
         assertGripperClearanceSurvivesRestart ()
         assertTaskCardsKeepTheirIdentityAfterEditing ()
+        assertTimeoutRestoresControlsWithoutResizing ()
         PreparationUiTests.verifyFixedSizes ()
         ReadyPoseUiTests.captureComparison ()
         TaskUiTests.renderStates ()

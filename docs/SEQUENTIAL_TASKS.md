@@ -12,9 +12,9 @@ in this strategy. A new camera exposure must be later than the preceding verifie
 hold. Unused predictions are discarded. There is no scripted cup approach/grasp/place.
 
 The sampled prefix lasts at most four seconds **including its one-second validated
-stop and 0.75-second stationary endpoint tail**, with at most 10 mm cumulative
+stop and 1.5-second stationary endpoint tail**, with at most 10 mm cumulative
 hand-tip travel per hand. The planner resolves
-only as many early Cartesian targets as the short move can use, with a two-second IK
+only as many early Cartesian targets as the short move can use, with a shared ten-second IK
 budget and measured-posture warm start. It splits each target into an arm approach
 followed by its jaw command. A prefix ending during the approach retains the preceding
 jaw state. It does not skip future jaw edges, amplify small predictions, or lower
@@ -43,7 +43,8 @@ collision checks. Observation age includes inference, planning, transfer, valida
 and execution; acceptance and Start recheck the original 30-second expiry. The
 configured remote authority budget (500 ms by default) is separate and unchanged.
 
-The desktop and adapter negotiate `endpoint_hold_version: 1`. The adapter
+The desktop and adapter negotiate `endpoint_hold_version: 2`. Version 1 is rejected
+for task execution so an older desktop cannot silently allocate the shorter tail. The adapter
 independently reconstructs the moving prefix and stationary tail, rejecting missing
 or altered tail metadata, samples or derivatives. The robot stays in its moving
 phase throughout the tail, so the existing 50 ms loop watchdog, 100 ms local
@@ -51,15 +52,22 @@ feedback deadline, 2-degree tracking stop, jaw tracking, contact and scene check
 remain active. This does not add time after the four-second motion budget.
 
 Completion requires at least 0.20 seconds of stable endpoint response within that
-tail: no more than 0.50 degrees of joint error, 2 mm of tool translation error,
+tail: no more than the configured joint error (0.60 degrees by default for all 14 arm joints), 2 mm of tool translation error,
 0.6 degrees of orientation error and 0.01 jaw error. An enabled scene guard also
 requires the existing 5 mm planning reserve to be established in measured geometry.
-The 0.50-degree completion threshold accommodates the measured shoulder offset; the tool, jaw and clearance criteria still apply independently. These completion criteria do not replace or relax the live safety stops. Failure
+Set **Setup > Advanced > Task endpoint joint tolerance** from 0.10 to 1.00 degrees. The preference saves automatically and applies on reconnect; it cannot change a running session. Older files default to 0.60 degrees. App and adapter negotiate `endpoint_tolerance_version: 1` and the effective value; task Start must bind that same value. Mismatches reject. Completion receipts include the effective tolerance. This completion threshold accommodates measured residual joint error; the tool, jaw and clearance criteria still apply independently. These completion criteria do not replace or relax the live safety stops. Failure
 retains hold and ends the task; it cannot recapture, extend movement or rearm.
 Successful completion retains the validated joint and jaw endpoint as the hold
 target, rather than replacing it with lagged measurements. Only then may Continuous
 capture the next observation. Completion receipts include endpoint errors and
-stable settling time.
+stable settling time. The stationary tail now reserves 1.5 seconds inside the same
+four-second cap, leaving at most 2.5 seconds for the validated moving/stopping
+prefix. This can shorten the accepted prefix; it does not increase speed or extend
+the deadline. Settling evidence uses distinct robot feedback timestamps captured
+after the stationary boundary; repeated loop reads or feedback gaps cannot count
+as stable time. Failure receipts include current/longest stable time and the last
+out-of-tolerance measurement, even when the final sample is within tolerance.
+A persistent offset beyond a completion limit still stops the task.
 
 ## Receipts and evidence
 
@@ -427,3 +435,43 @@ no occupancy filtering, motor-loop, authority, height or speed policy was change
 The detailed SDK visual bodies have 3,710 triangles per gripper; the 68-triangle collision proxies are unsuitable as optical surfaces. The recorded fixed camera mount was evaluated without fitting it to the blocked trajectory. Four distinct measured poses from camera 59646110 have three rectified intrinsic calibrations. In the held-out cup-scene capture, **none of 1,463** eligible left-body interior pixels had valid stereo depth. The other held-out left body had 79 measurements and a 14.0 mm p95 absolute depth residual. The two right-hand held-out p95 values were 20.9 and 44.2 mm. Outline agreement also failed. These are image/mesh discrepancies, not a measured camera displacement, and cannot justify discarding the blocking voxel. The shipped alignment report is rejected; the live filter retains all depth pixels. The next useful calibration is several poses within one camera session, in clear space, with texture or known rigid landmarks visible in both eyes.
 
 Live retry: Set pose Preview captured `a2d5800a-ac90-476f-9899-12014f47cbbc` with the updated adapter. The archived mask removed zero pixels and the resulting occupancy was identical to the raw grid. All **337** source pixels for blocking cell `(8, 26, 25)` were outside the rendered rigid robot projection; none could be identified as the left gripper. They lie next to the gripper and the visible table edge. This does not establish physical contact. The measured left finger minimum was 0.573688 m. A left-only 11.7 mm upward path reached 0.585388 m in 3.1667 s including settling. Desktop physics and independent installed SDK checks passed, but both depth validators rejected the start at `left_w1`. No recovery or cup-task movement was issued. See `temp/pixel-self-live-block.png` and `temp/pixel-self-jetson-recovery.log` for the image and independent result.
+
+### SDK initialization handoff
+
+Task gripper initialization can replace the pose-only SDK instance. That handoff
+waits for the current hold command to finish before disconnecting the old core,
+and keeps command delivery suspended until the replacement reports its measured
+hold target. Queued commands recheck the initialization phase and their session
+and epoch before delivery. Stop while waiting discards the pending initialization;
+a command failure stays latched and cannot be cleared by enabling again.
+
+Bounded task diagnostics include `sdk_enable_started`, `sdk_enable_completed`,
+`sdk_enable_failed` and `sdk_command_failed`, with operation, phase/epoch, duration
+and the SDK failure reason where applicable. These events do not grant authority.
+
+
+### IK progress selection and authority cleanup
+
+Cartesian resolution and clearance retargeting share a 10-second numerical search
+allowance in task execution and read-only Preview. Time already spent resolving
+tool poses is deducted before clearance IK. The original observation lifetime,
+network delivery reserve, independent validation, four-second move/stop/settling
+budget and one-second configured remote authority timeout remain separate.
+
+Stopped cycles search nearby joint solutions first, inside the existing 0.07 rad
+candidate radius and 9 mm endpoint allowance. Candidates retain the model's first
+tool target and jaw ordering. The search may use up to the existing one-degree
+repair orientation allowance, and ranks feasible alternatives by tool progress
+before joint rearrangement. Nearby null-space seeds explore alternative elbow
+configurations; a soft preference retains up to 5 mm of additional elbow room
+without adding a new clearance requirement. Exact orientation and minimal lift
+are preferred whenever feasible. It does not amplify predictions or skip targets. The
+complete retimed path still passes dynamics, cumulative 10 mm hand travel,
+clearance reserve, self-collision and independent SDK validation.
+
+Task failure or timeout clears the desktop operator token, intent and pending pose
+requests when it sends Stop. Adapter capabilities and initialized gripper resources
+remain available. Late acknowledgements cannot restore authority. A new read-only
+Preview receives failures under its new request identity instead of remaining in
+Preparing. Moving receipts carry planned hand distances; completion receipts carry
+measured outcomes. The UI labels planned distances explicitly.

@@ -248,7 +248,7 @@ type SessionSocket() =
         }
 
 /// One connection lifetime, containing separately isolated room links and
-/// logical channels. Native SDK reconnects always end this lifetime.
+/// logical channels within one room. Native SDK reconnects always end this lifetime.
 type RealtimeSession
     (
         binding: SessionBinding,
@@ -396,24 +396,12 @@ type RealtimeSession
 
         media.Failed.Add(fun reason -> fail $"LiveKit media_peer failure: {reason}")
 
-        media.Frames.Add(fun encoded ->
-            try
-                match HevcMetadata.read encoded with
-                | None -> ()
-                | Some metadata ->
-                    use document = Text.Json.JsonDocument.Parse metadata
-                    let keyframe = document.RootElement.GetProperty("keyframe").GetBoolean()
-                    let header = Text.Encoding.UTF8.GetBytes metadata
-                    let packet = Array.zeroCreate<byte> (4 + header.Length + encoded.Length)
-                    Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(0, 4), header.Length)
-                    Array.Copy(header, 0, packet, 4, header.Length)
-                    Array.Copy(encoded, 0, packet, 4 + header.Length, encoded.Length)
-
-                    for channel in channels.Values do
-                        if channel.Path = "/stream" then
-                            channel.PostVideo(keyframe, packet)
-            with error ->
-                fail error.Message)
+        media.Frames.Add(fun packet ->
+            // Native decoded frames are independent; a dropped presentation frame
+            // cannot corrupt the decoder's reference chain.
+            for channel in channels.Values do
+                if channel.Path = "/stream" then
+                    channel.PostVideo(true, packet))
 
     member _.Failed = failed.Publish
     member _.Endpoint path = Uri $"lkws://{key}{path}"

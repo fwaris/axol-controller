@@ -175,3 +175,149 @@ module LiveKitTests =
     let ``Only a registered LiveKit session can be used as an endpoint`` () =
         Assert.False(SessionSocket.IsManagedEndpoint(Uri "lkws://old-session/arms"))
         Assert.False(SessionSocket.IsManagedEndpoint(Uri "ws://127.0.0.1:8768/arms"))
+
+    [<Fact>]
+    let ``Native H265 pixels pair exactly in either arrival order and reject changed headers`` () =
+        let generation = Guid.NewGuid()
+
+        let header =
+            Encoding.UTF8.GetBytes
+                $"{{\"version\":2,\"codec\":\"hevc\",\"width\":1920,\"height\":1200,\"generation\":\"{generation}\",\"frame_id\":42}}"
+
+        let frame =
+            { Generation = generation
+              Sequence = 42L
+              HeaderDigest = Security.Cryptography.SHA256.HashData header
+              Bgra = Array.zeroCreate (1920 * 1200 * 4) }
+
+        let headers, none = NativeFrames.header header NativeFrames.empty
+        Assert.True(none.IsNone)
+        let doneHeader, result = NativeFrames.decoded frame headers
+        Assert.True(doneHeader.Headers.IsEmpty)
+        Assert.True(result.IsSome)
+        let pixels, none = NativeFrames.decoded frame NativeFrames.empty
+        Assert.True(none.IsNone)
+        let donePixels, same = NativeFrames.header header pixels
+        Assert.True(donePixels.Frames.IsEmpty)
+        Assert.Equal<byte>(result.Value, same.Value)
+
+        let changed =
+            { frame with
+                HeaderDigest = Array.zeroCreate 32 }
+
+        Assert.Throws<InvalidOperationException>(fun () -> NativeFrames.decoded changed headers |> ignore)
+        |> ignore
+
+        let other, result =
+            NativeFrames.decoded
+                { frame with
+                    Generation = Guid.NewGuid() }
+                headers
+
+        Assert.True(result.IsNone)
+        Assert.Single(other.Headers) |> ignore
+
+    [<Fact>]
+    let ``Native pairing keeps only two decoded frames and thirty two small headers`` () =
+        let generation = Guid.NewGuid()
+
+        let header sequence =
+            Encoding.UTF8.GetBytes
+                $"{{\"version\":2,\"codec\":\"hevc\",\"width\":1920,\"height\":1200,\"generation\":\"{generation}\",\"frame_id\":{sequence}}}"
+
+        let state =
+            [ 1..100 ]
+            |> List.fold (fun state index -> NativeFrames.header (header index) state |> fst) NativeFrames.empty
+
+        Assert.Equal(32, state.Headers.Length)
+
+        let frame =
+            { Generation = generation
+              Sequence = 1L
+              HeaderDigest = [||]
+              Bgra = [||] }
+
+        let state =
+            [ 1..100 ]
+            |> List.fold
+                (fun state index -> NativeFrames.decoded { frame with Sequence = int64 index } state |> fst)
+                NativeFrames.empty
+
+        Assert.Equal<int64 list>([ 100L; 99L ], state.Frames |> List.map _.Sequence)
+
+    [<Fact>]
+    let ``Managed native frame event retains an independent metadata snapshot`` () =
+        let metadata =
+            LiveKit.Proto.FrameMetadata(
+                FrameId = 42u,
+                UserTimestamp = 1000UL,
+                UserData = Google.Protobuf.ByteString.CopyFromUtf8("capture")
+            )
+
+        let frame = LiveKit.Rtc.VideoFrame.Create(1, 1, LiveKit.Proto.VideoBufferType.Bgra)
+
+        let event =
+            LiveKit.Rtc.VideoFrameEvent(frame, 1000L, LiveKit.Proto.VideoRotation._0, metadata)
+
+        metadata.FrameId <- 99u
+        let retained = event.Metadata |> Option.ofObj |> Option.get
+        Assert.Equal(42u, retained.FrameId)
+        Assert.Equal("capture", retained.UserData.ToStringUtf8())
+
+
+    [<Fact>]
+    let ``Native generation changes discard pending old pixels and duplicate receipt`` () =
+        let generation = Guid.NewGuid()
+
+        let header generation sequence =
+            Encoding.UTF8.GetBytes
+                $"{{\"version\":2,\"codec\":\"hevc\",\"width\":1920,\"height\":1200,\"generation\":\"{generation}\",\"frame_id\":{sequence}}}"
+
+        let bytes = header generation 1
+
+        let frame =
+            { Generation = generation
+              Sequence = 1L
+              HeaderDigest = Security.Cryptography.SHA256.HashData bytes
+              Bgra = Array.zeroCreate (1920 * 1200 * 4) }
+
+        let waiting, _ = NativeFrames.header bytes NativeFrames.empty
+        let accepted, result = NativeFrames.decoded frame waiting
+        Assert.True(result.IsSome)
+        let duplicate, result = NativeFrames.decoded frame accepted
+        Assert.True(result.IsNone)
+        Assert.Empty(duplicate.Frames)
+        let next, _ = NativeFrames.header (header (Guid.NewGuid()) 1) accepted
+        let old, result = NativeFrames.decoded frame next
+        Assert.True(result.IsNone)
+        Assert.Empty(old.Frames)
+
+    [<Fact>]
+    let ``All traffic joins one session room with distinct lane and video identities`` () =
+        let id = Guid.NewGuid()
+
+        let binding =
+            { Session = id
+              Server = Uri "ws://127.0.0.1:7880"
+              RobotIdentity = "robot-" + id.ToString("N")
+              DesktopIdentity = "desktop-" + id.ToString("N")
+              RoomPrefix = "axol-" + id.ToString("N") }
+
+        let lanes = [ Control; Media; Bulk ]
+        Assert.Equal<string list>([ binding.RoomPrefix ], lanes |> List.map (RoomNames.name binding) |> List.distinct)
+
+        let identities =
+            [ for side in [ binding.RobotIdentity; binding.DesktopIdentity ] do
+                  for lane in lanes do
+                      yield side + "-" + RoomNames.suffix lane ]
+            @ [ binding.DesktopIdentity + "-video" ]
+
+        Assert.Equal(7, identities |> List.distinct |> List.length)
+
+        let next =
+            { binding with
+                Session = Guid.NewGuid()
+                RoomPrefix = "axol-" + Guid.NewGuid().ToString("N") }
+
+        Assert.NotEqual<string>(RoomNames.name binding Control, RoomNames.name next Control)
+        Assert.Equal("single_room_separate_links_v1", RoomNames.topology)

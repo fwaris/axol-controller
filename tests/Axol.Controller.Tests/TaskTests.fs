@@ -3570,8 +3570,9 @@ module TaskLoopRejectionTests =
 module SequentialCycleUiTests =
     [<Theory>]
     [<InlineData(0, false)>]
-    [<InlineData(1, true)>]
-    [<InlineData(2, false)>]
+    [<InlineData(1, false)>]
+    [<InlineData(2, true)>]
+    [<InlineData(3, false)>]
     let ``Sequential mode requires matching endpoint hold support`` version supported =
         let payload =
             JsonSerializer.Serialize
@@ -3580,7 +3581,9 @@ module SequentialCycleUiTests =
                    continuous = true
                    return_to_start = true
                    sequential_cycle_version = 1
-                   endpoint_hold_version = (if version = 0 then None else Some version) |}
+                   endpoint_hold_version = (if version = 0 then None else Some version)
+                   endpoint_tolerance_version = 1
+                   endpoint_joint_tolerance_degrees = 0.60 |}
 
         let after, _ =
             TaskState.update (TaskWireReceived payload) (TaskFixtures.ready ContinuousTask)
@@ -3751,3 +3754,234 @@ module SequentialCycleUiTests =
 
         Assert.Equal(running, unchanged)
         Assert.Empty effects
+
+
+module EndpointToleranceCapabilityTests =
+    [<Theory>]
+    [<InlineData(0, 0.75, false)>]
+    [<InlineData(1, 0.75, true)>]
+    [<InlineData(1, 0.60, false)>]
+    [<InlineData(2, 0.75, false)>]
+    let ``sequential capability must advertise the exact session joint tolerance`` version advertised expected =
+        let initial = TaskFixtures.ready ContinuousTask
+
+        let initial =
+            { initial with
+                Settings =
+                    { initial.Settings with
+                        EndpointJointToleranceDegrees = 0.75 } }
+
+        let payload =
+            JsonSerializer.Serialize
+                {| kind = "task_capabilities"
+                   version = 1
+                   continuous = true
+                   return_to_start = true
+                   sequential_cycle_version = 1
+                   endpoint_hold_version = 2
+                   endpoint_tolerance_version = (if version = 0 then None else Some version)
+                   endpoint_joint_tolerance_degrees = advertised |}
+
+        let updated, effects = TaskState.update (TaskWireReceived payload) initial
+        Assert.Equal(expected, updated.Workspace.SequentialSupported)
+
+        Assert.False(
+            effects
+            |> List.exists (function
+                | SendTaskCommand(_, "task_begin", _) -> true
+                | _ -> false)
+        )
+
+
+module EndpointToleranceViewTests =
+    let ``endpoint setting renders consistently and cannot edit an online session`` () =
+        for width, height in [ 1000., 730.; 1360., 940.; 1600., 760. ] do
+            for online in [ false; true ] do
+                let model =
+                    ControllerState.init ConnectionSettings.defaults (LoginSecrets("", "")) true None
+
+                let model =
+                    if online then
+                        { model with Session = Connected None }
+                    else
+                        model
+
+                let messages = ResizeArray<Msg>()
+                let view = ControllerView.taskCompletionSettings model messages.Add
+                let host = ContentControl()
+                Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, None, Some view)
+                let window = Window(Content = host, Width = width, Height = height)
+
+                try
+                    window.Show()
+                    Dispatcher.UIThread.RunJobs()
+                    AvaloniaHeadlessPlatform.ForceRenderTimerTick()
+
+                    let choice =
+                        window.GetVisualDescendants()
+                        |> Seq.pick (function
+                            | :? ComboBox as c when c.Name = "EndpointJointTolerance" -> Some c
+                            | _ -> None)
+
+                    Assert.Equal("0.60", string choice.SelectedItem)
+                    Assert.Equal(not online, choice.IsEnabled)
+                    Assert.True(choice.Bounds.Width > 0. && choice.Bounds.Height > 0.)
+                    Assert.Empty messages
+
+                    if not online then
+                        choice.SelectedIndex <- 13
+                        Dispatcher.UIThread.RunJobs()
+                        Assert.Contains(EndpointJointToleranceChanged 0.75, messages)
+                finally
+                    window.Close()
+
+
+module IkProgressAuthorityTests =
+    [<Fact>]
+    let ``Task timeout revokes operator identity and accepts a newly bound read-only failure`` () =
+        let initial = TaskFixtures.started ContinuousTask
+        let run = initial.Workspace.Run.Value
+        let token, request = Guid.NewGuid(), Guid.NewGuid()
+
+        let initial =
+            { initial with
+                Operator =
+                    { initial.Operator with
+                        Supported = true
+                        GrippersInitialized = true
+                        Stage = OperatorReady ArmsMode
+                        Token = Some token
+                        Intent = Some(StartOperatorTask run.TaskId)
+                        Request = Some request
+                        PreviewDestination = Some Axol.Motion.TableReadySplayed
+                        DepthRequest = Some request } }
+
+        let stopped, effects =
+            TaskState.update (TaskClock(run.Started + int64 (float Stopwatch.Frequency * 121.))) initial
+
+        Assert.True(stopped.Workspace.Run.IsNone)
+        Assert.Contains(FreezeTaskTransports, effects)
+        Assert.Equal(OperatorInactive, stopped.Operator.Stage)
+        Assert.True(stopped.Operator.Token.IsNone)
+        Assert.True(stopped.Operator.Intent.IsNone)
+        Assert.True(stopped.Operator.Request.IsNone)
+        Assert.True(stopped.Operator.DepthRequest.IsNone)
+        Assert.True(stopped.Operator.PreviewDestination.IsNone)
+        Assert.True(stopped.Operator.Supported)
+        Assert.True(stopped.Operator.GrippersInitialized)
+
+        let late =
+            JsonSerializer.Serialize
+                {| kind = "task_operator"
+                   version = 1
+                   token = string token
+                   stage = "ready"
+                   mode = "arms"
+                   grippers_initialized = true |}
+
+        let ignored, effects = OperatorControls.update (OperatorWire late) stopped
+        Assert.Equal(stopped, ignored)
+        Assert.Empty effects
+
+        let nextRequest = Guid.NewGuid()
+
+        let waiting =
+            { stopped with
+                Operator =
+                    { stopped.Operator with
+                        Request = Some nextRequest
+                        PreviewDestination = Some Axol.Motion.TableReadySplayed
+                        Notice = "Preparing preview…" } }
+
+        let failure =
+            JsonSerializer.Serialize
+                {| kind = "task_operator"
+                   version = 1
+                   token = (null: string | null)
+                   stage = "failed"
+                   request_id = string nextRequest
+                   reason = "Recorded depth rejection" |}
+
+        let failed, effects = OperatorControls.update (OperatorWire failure) waiting
+        Assert.Equal(OperatorProblem "Recorded depth rejection", failed.Operator.Stage)
+        Assert.Equal("Recorded depth rejection", failed.Operator.Notice)
+        Assert.True(failed.Operator.Request.IsNone)
+        Assert.True(failed.Operator.Token.IsNone)
+        Assert.Empty effects
+
+    [<Fact>]
+    let ``Task rejection clears authority and old preview failures cannot replace a fresh request`` () =
+        let initial = TaskFixtures.started ContinuousTask
+        let run = initial.Workspace.Run.Value
+        let token = Guid.NewGuid()
+
+        let initial =
+            { initial with
+                Operator =
+                    { initial.Operator with
+                        Token = Some token
+                        Stage = OperatorReady ArmsMode
+                        Intent = Some(StartOperatorTask run.TaskId) } }
+
+        let failure =
+            JsonSerializer.Serialize
+                {| kind = "task_failed"
+                   run_id = string run.Id
+                   reason = "Recorded validation rejection" |}
+
+        let stopped, effects = TaskState.update (TaskWireReceived failure) initial
+        Assert.True(stopped.Operator.Token.IsNone)
+        Assert.True(stopped.Operator.Intent.IsNone)
+        Assert.Contains(FreezeTaskTransports, effects)
+        let current = Guid.NewGuid()
+
+        let waiting =
+            { stopped with
+                Operator =
+                    { stopped.Operator with
+                        Request = Some current
+                        Notice = "Preparing preview…" } }
+
+        let late =
+            JsonSerializer.Serialize
+                {| kind = "task_operator"
+                   version = 1
+                   token = (null: string | null)
+                   stage = "failed"
+                   request_id = string (Guid.NewGuid())
+                   reason = "Old rejection" |}
+
+        let unchanged, effects = OperatorControls.update (OperatorWire late) waiting
+        Assert.Equal(waiting, unchanged)
+        Assert.Empty effects
+
+    [<Fact>]
+    let ``Moving receipts show planned hand distance without claiming achieved motion`` () =
+        let initial = TaskFixtures.started ContinuousTask
+        let id = Guid.NewGuid()
+
+        let run =
+            { initial.Workspace.Run.Value with
+                Strategy = ObserveMoveHold
+                Cycle = CycleAwaitingAcceptance id }
+
+        let initial =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        Run = Some run } }
+
+        let receipt =
+            JsonSerializer.Serialize
+                {| kind = "task_cycle_receipt"
+                   run_id = string run.Id
+                   cycle_id = string id
+                   stage = "moving"
+                   planned_motion = {| displacement_mm = [ 1.2; 3.4 ] |} |}
+
+        let moving, _ = TaskState.update (TaskWireReceived receipt) initial
+        Assert.Equal(CycleMoving id, moving.Workspace.Run.Value.Cycle)
+        Assert.Contains("planned hands", moving.Workspace.Notice)
+        Assert.Contains("1.2 mm", moving.Workspace.Notice)
+        Assert.Contains("3.4 mm", moving.Workspace.Notice)
+        Assert.Equal(initial.Workspace.CycleReport, moving.Workspace.CycleReport)

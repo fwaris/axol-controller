@@ -58,6 +58,27 @@ reports `Common Language Runtime detected an invalid program`; reconnecting alon
 does not repair the affected binary. The recorded H.265 and legacy video tests
 exercise this receive path without robot movement.
 
+## Display liveness and recovery
+
+The production native LiveKit H.265 RTP path is documented in
+[LIVEKIT_H265.md](LIVEKIT_H265.md). Lifecycle transitions remain serialized, while
+rendering and frame decoding read an immutable, atomically published snapshot
+and bounded frame buffers directly. Neither frame consumption nor a UI refresh
+waits synchronously for the lifecycle mailbox or one of its event subscribers.
+
+Camera tiles include an advancing frame identity, refreshed once per second.
+Every five seconds the existing bounded desktop logger records presented frames,
+blank transitions, maximum presentation gap, and each view's identity and age.
+It records no pixels or credentials. Enable Debug logging separately if additional
+transport diagnostics are needed.
+
+Three seconds of continuously fresh frames restore the consecutive video retry
+budget. Later isolated link hiccups therefore do not consume a permanent lifetime
+allowance. Three consecutive failures still stop the video job. Reconnection does
+not renew motion authority, and stale or unsynchronized images remain ineligible
+for inference. Tests cover a blocked lifecycle observer and five later recovered
+link failures without replacing the video job or granting movement authority.
+
 ## Head camera low-light initialization
 
 Preserve automatic exposure when `AEC_AGC` already reads `1`. A camera-only

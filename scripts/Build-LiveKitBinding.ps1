@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([Parameter(Mandatory=$true)][string]$NativeLibrary)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $artifacts = Join-Path $root 'artifacts/livekit-host-ice'
@@ -31,7 +31,17 @@ if (!(Test-Path -LiteralPath $native)) {
     $native = Join-Path $artifacts 'native/runtimes'
 }
 Copy-Item -LiteralPath $native -Destination (Join-Path $project 'runtimes') -Recurse -Force
+if (!(Test-Path -LiteralPath $NativeLibrary)) { throw 'Build the patched native LiveKit DLL first' }
+Copy-Item -LiteralPath $NativeLibrary -Destination (Join-Path $project 'runtimes/win-x64/native/livekit_ffi.dll') -Force
+$videoStream = Join-Path $project 'VideoStream.cs'
+$video = Get-Content -LiteralPath $videoStream -Raw
+$video = $video.Replace('public Proto.VideoRotation Rotation { get; }', 'public Proto.VideoRotation Rotation { get; }' + [Environment]::NewLine + '        /// <summary>Original capture metadata associated with this decoded frame.</summary>' + [Environment]::NewLine + '        public Proto.FrameMetadata? Metadata { get; }')
+$video = $video.Replace('VideoFrame frame, long timestampUs, Proto.VideoRotation rotation)', 'VideoFrame frame, long timestampUs, Proto.VideoRotation rotation, Proto.FrameMetadata? metadata = null)')
+$video = $video.Replace('/// <param name="rotation">The frame rotation.</param>', '/// <param name="rotation">The frame rotation.</param>' + [Environment]::NewLine + '        /// <param name="metadata">Original native frame identity and user data.</param>')
+$video = $video.Replace('Rotation = rotation;', 'Rotation = rotation;' + [Environment]::NewLine + '            Metadata = metadata?.Clone();')
+$video = $video.Replace('new VideoFrameEvent(frame, timestampUs, rotation)', 'new VideoFrameEvent(frame, timestampUs, rotation, videoEvent.FrameReceived.Metadata)')
+Set-Content -LiteralPath $videoStream -Value $video
 $isolatedProps = Join-Path $artifacts 'Directory.Build.props'
 '<Project />' | Set-Content -LiteralPath $isolatedProps
-dotnet pack (Join-Path $project 'LivekitRtc.csproj') -c Release -p:Version=0.1.7-axol.2 -p:ManagePackageVersionsCentrally=false -p:EnableNETAnalyzers=false "-p:DirectoryBuildPropsPath=$isolatedProps" -o (Join-Path $root 'artifacts/livekit-packages')
-if ($LASTEXITCODE -ne 0) { throw 'LiveKit host-ICE binding build failed' }
+dotnet pack (Join-Path $project 'LivekitRtc.csproj') -c Release -p:Version=0.1.7-axol.4 -p:ManagePackageVersionsCentrally=false -p:EnableNETAnalyzers=false "-p:DirectoryBuildPropsPath=$isolatedProps" -o (Join-Path $root 'artifacts/livekit-packages')
+if ($LASTEXITCODE -ne 0) { throw 'LiveKit H.265 binding build failed' }

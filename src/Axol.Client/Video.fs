@@ -66,7 +66,7 @@ type VideoPacket =
       Frame: CameraFrame option }
 
 module VideoProtocol =
-    let maxPacket = 4 + 32768 + 8 * 1024 * 1024
+    let maxPacket = 4 + 32768 + 1920 * 1200 * 4
 
     let private text name (value: JsonElement) =
         value.GetProperty(name: string).GetString()
@@ -207,9 +207,14 @@ type private VideoMessage =
     | ReportVideo of Guid * VideoState
     | VideoEnded of Guid * Result<unit, string>
     | EndVideo of AsyncReplyChannel<unit>
-    | TakeFrames of AsyncReplyChannel<Map<CameraSlot, CameraFrame>>
-    | PeekFrames of AsyncReplyChannel<Map<CameraSlot, CameraFrame>>
-    | ReadVideo of AsyncReplyChannel<Guid option * VideoState>
+
+
+/// Immutable publication for the renderer. Lifecycle decisions stay in the mailbox;
+/// frame reads must never synchronously wait for its worker or event subscribers.
+type private VideoPresentation =
+    { Generation: Guid option
+      State: VideoState
+      Frames: LatestFrames option }
 
 module private VideoTransport =
     let receive (socket: Axol.LiveKit.SessionSocket) token =
@@ -292,7 +297,7 @@ module private VideoTransport =
                 do! Task.Delay((if packet.Frame.IsSome then 30 else 100), token)
         }
 
-    let run access job report =
+    let run access job report healthy =
         task {
             let token = job.Cancellation.Token
             use socket = new Axol.LiveKit.SessionSocket()
@@ -392,7 +397,17 @@ module private VideoTransport =
 
                         let current = root.GetProperty("generation").GetGuid()
                         let sequence = root.GetProperty("frame_id").GetInt64()
-                        let keyframe = root.GetProperty("keyframe").GetBoolean()
+
+                        let nativeDecoded =
+                            match root.TryGetProperty "native_decoded" with
+                            | true, value when value.GetBoolean() ->
+                                if access.Endpoint.Scheme <> "lkws" || bytes.Length - 4 - length <> 1920 * 1200 * 4 then
+                                    invalidOp "Native decoded video is only accepted from the local LiveKit session"
+
+                                true
+                            | _ -> false
+
+                        let keyframe = nativeDecoded || root.GetProperty("keyframe").GetBoolean()
 
                         if generation <> Some current then
                             StreamFrames.register access
@@ -423,7 +438,7 @@ module private VideoTransport =
                             | _ -> ()
                         | _ -> ()
 
-                        if generation <> Some current || sequence <> previous + 1L then
+                        if not nativeDecoded && (generation <> Some current || sequence <> previous + 1L) then
                             decoder.Reset()
                             metadata <- Map.empty
                             waitingKeyframe <- true
@@ -462,7 +477,13 @@ module private VideoTransport =
                             if metadata.Count > 4 then
                                 invalidOp "HEVC decoder metadata backlog exceeded"
 
-                            for identity, pixels in decoder.Decode(sequence, bytes[4 + length ..]) do
+                            let decoded =
+                                if nativeDecoded then
+                                    [ sequence, bytes[4 + length ..] ]
+                                else
+                                    decoder.Decode(sequence, bytes[4 + length ..])
+
+                            for identity, pixels in decoded do
                                 let raw =
                                     metadata
                                     |> Map.tryFind identity
@@ -531,7 +552,12 @@ module private VideoTransport =
                                             JsonSerializer.Serialize
                                                 {| frames = decodedCount
                                                    seconds = Stopwatch.GetElapsedTime(began).TotalSeconds
-                                                   bytes = byteCount
+                                                   transport =
+                                                    (if nativeDecoded then
+                                                         "native_livekit_h265_rtp"
+                                                     else
+                                                         "encoded_hevc")
+                                                   local_delivery_bytes = byteCount
                                                    age_ms = ageEstimate |> Option.map (fun value -> value * 1000.)
                                                    clock_trusted = ageEstimate.IsSome
                                                    max_age_ms = maxAge * 1000.
@@ -542,6 +568,8 @@ module private VideoTransport =
                                         ))
 
                                     lastReport <- Stopwatch.GetTimestamp()
+
+                                healthy (age <= 0.9)
 
                                 StreamFrames.publish access raw pixels age identity
 
@@ -617,6 +645,26 @@ type VideoRuntime() =
         | RunningVideo(job, state) -> Some job.Id, state
         | ClosingVideo _ -> None, VideoStopped
 
+    let mutable presentation =
+        { Generation = None
+          State = VideoStopped
+          Frames = None }
+
+    let publish state =
+        let generation, value = snapshot state
+
+        let frames =
+            match state with
+            | RunningVideo(job, _) -> Some job.Frames
+            | _ -> None
+
+        Volatile.Write(
+            &presentation,
+            { Generation = generation
+              State = value
+              Frames = frames }
+        )
+
     let agent =
         MailboxProcessor.Start(fun inbox ->
             let rec loop state =
@@ -625,21 +673,6 @@ type VideoRuntime() =
 
                     let next =
                         match state, message with
-                        | _, ReadVideo reply ->
-                            reply.Reply(snapshot state)
-                            state
-                        | RunningVideo(job, _), TakeFrames reply ->
-                            reply.Reply(job.Frames.Take())
-                            state
-                        | RunningVideo(job, _), PeekFrames reply ->
-                            reply.Reply(job.Frames.Peek())
-                            state
-                        | _, PeekFrames reply ->
-                            reply.Reply Map.empty
-                            state
-                        | _, TakeFrames reply ->
-                            reply.Reply Map.empty
-                            state
                         | IdleVideo _, StartVideo(access, reply) ->
                             let job =
                                 { Id = Guid.NewGuid()
@@ -663,12 +696,43 @@ type VideoRuntime() =
 
                                                     let mutable attempt = 0
                                                     let mutable completed = false
+                                                    let mutable healthySince = None
+
+                                                    let mutable lastHealthy = 0L
+
+                                                    let healthy fresh =
+                                                        let now = Stopwatch.GetTimestamp()
+
+                                                        if not fresh then
+                                                            healthySince <- None
+                                                            lastHealthy <- 0L
+                                                        else
+                                                            if
+                                                                lastHealthy = 0L
+                                                                || Stopwatch
+                                                                    .GetElapsedTime(lastHealthy, now)
+                                                                    .TotalSeconds > 0.9
+                                                            then
+                                                                healthySince <- Some now
+
+                                                            lastHealthy <- now
+
+                                                            match healthySince with
+                                                            | Some began when
+                                                                Stopwatch.GetElapsedTime(began, now).TotalSeconds
+                                                                >= 3.
+                                                                ->
+                                                                attempt <- 0
+                                                            | _ -> ()
 
                                                     while not completed do
                                                         try
-                                                            do! VideoTransport.run access job report
+                                                            do! VideoTransport.run access job report healthy
                                                             completed <- true
                                                         with error ->
+                                                            healthySince <- None
+                                                            lastHealthy <- 0L
+
                                                             let transient =
                                                                 error :? WebSocketException
                                                                 || error :? IOException
@@ -718,8 +782,10 @@ type VideoRuntime() =
                             )
                             |> ignore
 
+                            let next = RunningVideo(job, VideoConnecting)
+                            publish next
                             reply.Reply()
-                            RunningVideo(job, VideoConnecting)
+                            next
                         | _, StartVideo(_, reply) ->
                             reply.Reply()
                             state
@@ -729,8 +795,10 @@ type VideoRuntime() =
                             ClosingVideo(job, [ reply ])
                         | ClosingVideo(job, waiters), EndVideo reply -> ClosingVideo(job, reply :: waiters)
                         | IdleVideo _, EndVideo reply ->
+                            let next = IdleVideo VideoStopped
+                            publish next
                             reply.Reply()
-                            IdleVideo VideoStopped
+                            next
                         | RunningVideo(job, _), VideoEnded(id, result) when id = job.Id ->
                             job.Cancellation.Dispose()
 
@@ -742,11 +810,15 @@ type VideoRuntime() =
                         | ClosingVideo(job, waiters), VideoEnded(id, _) when id = job.Id ->
                             job.Cancellation.Dispose()
 
+                            publish (IdleVideo VideoStopped)
+
                             for reply in waiters do
                                 reply.Reply()
 
                             IdleVideo VideoStopped
                         | _ -> state
+
+                    publish next
 
                     if snd (snapshot next) <> snd (snapshot state) then
                         changed.Trigger(snd (snapshot next))
@@ -757,9 +829,24 @@ type VideoRuntime() =
             loop (IdleVideo VideoStopped))
 
     member _.Changed = changed.Publish
-    member _.Snapshot = agent.PostAndReply ReadVideo
-    member _.TakeFrames() = agent.PostAndReply TakeFrames
-    member _.PeekFrames() = agent.PostAndReply PeekFrames
+
+    member _.Snapshot =
+        let current = Volatile.Read(&presentation)
+        current.Generation, current.State
+
+    member _.TakeFrames() =
+        let current = Volatile.Read(&presentation)
+
+        current.Frames
+        |> Option.map (fun frames -> frames.Take())
+        |> Option.defaultValue Map.empty
+
+    member _.PeekFrames() =
+        let current = Volatile.Read(&presentation)
+
+        current.Frames
+        |> Option.map (fun frames -> frames.Peek())
+        |> Option.defaultValue Map.empty
 
     member _.PolicyAccess = policyAccess
 

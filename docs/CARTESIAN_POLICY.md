@@ -57,9 +57,10 @@ during initialization, or lacking a valid measured-pose match, are reacquired
 without granting new authority or extrapolating joints. See the observation
 timing and unchanged bounds in [continuous inference](CONTINUOUS_INFERENCE.md).
 
-Preview and One chunk IK have an eight-second search budget. Continuous uses a
-two-second search budget, retaining a contiguous solved prefix so retiming,
-clearance validation and delivery have time to finish. The raw 32 targets remain
+Preview, One chunk and Continuous share a ten-second search allowance across
+Cartesian resolution and clearance IK. They retain a contiguous solved prefix so
+retiming, independent validation and delivery can finish within the observation's
+original lifetime. The raw 32 targets remain
 available for inspection. This bounds numerical search, not motion safety. If a later target is unreachable or exhausts
 that budget, it retains only the contiguous, fully solved bimanual prefix; the
 remaining rows hold its last target and jaw commands. Both implementations audit

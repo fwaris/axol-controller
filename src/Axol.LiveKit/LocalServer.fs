@@ -180,12 +180,16 @@ module LocalServer =
             let mediaIdentity = binding.DesktopIdentity + "-video"
 
             let media =
-                new MediaPeer(endpoint, RoomNames.name binding Media, mediaIdentity, mint mediaIdentity Media false)
+                new MediaPeer(
+                    endpoint,
+                    RoomNames.name binding Media,
+                    mediaIdentity,
+                    mint mediaIdentity Media false,
+                    binding.RobotIdentity + "-media"
+                )
 
-            // Transport the already-encoded mosaic as bounded media data. The
-            // camera server's two-frame receipt window supplies backpressure;
-            // no native H.265 encoder/decoder negotiation or transcoding occurs.
-            let videoTransport = EncodedDataChannel
+            // Standard native LiveKit video track; H.265 is decoded by our pinned FFI.
+            let videoTransport = EncodedRtp
 
             let session =
                 new RealtimeSession(binding, links, media, planningPort, videoTransport = videoTransport)
@@ -198,7 +202,9 @@ module LocalServer =
 
             let robot =
                 JsonSerializer.Serialize
-                    {| version = 1
+                    {| version = 2
+                       topology = RoomNames.topology
+                       room = RoomNames.name binding Control
                        encoded_video_transport = EncodedVideoTransport.wire videoTransport
                        session = id.ToString("N")
                        server = string endpoint

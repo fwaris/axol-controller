@@ -932,3 +932,45 @@ module ControllerTests =
         Assert.Equal(500, invalid.Settings.RemoteTimeoutMilliseconds)
         Assert.True(invalid.Error.IsSome)
         Assert.Empty effects
+
+
+    [<Fact>]
+    let ``endpoint tolerance saves offline and cannot change a live session or grant authority`` () =
+        let initial = offlineModel ()
+
+        let changed, effects =
+            ControllerState.update (EndpointJointToleranceChanged 0.75) initial
+
+        Assert.Equal(0.75, changed.Settings.EndpointJointToleranceDegrees)
+
+        Assert.True(
+            effects
+            |> List.exists (function
+                | SavePreferences _ -> true
+                | _ -> false)
+        )
+
+        Assert.False(
+            effects
+            |> List.exists (function
+                | SendArmCommand _
+                | ArmWheels -> true
+                | _ -> false)
+        )
+
+        let online =
+            { changed with
+                Session = Connected None }
+
+        let ignored, effects =
+            ControllerState.update (EndpointJointToleranceChanged 0.90) online
+
+        Assert.Equal(0.75, ignored.Settings.EndpointJointToleranceDegrees)
+        Assert.Empty effects
+
+        let invalid, effects =
+            ControllerState.update (EndpointJointToleranceChanged 1.01) initial
+
+        Assert.Equal(0.60, invalid.Settings.EndpointJointToleranceDegrees)
+        Assert.True invalid.Error.IsSome
+        Assert.Empty effects

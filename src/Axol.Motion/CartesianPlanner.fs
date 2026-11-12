@@ -247,10 +247,10 @@ module CartesianPlanner =
           LimitedBy = reason }
 
     let resolveWithReference reference model state binding token =
-        (resolveCore false 8. false reference model state binding token).Rows
+        (resolveCore false TaskSurfaceRetarget.ikBudgetSeconds false reference model state binding token).Rows
 
     let resolveChunk model state binding token =
-        resolveCore true 8. false TableReadyPosture model state binding token
+        resolveCore true TaskSurfaceRetarget.ikBudgetSeconds false TableReadyPosture model state binding token
 
     let resolve model state binding token =
         resolveWithReference TableReadyPosture model state binding token
@@ -438,7 +438,7 @@ module CartesianPlanner =
                    resolved_steps = resolved.AcceptedSteps
                    limited_by = resolved.LimitedBy
                    preprocessing_seconds = preprocessingSeconds
-                   ik_budget_seconds = (if boundedCycle then 2. else 8.)
+                   ik_budget_seconds = TaskSurfaceRetarget.ikBudgetSeconds
                    ik_reference =
                     (if boundedCycle then
                          "committed_or_measured"
@@ -468,9 +468,8 @@ module CartesianPlanner =
         // eight seconds resolving later rows can exhaust the upload/handoff
         // window before the already-solved prefix is retimed and validated.
         // This bounds search work only; all tool and trajectory checks remain.
-        let continuous = MotionJson.optional "continuity_version" action |> Option.isSome
         let sequential = MotionJson.optional "execution_strategy" action |> Option.isSome
-        let budgetSeconds = if continuous || sequential then 2. else 8.
+        let budgetSeconds = TaskSurfaceRetarget.ikBudgetSeconds
 
         let resolved =
             let reference =
@@ -493,6 +492,7 @@ module CartesianPlanner =
         planResolved (Stopwatch.GetElapsedTime(began).TotalSeconds) resolved model request input token
 
     let preview (model: MotionModel) (input: JsonElement) token =
+        let began = Stopwatch.GetTimestamp()
         let action = input.GetProperty "action"
         let state = MotionJson.numbers 16 (action.GetProperty "state")
         let binding = action.GetProperty "cartesian"
@@ -502,7 +502,7 @@ module CartesianPlanner =
 
         let resolved =
             if sequential then
-                resolveCore true 2. true MeasuredPosture model state binding token
+                resolveCore true TaskSurfaceRetarget.ikBudgetSeconds true MeasuredPosture model state binding token
             else
                 resolveChunk model state binding token
 
@@ -569,7 +569,13 @@ module CartesianPlanner =
                 use request = JsonDocument.Parse(copy.ToJsonString())
 
                 let route =
-                    planResolved 0. resolved model (request.RootElement.GetRawText()) request.RootElement token
+                    planResolved
+                        (Stopwatch.GetElapsedTime(began).TotalSeconds)
+                        resolved
+                        model
+                        (request.RootElement.GetRawText())
+                        request.RootElement
+                        token
 
                 output["corrected_links"] <-
                     System.Text.Json.Nodes.JsonNode.Parse(route.GetProperty("links").GetRawText())

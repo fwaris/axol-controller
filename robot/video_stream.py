@@ -358,7 +358,7 @@ class Encoder:
         self.pipeline.set_state(self.Gst.State.NULL)
 
 
-async def stream(socket, specs, simulate, lock_fd, existing=None):
+async def stream(socket, specs, simulate, lock_fd, existing=None, *, rtp=False):
     import numpy as np
     from arm_interlock import Interlock
     generation = str(uuid.uuid4())
@@ -404,6 +404,10 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
                 raise ValueError("Invalid stream acknowledgment")
             stamp = emitted.pop(value.get("frame_id"), None)
             if stamp is not None:
+                # A newer presented frame supersedes older frames that RTP may
+                # have dropped. Never let obsolete receipt debt block recovery.
+                for old in list(emitted):
+                    if old < value['frame_id']:emitted.pop(old,None)
                 latest_ack = time.monotonic()
                 clock_proof=dict(frame_id=value['frame_id'],clock=latest_ack)
                 acknowledged.set()
@@ -465,7 +469,10 @@ async def stream(socket, specs, simulate, lock_fd, existing=None):
         while True:
             # A successful socket.send only reaches a TCP buffer, not the decoder.
             # Bound delivered-but-unacknowledged frames as well as the encode queue.
-            while len(emitted) >= 2:
+            # RTP must keep sending recovery keyframes after packet loss. The
+            # local encoder queue and WebRTC pacing are bounded independently;
+            # retain only 32 metadata receipts, never a video retransmit backlog.
+            while not rtp and len(emitted) >= 2:
                 acknowledged.clear()
                 await asyncio.wait_for(acknowledged.wait(), 2.)
             header, payload = await ready.get()

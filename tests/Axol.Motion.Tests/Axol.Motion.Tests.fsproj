@@ -9,6 +9,7 @@
     <None Include="splayed-task-entry-request.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="near-reserve-task-request.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="short-cycle-progress-request.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="ik-progress-cup-request.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="coordinated-retarget-request.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="retarget-task-request.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="retarget-followup-request.json" CopyToOutputDirectory="PreserveNewest" />

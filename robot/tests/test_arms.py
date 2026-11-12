@@ -396,6 +396,95 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.backend.close.assert_awaited_once()
         self.assertIsNone(self.controller.state.generation)
 
+    async def test_gripper_handoff_waits_for_inflight_hold_command(self):
+        await self.enable()
+        started, finish_command = asyncio.Event(), asyncio.Event()
+        order = []
+
+        async def command(target):
+            started.set()
+            await finish_command.wait()
+            order.append("command finished")
+
+        async def initialize_grippers():
+            # The SDK removes the old core's command sinks in disconnect().
+            # It must not do that while a hold command is using those sinks.
+            order.append("disconnect old core")
+            self.backend.policy_enabled = True
+
+        self.backend.command = AsyncMock(side_effect=command)
+        self.backend.enable_policy = AsyncMock(side_effect=initialize_grippers)
+        ticking = asyncio.create_task(self.controller.tick())
+        await started.wait()
+        self.controller.state = replace(self.controller.state, phase="enabling")
+        enabling = asyncio.create_task(self.controller.enable(policy=True))
+        try:
+            await asyncio.sleep(0)
+            self.backend.enable_policy.assert_not_awaited()
+        finally:
+            finish_command.set()
+            await asyncio.gather(ticking, enabling)
+        self.assertEqual(["command finished", "disconnect old core"], order)
+        self.assertTrue(self.controller.policy_initialized)
+        self.assertEqual("holding", self.controller.state.phase)
+        self.assertIsNone(self.controller.state.fault)
+
+    async def test_tick_waiting_for_command_gate_rechecks_initialization_phase(self):
+        await self.enable()
+        self.backend.command = AsyncMock()
+        await self.controller.command_gate.acquire()
+        ticking = asyncio.create_task(self.controller.tick())
+        try:
+            await asyncio.sleep(0)
+            self.controller.state = replace(self.controller.state, phase="enabling")
+        finally:
+            self.controller.command_gate.release()
+            await ticking
+        self.backend.command.assert_not_awaited()
+
+    async def test_stop_while_handoff_waits_discards_enable_and_gripper_calibration(self):
+        await self.enable()
+        self.backend.enable_policy = AsyncMock()
+        self.controller.state = replace(self.controller.state, phase="enabling")
+        await self.controller.command_gate.acquire()
+        enabling = asyncio.create_task(self.controller.enable(policy=True))
+        try:
+            await asyncio.sleep(0)
+            self.controller.stop("Stopped before SDK handoff")
+        finally:
+            self.controller.command_gate.release()
+            await enabling
+        self.backend.enable_policy.assert_not_awaited()
+        self.assertFalse(self.controller.policy_initialized)
+        self.assertIsNone(self.controller.operator.token)
+        self.assertEqual("Stopped before SDK handoff", self.controller.state.reason)
+
+    async def test_failed_inflight_command_prevents_gripper_handoff(self):
+        await self.enable()
+        started, finish_command = asyncio.Event(), asyncio.Event()
+        failure = "SDK hold command failed"
+
+        async def command(target):
+            started.set()
+            await finish_command.wait()
+            raise RuntimeError(failure)
+
+        self.backend.command = AsyncMock(side_effect=command)
+        self.backend.enable_policy = AsyncMock()
+        ticking = asyncio.create_task(self.controller.tick())
+        await started.wait()
+        self.controller.state = replace(self.controller.state, phase="enabling")
+        enabling = asyncio.create_task(self.controller.enable(policy=True))
+        await asyncio.sleep(0)
+        finish_command.set()
+        await asyncio.gather(ticking, enabling)
+        self.backend.enable_policy.assert_not_awaited()
+        self.assertFalse(self.controller.policy_initialized)
+        self.assertTrue(self.controller.command_faulted)
+        self.assertEqual("faulted", self.controller.state.phase)
+        self.assertEqual(failure, self.controller.state.fault)
+        self.assertIsNone(self.controller.operator.token)
+
     async def test_sdk_command_failure_during_move_revokes_plan_and_authority(self):
         plan_id = await self.prepared()
         self.assertTrue((await self.send('start', plan_id=plan_id, age_ms=0, can_move=True))['ok'])
