@@ -52,7 +52,7 @@ class ProgressTests(unittest.TestCase):
              patch('tip_height.lows', return_value=[('finger',.586)]):
             self.assertTrue(endpoint_response(Model(),state,state,.57)['settled'])
             for key,value in [('maximum_joint_change_deg',.601),
-                              ('displacement_mm',[2.01,0.]),
+                              ('displacement_mm',[3.01,0.]),
                               ('rotation_deg',[.61,0.]),
                               ('jaw_change',[.011,0.])]:
                 with self.subTest(key=key), patch.dict(errors,{key:value}):
@@ -71,12 +71,12 @@ class ProgressTests(unittest.TestCase):
              patch('tip_height.lows', return_value=[('finger',.586)]):
             response=endpoint_response(Model(),state,state,.57)
             self.assertTrue(response['settled'])
-            with patch.dict(errors,{'rotation_deg':[.601,0.], 'displacement_mm':[2.1,0.]}):
+            with patch.dict(errors,{'rotation_deg':[.601,0.], 'displacement_mm':[3.1,0.]}):
                 response=endpoint_response(Model(),state,state,.57)
                 self.assertFalse(response['settled'])
                 reason=endpoint_failure_summary(response)
                 self.assertIn('hand orientation error 0.601 deg (maximum 0.600 deg)',reason)
-                self.assertIn('hand position error 2.100 mm (maximum 2.000 mm)',reason)
+                self.assertIn('hand position error 3.100 mm (maximum 3.000 mm)',reason)
                 self.assertNotIn('joint error',reason)
         self.assertIn('0.20 seconds',endpoint_failure_summary(dict(
             joint_error_deg=.4,position_error_mm=1.,orientation_error_deg=.55,
@@ -141,7 +141,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         await self.c.operation
         self.assertEqual('moving',self.c.state.phase,self.c.state.reason)
         plan=self.c.state.plan
-        self.assertLessEqual(plan['duration'],4.)
+        self.assertLessEqual(plan['duration'],8.)
         self.assertEqual('observe_move_hold_v1',plan['cartesian_ik']['execution'])
         self.assertIsNone(self.c.tasks.pending)
         validate_bounds(self.backend.model,plan)
@@ -328,7 +328,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1,len(receipts))
             self.assertTrue(receipts[0]['endpoint_error']['settled'])
             self.assertGreaterEqual(receipts[0]['settled_seconds'],.20)
-            self.assertLessEqual(receipts[0]['seconds'],4.+1/120+1e-8)
+            self.assertLessEqual(receipts[0]['seconds'],8.+1/120+1e-8)
             self.c.tasks.deliveries.clear()
             # The next camera exposure must follow the acknowledged hold.
             await self.ticks(1)
@@ -349,17 +349,17 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(completed['endpoint_error']['joint_error_deg'],.5)
         self.assertLessEqual(completed['endpoint_error']['position_error_mm'],2.)
         self.assertLessEqual(completed['endpoint_error']['orientation_error_deg'],.5)
-        self.assertLessEqual(completed['seconds'],4.+1/120+1e-8)
+        self.assertLessEqual(completed['seconds'],8.+1/120+1e-8)
         np.testing.assert_array_equal(self.c.target,endpoint[np.r_[0:7,8:15]])
         self.assertIsNone(self.c.tasks.run)
         self.assertEqual(0,self.c.state.last_authority)
 
 
-    async def test_one_second_servo_settling_fits_without_extending_the_four_second_cycle(self):
+    async def test_one_second_servo_settling_fits_without_extending_the_eight_second_cycle(self):
         _,plan=await self.planned_cycle(continuous=False)
         self.assertEqual(2,plan['endpoint_hold']['version'])
         self.assertEqual(1.5,plan['endpoint_hold']['seconds'])
-        self.assertLessEqual(endpoint_hold(plan),2.5)
+        self.assertLessEqual(endpoint_hold(plan),6.5)
         started=self.c.state.started
         def response(*args):
             ready=self.now-started >= endpoint_hold(plan)+1.05
@@ -370,7 +370,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.c.tasks.feedback()
         completed=next(r for r in self.c.tasks.deliveries if r.get('stage')=='completed')
         self.assertGreaterEqual(completed['settled_seconds'],.2)
-        self.assertLessEqual(completed['seconds'],4.+1/120+1e-8)
+        self.assertLessEqual(completed['seconds'],8.+1/120+1e-8)
         self.assertIsNone(self.c.tasks.run)
         self.assertEqual(0,self.c.state.last_authority)
 
@@ -378,7 +378,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         _,plan=await self.planned_cycle(continuous=False)
         started=self.c.state.started
         def response(*args):
-            ready=self.now-started >= 3.90
+            ready=self.now-started >= plan['duration']-.10
             return dict(settled=ready,joint_error_deg=.494,position_error_mm=1.68,
                 orientation_error_deg=.587 if ready else .6057,jaw_error=0.,surface_clearance_m=.0094)
         with patch('task_executor.endpoint_response',side_effect=response):
@@ -404,7 +404,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('holding',self.c.state.phase)
         self.assertIsNone(self.c.tasks.run)
         self.assertEqual(0,self.c.state.last_authority)
-        self.assertIn('did not settle inside the four-second budget',self.c.state.reason)
+        self.assertIn('did not settle inside the eight-second budget',self.c.state.reason)
         rejected = next(r for r in self.c.tasks.deliveries if r.get('stage')=='rejected')
         samples = rejected['measured_samples']
         self.assertGreater(len(samples), 2)
@@ -509,8 +509,45 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         reply=await self.send('task_begin',run_id=str(fixtures.uuid.uuid4()),source_epoch=self.c.state.epoch,
             execution_strategy='observe_move_hold_v1',execution_intent='one_chunk',desktop_plan_version=1)
         self.assertFalse(reply['ok'])
-        self.assertIn('endpoint hold support',reply['error'])
+        self.assertIn('sequential movement budget',reply['error'])
         self.assertIsNone(self.c.tasks.run)
 
+
+
+
+class SequentialBudgetTests(unittest.TestCase):
+    class Model:
+        def tips(self,q):
+            return np.array([[q[0],0.,0.],[q[7],0.,0.]])
+
+    def plan(self,distance=.03):
+        duration=8.;motion=6.5
+        path=np.zeros((961,16))
+        path[:781,0]=np.linspace(0,distance,781)
+        path[781:,0]=distance
+        return dict(duration=duration,sequential_cycle_version=2,path16=path.tolist(),
+                    velocity16=np.zeros_like(path).tolist(),acceleration16=np.zeros_like(path).tolist(),
+                    endpoint_hold=dict(version=2,seconds=1.5,motion_seconds=motion))
+
+    def test_new_budget_accepts_thirty_mm_within_eight_seconds(self):
+        travel=validate_bounds(self.Model(),self.plan())
+        np.testing.assert_allclose(travel,[.03,0.],atol=1e-12)
+
+    def test_overtravel_overtime_and_old_budget_are_rejected(self):
+        for field,value in [('duration',8.01),('sequential_cycle_version',1),
+                            ('sequential_cycle_version',True),('sequential_cycle_version',None)]:
+            plan=self.plan();plan[field]=value
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):
+                validate_bounds(self.Model(),plan)
+        with self.assertRaisesRegex(ValueError,'thirty millimetres'):
+            validate_bounds(self.Model(),self.plan(.03001))
+
+    def test_travel_is_cumulative_not_just_endpoint_distance(self):
+        plan=self.plan();path=np.asarray(plan['path16'])
+        path[:391,0]=np.linspace(0,.016,391)
+        path[390:781,0]=np.linspace(.016,0.,391)
+        path[781:,0]=0.;plan['path16']=path.tolist()
+        with self.assertRaisesRegex(ValueError,'thirty millimetres'):
+            validate_bounds(self.Model(),plan)
 
 if __name__=='__main__': unittest.main()

@@ -309,7 +309,7 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(46, first)
+            Assert.Equal(47, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 
@@ -317,6 +317,8 @@ module SshTests =
                 Path.Combine(fixture.Directory, "home/operator/.local/share/axol-controller")
 
             Assert.True(File.Exists(Path.Combine(directory, "remote_link.py")))
+            Assert.True(File.Exists(Path.Combine(directory, "wrist_reference.py")))
+            Assert.False(File.Exists(Path.Combine(directory, "wrist-startup-reference.json")))
             Assert.True(File.Exists(Path.Combine(directory, "tip_height.py")))
             Assert.True(File.Exists(Path.Combine(directory, "surface_recovery.py")))
             Assert.True(File.Exists(Path.Combine(directory, "raised_ready.py")))

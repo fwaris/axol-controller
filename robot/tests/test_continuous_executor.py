@@ -21,6 +21,7 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             mode='continuous' if continuous else 'reviewed',
             execution_intent='continuous' if continuous else 'one_chunk',
             execution_strategy='observe_move_hold_v1' if sequential else None,
+            sequential_cycle_version=2 if sequential else None,
             endpoint_hold_version=2 if sequential else None,
             endpoint_tolerance_version=1 if sequential else None,
             endpoint_joint_tolerance_degrees=self.c.tasks.endpoint_joint_tolerance if sequential else None,

@@ -7,13 +7,22 @@ open FsMotion
 /// Pure processing of model waypoints. Numerical buffers never escape this module.
 module TaskTrajectory =
     [<Literal>]
+    let SequentialCycleVersion = 2
+
+    [<Literal>]
+    let MaximumSequentialSeconds = 8.
+
+    [<Literal>]
+    let MaximumSequentialTravel = 0.030
+
+    [<Literal>]
     let EndpointHoldSeconds = 1.5
 
     [<Literal>]
     let EndpointHoldVersion = 2
 
     /// Stationary, validated endpoint samples. This time belongs to the same
-    /// execution window; it is never added after the four-second deadline.
+    /// execution window; it is never added after the negotiated cycle deadline.
     let appendEndpointHold (samples: CurveSample list) : CurveSample list =
         let finish = List.last samples
 

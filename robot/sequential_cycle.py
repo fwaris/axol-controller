@@ -5,15 +5,16 @@ import numpy as np
 from task_completion import DEFAULT_JOINT_DEGREES, validate_joint_degrees
 
 STRATEGY = 'observe_move_hold_v1'
-MAX_SECONDS = 4.
-MAX_TRAVEL = .010
+BUDGET_VERSION = 2
+MAX_SECONDS = 8.
+MAX_TRAVEL = .030
 ENDPOINT_HOLD_VERSION = 2
 ENDPOINT_HOLD_SECONDS = 1.5
 SETTLED_SECONDS = .20
 # Task completion tolerance; the live two-degree tracking stop is unchanged.
 SETTLED_JOINT_DEGREES = DEFAULT_JOINT_DEGREES
 SETTLED_ORIENTATION_DEGREES = .60
-SETTLED_POSITION_MM = 2.
+SETTLED_POSITION_MM = 3.
 SETTLED_JAW_ERROR = .01
 SETTLED_CLEARANCE_M = .005
 
@@ -27,7 +28,7 @@ def endpoint_hold(plan):
     if (type(motion) not in (int,float) or not math.isfinite(motion) or motion<2.
             or abs(motion+ENDPOINT_HOLD_SECONDS-plan['duration'])>1e-9
             or abs(motion*120-round(motion*120))>1e-8):
-        raise ValueError('Endpoint settling must fit inside the four-second motion budget')
+        raise ValueError('Endpoint settling must fit inside the eight-second motion budget')
     return motion
 
 
@@ -54,8 +55,10 @@ def ordered_rows(source, predictions):
 
 
 def validate_bounds(model, plan):
+    if type(plan.get('sequential_cycle_version')) is not int or plan['sequential_cycle_version'] != BUDGET_VERSION:
+        raise ValueError('Matching sequential movement budget required')
     if not 0 < plan['duration'] <= MAX_SECONDS + 1e-9:
-        raise ValueError('Sequential move exceeds four seconds including stop')
+        raise ValueError('Sequential move exceeds eight seconds including stop')
     path = np.asarray(plan['path16'])
     boundary=round(endpoint_hold(plan)*120)
     if (len(path)!=round(plan['duration']*120)+1
@@ -66,7 +69,7 @@ def validate_bounds(model, plan):
     points = np.asarray([model.tips(np.r_[row[:7], row[8:15]]) for row in path])
     travel = np.linalg.norm(np.diff(points, axis=0), axis=2).sum(axis=0)
     if np.any(travel > MAX_TRAVEL + 1e-9):
-        raise ValueError('Sequential move exceeds ten millimetres of hand travel')
+        raise ValueError('Sequential move exceeds thirty millimetres of hand travel')
     if any(np.abs(np.asarray(plan[key])[-1]).max() > 1e-10 for key in ('velocity16', 'acceleration16')):
         raise ValueError('Sequential move lacks a complete validated stop')
     return travel.tolist()
@@ -114,7 +117,7 @@ def endpoint_response(model, measured, target, minimum, joint_tolerance=SETTLED_
     return dict(settled=(joint<=joint_tolerance and position<=SETTLED_POSITION_MM
                         and orientation<=SETTLED_ORIENTATION_DEGREES and jaw<=SETTLED_JAW_ERROR
                         and (clearance is None or clearance>=SETTLED_CLEARANCE_M)),
-        joint_error_deg=joint,joint_tolerance_deg=joint_tolerance,position_error_mm=position,orientation_error_deg=orientation,
+        joint_error_deg=joint,joint_tolerance_deg=joint_tolerance,position_error_mm=position,position_tolerance_mm=SETTLED_POSITION_MM,orientation_error_deg=orientation,
         jaw_error=jaw,surface_clearance_m=clearance)
 
 

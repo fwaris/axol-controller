@@ -17,7 +17,7 @@ from task_trajectory import sample, braking_samples, STOP_TIME
 from tip_height import height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
 from pose_history import at_exposure, PoseHistoryUnavailable
 from sequential_cycle import (STRATEGY, strategy, describe, progress_outcome,
-                              endpoint_hold, endpoint_response, endpoint_failure_summary, ENDPOINT_HOLD_VERSION, SETTLED_SECONDS, EndpointSettling, advance_settling)
+                              endpoint_hold, endpoint_response, endpoint_failure_summary, BUDGET_VERSION, MAX_SECONDS, MAX_TRAVEL, ENDPOINT_HOLD_VERSION, SETTLED_SECONDS, SETTLED_POSITION_MM, EndpointSettling, advance_settling)
 
 def desktop_upload_budget(age):
     """Transfer only; never renews observation lifetime or movement authority."""
@@ -159,7 +159,7 @@ class TaskExecutor:
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,sequential_cycle_version=1,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,sequential_cycle_version=BUDGET_VERSION,sequential_max_seconds=MAX_SECONDS,sequential_max_travel_m=MAX_TRAVEL,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,endpoint_position_tolerance_mm=SETTLED_POSITION_MM,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -172,6 +172,9 @@ class TaskExecutor:
             sequential=strategy(message)
             if sequential and (message.get('desktop_plan_version')!=1 or intent not in ('one_chunk','continuous')):
                 raise ValueError('Sequential cycles require explicit desktop execution intent')
+            if sequential and (type(message.get('sequential_cycle_version')) is not int
+                               or message['sequential_cycle_version']!=BUDGET_VERSION):
+                raise ValueError('Matching sequential movement budget required; update the desktop app')
             if sequential and (type(message.get('endpoint_hold_version')) is not int
                                or message['endpoint_hold_version']!=ENDPOINT_HOLD_VERSION):
                 raise ValueError('Matching bounded endpoint hold support required; update the desktop app')
@@ -1080,7 +1083,7 @@ class TaskExecutor:
                 c.state=replace(c.state,phase='holding',plan=None,reason='Verifying settled endpoint')
                 if not self.cycle['settled']:
                     response=self.cycle.get('endpoint_error',{})
-                    reason=('Cycle endpoint did not settle inside the four-second budget: '
+                    reason=('Cycle endpoint did not settle inside the eight-second budget: '
                             f'{endpoint_failure_summary(response,self.endpoint_joint_tolerance)}; hold retained')
                     self.diagnostic('endpoint_settling_failed',plan_id=plan['id'],**response)
                     self.event('cycle_receipt',stage='rejected',plan_id=plan['id'],reason=reason,

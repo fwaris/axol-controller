@@ -68,7 +68,7 @@ module ControllerView =
 
     let private remoteTimeoutSettings (settings: ConnectionSettings) offline dispatch : IView list =
         let choices =
-            settings.RemoteTimeoutMilliseconds :: [ 100..50..1000 ]
+            settings.RemoteTimeoutMilliseconds :: [ 100..50..2000 ]
             |> List.distinct
             |> List.sort
 
@@ -85,7 +85,7 @@ module ControllerView =
                         if value <> settings.RemoteTimeoutMilliseconds then
                             dispatch (RemoteTimeoutChanged value)) ]
           :> IView
-          label "Arms and Wheels · 100–1,000 ms · default 500 ms. Saved automatically; applies on reconnect." muted 12.
+          label "Arms and Wheels · 100–2,000 ms · default 500 ms. Saved automatically; applies on reconnect." muted 12.
           label "Arm input age and network delivery share this budget." muted 12.
           label
               "Higher values tolerate longer delivery gaps and allow a longer interval before stopping on link loss."

@@ -413,6 +413,7 @@ type SshRobotSession
                       "arm_model.py"
                       "arm_validation.py"
                       "sdk_reset.py"
+                      "wrist_reference.py"
                       "sdk_collision.py"
                       "preparation_geometry.py"
                       "native_actions.py"

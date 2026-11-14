@@ -3,12 +3,12 @@ import os
 
 DEFAULT_TIMEOUT_MS=500
 MIN_TIMEOUT_MS=100
-MAX_TIMEOUT_MS=1000
+MAX_TIMEOUT_MS=2000
 
 
 def validate_timeout_ms(value):
     if type(value) is not int or not MIN_TIMEOUT_MS<=value<=MAX_TIMEOUT_MS:
-        raise ValueError("Remote link timeout must be between 100 and 1,000 ms")
+        raise ValueError("Remote link timeout must be between 100 and 2,000 ms")
     return value
 
 

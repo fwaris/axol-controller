@@ -296,6 +296,11 @@ module TaskState =
                            Some "observe_move_hold_v1"
                        else
                            None)
+                     sequential_cycle_version =
+                      (if run.Strategy = ObserveMoveHold then
+                           Some Axol.Motion.TaskTrajectory.SequentialCycleVersion
+                       else
+                           None)
                      endpoint_hold_version = (if run.Strategy = ObserveMoveHold then Some 2 else None)
                      endpoint_tolerance_version = (if run.Strategy = ObserveMoveHold then Some 1 else None)
                      endpoint_joint_tolerance_degrees =
@@ -677,7 +682,9 @@ module TaskState =
                                 SequentialSupported =
                                     supported
                                     && (match value.TryGetProperty "sequential_cycle_version" with
-                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
+                                        | true, v ->
+                                            v.ValueKind = JsonValueKind.Number
+                                            && v.GetInt32() = Axol.Motion.TaskTrajectory.SequentialCycleVersion
                                         | _ -> false)
                                     && (match value.TryGetProperty "endpoint_hold_version" with
                                         | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 2

@@ -319,7 +319,7 @@ channels. Previously every non-Arm base reply had a 1 s deadline, even while
 the wheels were disarmed and the operator was enabling arms. Disarmed base
 replies now have a bounded 3 s deadline. Armed base replies retain 1 s, explicit
 wheel Arm retains 10 s. Manual wheel input and arm remote authority use the shared session timeout
-(100–1,000 ms, default 500 ms); navigation retains 150 ms. Robot-local
+(100–2,000 ms, default 500 ms); navigation retains 150 ms. Robot-local
 servo and feedback checks remain unchanged. No command is retried, queued as a backlog, or automatically resumed.
 
 Timeout errors now identify the base command, armed state and deadline. Copied
@@ -429,7 +429,7 @@ The operator-controlled compact carry and table-aware training-ready preparation
 
 ## Independent remote arm authority
 
-The client and adapter negotiate authority protocol version 1 with the session's configured 100–1,000 ms
+The client and adapter negotiate authority protocol version 1 with the session's configured 100–2,000 ms
 budget. Updated clients require matching adapters. The existing `/arms` socket
 continues to serialize commands and acknowledgements; `/authority` uses its own
 authenticated socket on the same forwarded port and cannot claim motor ownership.
@@ -480,7 +480,7 @@ enable physical motors.
 ### Remote link configuration
 
 `ConnectionSettings.RemoteTimeoutMilliseconds` defaults to 500 for older
-settings files and must be 100–1,000 inclusive. Setup saves changes only while
+settings files and must be 100–2,000 inclusive. Setup saves changes only while
 disconnected; reconnect applies the same value to the managed arm/base processes.
 The supervisor passes `--remote-timeout-ms` through the shared
 `AXOL_CONTROLLER_REMOTE_TIMEOUT_MS` environment. Both adapters validate it before
@@ -490,7 +490,7 @@ reject mismatches, with legacy base timing accepted only at the 500 ms default.
 No timeout choice, persistence, or connection restores an old motion grant.
 
 The wheel watchdog and absolute input deadlines use this budget. The bounded
-outstanding request/reply capacity scales from 32 at 500 ms to 57 at 1,000 ms;
+outstanding request/reply capacity scales from 32 at 500 ms to 107 at 2,000 ms;
 movement acknowledgement timeouts have a bounded margin. The independent arm
 publisher uses the same budget for ongoing UI snapshot age, grants and network
 sends. These consume one shared interval from input capture; repeated heartbeats
@@ -522,3 +522,55 @@ SDK contact checks, two-degree tracking, local feedback/watchdogs, remote moveme
 authority, stationary-base interlocks and Freeze remain active. This checkbox is
 not a tracking-only or unconditional movement mode. No scene override resumes a
 stopped plan or authorizes task execution.
+
+
+### Congested remote-link budget, 12 November 2026
+
+The supported setting now extends to 2,000 ms; legacy defaults remain 500 ms.
+The recorded cup-task interruption had a 1,070.65 ms authority arrival gap, with
+16.85 ms UI age in the late packet. The prior lease had 589.44 ms remaining at
+its preceding receipt. A 2,000 ms capture-based budget covers that recorded gap
+without substituting receipt time or reviving an expired lease. This is a shared
+Arms/Wheels session setting and applies on reconnect. It also allows a longer
+interval before stopping on remote link loss, up to the selected budget; it
+does not guarantee delivery or manipulation success. Fresh explicit Start/Arm,
+focus revocation, robot-local 50 ms loop / 100 ms feedback checks, tracking,
+contact, collision, observation lifetime and the eight-second / 30 mm task
+limits remain unchanged.
+
+
+### Verified stationary wrist startup reference (SDK 0.2.43)
+
+An optional private root-owned `/var/lib/axol-controller/wrist-startup-reference.json`
+can restore the **in-memory** right WRIST_3 end-stop reference for one explicitly
+commissioned, stationary startup posture. No motor firmware, encoder zero, SDK
+source, torque state, model geometry, limits, watchdog or motion authority is
+changed. Connect remains read-only; Preview and Move remain separate.
+
+The November 12 bootstrap comes from retained observation
+`5269aac9-81a3-4fa7-aff9-31a63d0fd642`. The operator confirmed that no arm motor
+was re-zeroed or replaced. Current right wrist feedback maps to 76.364 degrees
+with the previously resolved minus-90-degree offset, within 0.110 degrees of the
+recorded 76.473 degrees. Its alternative single-turn interpretation differs by
+180 degrees. The other three wrist readings agree within 0.088 degrees.
+
+`wrist_reference.py` runs the normal SDK resolver first. Only the specific right
+WRIST_3 far-stop rejection can use the fallback. It requires the exact qualified
+SDK version/resolver digest, hub serial, geometry identity and Linux boot ID;
+the explicit unchanged-motor confirmation and source-record digest; a maximum
+six-hour monotonic lifetime; correct CAN IDs and 12.5-radian encoder scales;
+and three fresh, healthy holding samples of all four wrists. Each wrist must
+match its recorded angle within 0.25 degrees and remain stationary within
+0.10 degrees. A final fresh full-arm read must pass existing measured joint
+limits. Failure or cancellation rolls the reference back to unresolved.
+
+The reference file is deliberately **not** bundled in Git or silently created
+from a prediction. It is scoped to this old stationary posture and boot. A
+changed pose, motor replacement/re-zeroing, boot, SDK implementation or identity
+requires new qualified evidence; never edit the file to suppress a rejection.
+Native resolution still handles ordinary, unambiguous starts. Delete/invalidate
+this commissioning reference before motor calibration or hardware changes.
+
+This is an adapter-local compatibility bridge for the qualified SDK's private
+offset storage, not a general SDK calibration API. Full trajectory validation,
+contact checks, live tracking and configured remote-link timeout remain active.

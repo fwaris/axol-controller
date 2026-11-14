@@ -49,6 +49,19 @@ planning are unchanged. Advanced saved/joint/hand plans use the same selected
 environment model and a separate explicit Move action. **Fold arms** remains an
 optional advanced operation; it is not a prerequisite for driving.
 
+Table ready retractions over 10 mm lift each retracting arm before transferring them toward the selected
+pose, then settle at its exact calibrated joint target. The lift may use sideways
+space but holds hand forward/backward position within 1 mm until the retracting hands have
+risen at least 19 mm. It protects gripper, elbow and forearm envelopes during the
+lift and prevents a later undershoot below the lower of their starting and final
+heights. Complete retimed paths and interpolation still pass the existing
+mechanical, enabled scene, speed and stopping checks. The same motion order applies
+with the scene override selected; the override does not disable contact or tracking
+protection. No direct joint-transition fallback is used when lift-first planning
+fails. Preview shows the actual lift, transfer and settle route; Move remains the
+explicit motion action. Depending on the measured posture, this deliberately slow
+route can take more than a minute.
+
 **Set pose → Adjust table height** shows Jelly's measured percentage of calibrated column travel. Park away from the table edge with an unobstructed vertical sweep. **Park & hold for lift** holds the present arm and gripper posture and parks the wheels. Release Page Up before the first raise, then hold it to raise at the robot's configured lift speed. Releasing it stops the column. Each press ends after at most three seconds or a reported rise of two percentage points, subject to feedback and stopping distance. This allows the vendor's two-second startup window. The panel shows the current bound. After the bounded stop the desktop reports the starting and stopped heights. If no rise registers, it also reports whether the board acknowledged jogging. A new raise needs a new preparation. Focus loss, Freeze, expired input, stale feedback or a fault revoke lift control. Driving, arm routes and tasks cannot use lift authority.
 
 Copy diagnostics includes the last lift attempt. The desktop also keeps a rotating `%LOCALAPPDATA%\Axol.Controller\lift-history.jsonl` with the stop reason, requested duration, measured heights, jog and movement flags, and peak board velocity. After measured standstill the app requests fresh stereo depth. It reports the lowest finger height on each side in the robot frame and checks observed cells over the first 100 mm of straight forward approach with a 50 mm vertical allowance. Returns can include the robot. Gaps and occluded surfaces remain unknown. The result is an inspection aid and never arms the wheels. New lift heights invalidate earlier measured footprints and pose reviews. Measure the table again in the new lift frame before using a measured footprint or gripper height setting.
@@ -108,7 +121,7 @@ wheel hold has its own token/session/model/epoch/pose-digest binding, including
 enabled gripper targets; it never impersonates a certified carry pose. Changed
 bindings, local feedback older than 100 ms, faults or arm error above 2 degrees
 stop/disarm driving. **Setup → Connection → Remote link timeout** sets one
-shared Arms/Wheels budget from 100 to 1,000 ms (default 500 ms). It is saved
+shared Arms/Wheels budget from 100 to 2,000 ms (default 500 ms). It is saved
 automatically and applied on reconnect; it cannot change a live session's
 movement authority. Higher values tolerate longer remote delivery gaps but
 permit a longer interval before stopping after lost updates. Transport buffers

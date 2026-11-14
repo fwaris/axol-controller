@@ -110,7 +110,7 @@ class VisualizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('preview_only',event['preview']['cartesian_ik']['execution'])
         self.assertEqual('measured',event['preview']['cartesian_ik']['ik_reference'])
         self.assertTrue(event['preview']['cartesian_validation']['accepted'],event['preview']['cartesian_validation'])
-        self.assertLessEqual(event['preview']['duration'],4.)
+        self.assertLessEqual(event['preview']['duration'],8.)
         self.assertIn('cartesian_validation',event['preview'])
         self.assertFalse(self.backend.enabled)
         self.assertIsNone(self.controller.state.plan)

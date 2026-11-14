@@ -44,6 +44,7 @@
     <EmbeddedResource Include="../../robot/arm_model.py" LogicalName="Axol.Robot.arm_model.py" />
     <EmbeddedResource Include="../../robot/arm_validation.py" LogicalName="Axol.Robot.arm_validation.py" />
     <EmbeddedResource Include="../../robot/sdk_reset.py" LogicalName="Axol.Robot.sdk_reset.py" />
+    <EmbeddedResource Include="../../robot/wrist_reference.py" LogicalName="Axol.Robot.wrist_reference.py" />
     <EmbeddedResource Include="../../robot/sdk_collision.py" LogicalName="Axol.Robot.sdk_collision.py" />
     <EmbeddedResource Include="../../robot/preparation_geometry.py" LogicalName="Axol.Robot.preparation_geometry.py" />
     <EmbeddedResource Include="../../robot/tip_height.py" LogicalName="Axol.Robot.tip_height.py" />

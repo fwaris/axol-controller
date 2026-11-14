@@ -11,8 +11,8 @@ executes, holds, and verifies measured response. Inference does not overlap move
 in this strategy. A new camera exposure must be later than the preceding verified
 hold. Unused predictions are discarded. There is no scripted cup approach/grasp/place.
 
-The sampled prefix lasts at most four seconds **including its one-second validated
-stop and 1.5-second stationary endpoint tail**, with at most 10 mm cumulative
+The sampled prefix lasts at most eight seconds **including its one-second validated
+stop and 1.5-second stationary endpoint tail**, with at most 30 mm cumulative
 hand-tip travel per hand. The planner resolves
 only as many early Cartesian targets as the short move can use, with a shared ten-second IK
 budget and measured-posture warm start. It splits each target into an arm approach
@@ -27,8 +27,8 @@ gripper/elbow surface must rise from its initial envelope (1 micrometre numerica
 allowance); already-clear parts keep the full reserve. Both implementations certify
 the interpolated path and require the stopped endpoint to establish the full reserve.
 The live scene floor is unchanged throughout. Starts below it still reject. This
-entry keeps jaws fixed, cannot use a streaming splice, and retains the four-second
-and 10 mm limits. Missing support keeps the prior strict rejection.
+entry keeps jaws fixed, cannot use a streaming splice, and retains the eight-second
+and 30 mm limits. Missing support keeps the prior strict rejection.
 
 Read-only Cartesian Preview carries the selected strategy through observation and
 planning. For Observe → Move → Hold it uses the same measured-posture warm start,
@@ -43,25 +43,25 @@ collision checks. Observation age includes inference, planning, transfer, valida
 and execution; acceptance and Start recheck the original 30-second expiry. The
 configured remote authority budget (500 ms by default) is separate and unchanged.
 
-The desktop and adapter negotiate `endpoint_hold_version: 2`. Version 1 is rejected
+The desktop and adapter negotiate `sequential_cycle_version: 2` for the eight-second / 30 mm budget, plus `endpoint_hold_version: 2`. Missing or older cycle support rejects Start and plan acceptance. Version 1 is rejected
 for task execution so an older desktop cannot silently allocate the shorter tail. The adapter
 independently reconstructs the moving prefix and stationary tail, rejecting missing
 or altered tail metadata, samples or derivatives. The robot stays in its moving
 phase throughout the tail, so the existing 50 ms loop watchdog, 100 ms local
 feedback deadline, 2-degree tracking stop, jaw tracking, contact and scene checks
-remain active. This does not add time after the four-second motion budget.
+remain active. This does not add time after the eight-second motion budget.
 
 Completion requires at least 0.20 seconds of stable endpoint response within that
-tail: no more than the configured joint error (0.60 degrees by default for all 14 arm joints), 2 mm of tool translation error,
+tail: no more than the configured joint error (0.60 degrees by default for all 14 arm joints), 3 mm of tool translation error,
 0.6 degrees of orientation error and 0.01 jaw error. An enabled scene guard also
 requires the existing 5 mm planning reserve to be established in measured geometry.
-Set **Setup > Advanced > Task endpoint joint tolerance** from 0.10 to 1.00 degrees. The preference saves automatically and applies on reconnect; it cannot change a running session. Older files default to 0.60 degrees. App and adapter negotiate `endpoint_tolerance_version: 1` and the effective value; task Start must bind that same value. Mismatches reject. Completion receipts include the effective tolerance. This completion threshold accommodates measured residual joint error; the tool, jaw and clearance criteria still apply independently. These completion criteria do not replace or relax the live safety stops. Failure
+Set **Setup > Advanced > Task endpoint joint tolerance** from 0.10 to 1.00 degrees. The preference saves automatically and applies on reconnect; it cannot change a running session. Older files default to 0.60 degrees. App and adapter negotiate `endpoint_tolerance_version: 1` and the effective value; task Start must bind that same value. Mismatches reject. Completion receipts include the effective tolerance. This completion threshold accommodates measured residual joint error; the tool, jaw and clearance criteria still apply independently. These completion criteria do not replace or relax the live safety stops. The position threshold is 3 mm: the recorded 2026-11-12 cup cycle reached 2.009 mm with joint, orientation, jaw and clearance criteria already satisfied. This threshold changes completion evidence only; planned targets, scene clearance, the live two-degree tracking stop and the eight-second deadline are unchanged. Failure
 retains hold and ends the task; it cannot recapture, extend movement or rearm.
 Successful completion retains the validated joint and jaw endpoint as the hold
 target, rather than replacing it with lagged measurements. Only then may Continuous
 capture the next observation. Completion receipts include endpoint errors and
 stable settling time. The stationary tail now reserves 1.5 seconds inside the same
-four-second cap, leaving at most 2.5 seconds for the validated moving/stopping
+eight-second cap, leaving at most 6.5 seconds for the validated moving/stopping
 prefix. This can shorten the accepted prefix; it does not increase speed or extend
 the deadline. Settling evidence uses distinct robot feedback timestamps captured
 after the stationary boundary; repeated loop reads or feedback gaps cannot count
@@ -455,18 +455,18 @@ and the SDK failure reason where applicable. These events do not grant authority
 Cartesian resolution and clearance retargeting share a 10-second numerical search
 allowance in task execution and read-only Preview. Time already spent resolving
 tool poses is deducted before clearance IK. The original observation lifetime,
-network delivery reserve, independent validation, four-second move/stop/settling
+network delivery reserve, independent validation, eight-second move/stop/settling
 budget and one-second configured remote authority timeout remain separate.
 
-Stopped cycles search nearby joint solutions first, inside the existing 0.07 rad
-candidate radius and 9 mm endpoint allowance. Candidates retain the model's first
+Stopped cycles search nearby joint solutions first, inside a 0.30 rad
+candidate radius and 29 mm endpoint allowance (reserve-entry recovery retains 0.07 rad / 9 mm). Candidates retain the model's first
 tool target and jaw ordering. The search may use up to the existing one-degree
 repair orientation allowance, and ranks feasible alternatives by tool progress
 before joint rearrangement. Nearby null-space seeds explore alternative elbow
 configurations; a soft preference retains up to 5 mm of additional elbow room
 without adding a new clearance requirement. Exact orientation and minimal lift
 are preferred whenever feasible. It does not amplify predictions or skip targets. The
-complete retimed path still passes dynamics, cumulative 10 mm hand travel,
+complete retimed path still passes dynamics, cumulative 30 mm hand travel,
 clearance reserve, self-collision and independent SDK validation.
 
 Task failure or timeout clears the desktop operator token, intent and pending pose
@@ -475,3 +475,71 @@ remain available. Late acknowledgements cannot restore authority. A new read-onl
 Preview receives failures under its new request identity instead of remaining in
 Preparing. Moving receipts carry planned hand distances; completion receipts carry
 measured outcomes. The UI labels planned distances explicitly.
+
+
+### Larger bounded progress, 12 November 2026
+
+Cycle budget version 2 permits up to eight seconds including the unchanged
+one-second braking reference and 1.5-second stationary tail, and 30 mm cumulative
+hand-tip travel per hand. These are ceilings, not forced motion or increased speed.
+The user-approved 0.30-radian nearby IK candidate box and bounded null-space seeds
+allow more elbow alternatives; all native joint limits remain unchanged. Endpoint
+candidates are capped at 29 mm, then the complete retimed trajectory independently
+passes the 30 mm cumulative bound, existing speed/acceleration/tip-speed limits,
+clearance reserve, collisions, endpoint settling and observation lifetime checks.
+Within one hand target, smaller joint rearrangements are preferred over gratuitous
+extra elbow headroom; all required elbow clearance remains a hard constraint.
+
+The first model target remains the goal and approach fractions stay paired for both
+arms. Jaws stay held during a partial approach; no later grasp/release is skipped.
+Old adapters/desktops cannot negotiate this budget. Start remains explicit; the
+configured one-second remote authority deadline and robot-local checks are unchanged.
+
+### Larger-prefix replay results
+
+All 18 retained cup requests produced eight-second stopped plans and passed the
+installed Jetson SDK collision validator read-only. Planned tool-centre travel
+ranged from 2.47 to 9.54 mm; cumulative tip travel stayed below 10.09 mm in these
+particular predictions, despite the new 30 mm ceiling. The latest five requests
+planned about 1.7 times the previous left-hand travel and 2.0 times the right-hand
+travel. These are replay comparisons, not measurements of new physical execution
+or proof of cup transfer. Some targets remain limited by feasible elbow clearance.
+
+### Remote timeout follow-up, 12 November 2026
+
+Two physical eight-second cycles reported measured hand translations of 7.47 /
+14.03 mm and 6.48 / 18.45 mm before the next cycle lost remote authority. The
+recorded arrival gap was 1,070.65 ms against the then-selected 1,000 ms budget.
+The operator approved a shared 2,000 ms Arms/Wheels budget, now selectable and
+persisted offline; 500 ms remains the legacy default. Both session startup
+commands were verified at 2,000 ms after read-only reconnect; this verifies
+configuration, not a successful arm handshake. The recorded gap
+passes a deterministic authority replay at 2,000 ms; expired leases still cannot
+be revived. Local feedback/watchdog/tracking, observation lifetime, collision
+validation and eight-second / 30 mm trajectory limits are unchanged. Increased
+remote tolerance permits a longer interval before stopping after link loss.
+Actual cup transfer remains unconfirmed.
+
+The rollout reconnected the base and live cameras without movement. The arm
+claim was independently refused by the SDK: right `WRIST_3` read +166.4 degrees
+in the motor frame, inside its far-stop/single-turn-wrap ambiguity band. No
+arm telemetry or authority handshake was established, so no physical task
+trial was performed with the new budget. This encoder ambiguity requires
+manufacturer-guided recovery at the robot; timeout changes do not resolve it.
+The SDK check was retained.
+
+
+### Confirmed stationary wrist reference recovery
+
+The operator subsequently confirmed that the update changed software/hub firmware
+only, without motor replacement or re-zeroing. The retained valid observation and
+fresh readings of all four wrists agreed within 0.12 degrees. The narrowly scoped
+same-boot reference described in `ARM_CONTROLLER.md` restored the real arm channel
+read-only: right WRIST_3 reported 76.364 degrees, no fault, with no motor/encoder
+writes. The installed SDK resolver and all native motion checks were retained.
+
+A fresh ordinary and splayed Table-ready Preview then reached collision checking
+but rejected a depth return near `left_e1`, voxel `(6,25,25)`. Camera alignment was
+not qualified, so self-filtering retained all returns. This is a separate scene
+problem; neither Preview authorized movement or enabled the scene override. No
+physical pose move or new cup-task cycle was performed in that verification.

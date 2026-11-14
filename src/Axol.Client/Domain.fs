@@ -14,10 +14,10 @@ module RemoteLinkTimeout =
     let seconds (value: RemoteLinkTimeout) : float = float (milliseconds value) / 1000.
 
     let create (value: int) : Result<RemoteLinkTimeout, string> =
-        if value >= 100 && value <= 1000 then
+        if value >= 100 && value <= 2000 then
             Ok(RemoteLinkTimeout value)
         else
-            Error "Remote link timeout must be between 100 and 1,000 ms."
+            Error "Remote link timeout must be between 100 and 2,000 ms."
 
     let require (value: int) : RemoteLinkTimeout =
         match create value with

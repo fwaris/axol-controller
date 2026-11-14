@@ -3569,6 +3569,27 @@ module TaskLoopRejectionTests =
 
 module SequentialCycleUiTests =
     [<Theory>]
+    [<InlineData(1, false)>]
+    [<InlineData(2, true)>]
+    [<InlineData(3, false)>]
+    let ``Sequential mode requires the matching larger movement budget`` version expected =
+        let payload =
+            JsonSerializer.Serialize
+                {| kind = "task_capabilities"
+                   version = 1
+                   continuous = true
+                   return_to_start = true
+                   sequential_cycle_version = version
+                   endpoint_hold_version = 2
+                   endpoint_tolerance_version = 1
+                   endpoint_joint_tolerance_degrees = 0.60 |}
+
+        let updated, _ =
+            TaskState.update (TaskWireReceived payload) (TaskFixtures.ready ContinuousTask)
+
+        Assert.Equal(expected, updated.Workspace.SequentialSupported)
+
+    [<Theory>]
     [<InlineData(0, false)>]
     [<InlineData(1, false)>]
     [<InlineData(2, true)>]
@@ -3580,7 +3601,7 @@ module SequentialCycleUiTests =
                    version = 1
                    continuous = true
                    return_to_start = true
-                   sequential_cycle_version = 1
+                   sequential_cycle_version = 2
                    endpoint_hold_version = (if version = 0 then None else Some version)
                    endpoint_tolerance_version = 1
                    endpoint_joint_tolerance_degrees = 0.60 |}
@@ -3777,7 +3798,7 @@ module EndpointToleranceCapabilityTests =
                    version = 1
                    continuous = true
                    return_to_start = true
-                   sequential_cycle_version = 1
+                   sequential_cycle_version = 2
                    endpoint_hold_version = 2
                    endpoint_tolerance_version = (if version = 0 then None else Some version)
                    endpoint_joint_tolerance_degrees = advertised |}

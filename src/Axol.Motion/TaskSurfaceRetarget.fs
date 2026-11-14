@@ -571,6 +571,12 @@ module TaskSurfaceRetarget =
         // A far IK branch can otherwise consume the cycle rearranging the elbow
         // while the hand remains almost stationary. The final trajectory still
         // passes the unchanged dynamics, swept geometry and stopping checks.
+        // Reserve-entry recovery keeps its original small IK box. Ordinary
+        // cycles may use farther targets; the retimed path independently checks
+        // cumulative travel, speed, acceleration, geometry and the full stop.
+        let approachTravel = if allowEntry then 0.009 else 0.029
+        let approachJointChange = if allowEntry then 0.07 else 0.30
+
         let nearbyApproach deadline fraction =
             let goals = targets rows.Head fraction
             let finalGoals = targets rows.Head 1.
@@ -616,7 +622,7 @@ module TaskSurfaceRetarget =
 
                 let seeds =
                     [ yield high
-                      for step in [ 0.03; -0.03; 0.06; -0.06 ] do
+                      for step in [ 0.03; -0.03; 0.06; -0.06; 0.12; -0.12; 0.24; -0.24; 0.30; -0.30 ] do
                           yield
                               List.mapi2
                                   (fun i q d ->
@@ -660,7 +666,7 @@ module TaskSurfaceRetarget =
 
                                     for seed in seeds do
                                         if began.Elapsed.TotalSeconds < sideDeadline then
-                                            match Solver.solveNear localOptions 0.07 chain pose seed with
+                                            match Solver.solveNear localOptions approachJointChange chain pose seed with
                                             | Failed _ -> ()
                                             | Solved solution ->
                                                 let q = inject initial target.Offset solution.Angles
@@ -684,8 +690,9 @@ module TaskSurfaceRetarget =
                                                     && SurfaceClearance.elbowHeight model frames target.Side
                                                        >= floor + reserve - 1e-9
                                                     && gripperLow model target.Side hand >= floor + reserve - 0.0002
-                                                    && jointChange <= 0.07 + 1e-12
-                                                    && Geometry.norm (Geometry.subtract beforeTip afterTip) <= 0.009
+                                                    && jointChange <= approachJointChange + 1e-12
+                                                    && Geometry.norm (Geometry.subtract beforeTip afterTip)
+                                                       <= approachTravel
                                                 then
                                                     yield
                                                         solution.Angles,
@@ -705,7 +712,7 @@ module TaskSurfaceRetarget =
                     // Extra lift and rotation are clearance corrections, not a
                     // way to inflate progress when the requested pose is clear.
                     candidates
-                    |> Seq.minBy (fun (_, lift, score, change, _, headroom) -> lift, -headroom, -score, change))
+                    |> Seq.minBy (fun (_, lift, score, change, _, headroom) -> lift, change, -score, -headroom))
                 |> Seq.toList
 
             let leftDeadline =
@@ -747,7 +754,7 @@ module TaskSurfaceRetarget =
 
                 let delta = List.map2 (fun a b -> abs (a - b)) initial q |> List.max
 
-                if distance > 0.009 || delta > 0.07 then
+                if distance > approachTravel || delta > approachJointChange then
                     None
                 else
                     try
@@ -829,7 +836,7 @@ module TaskSurfaceRetarget =
 
             let fractions =
                 [ 0.75; 0.5; 0.25; 0.125; 0.0625; 0.03125; 0.015625 ]
-                |> List.filter (fun fraction -> requested > 0.009 && requested * fraction <= 0.009)
+                |> List.filter (fun fraction -> requested > approachTravel && requested * fraction <= approachTravel)
 
             boundedApproach (min searchSeconds 4.) false fractions
             |> Option.defaultWith (fun () -> collect initial [] [] rows)

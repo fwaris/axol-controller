@@ -193,6 +193,7 @@ class PolicyHardwareBoundaryTests(unittest.IsolatedAsyncioTestCase):
         backend=HardwareArms.__new__(HardwareArms)
         backend.gate=asyncio.Lock();backend.enabled=True;backend.feedback_seen={}
         backend.reset_config=types.SimpleNamespace(teleop_max_vel=.1,teleop_max_accel=.2)
+        backend.model=types.SimpleNamespace(id="test-model")
         calls=[]
         old=types.SimpleNamespace(disconnect=AsyncMock(side_effect=lambda:calls.append("disconnect")))
         new=types.SimpleNamespace(connect=AsyncMock(side_effect=lambda:calls.append("connect")))
@@ -200,12 +201,25 @@ class PolicyHardwareBoundaryTests(unittest.IsolatedAsyncioTestCase):
         backend.enable=AsyncMock(side_effect=lambda:calls.append("enable"))
         backend.read=AsyncMock();backend.grippers=np.array([.4,.6])
         ctor=MagicMock(return_value=new)
-        with patch.dict(sys.modules,{"almond_axol.robot":types.SimpleNamespace(Axol=ctor)}):
+        recovery=AsyncMock(side_effect=lambda *args:calls.append("reference"))
+        with patch.dict(sys.modules,{"almond_axol.robot":types.SimpleNamespace(Axol=ctor)}), patch("wrist_reference.restore",recovery):
             await backend.enable_policy()
-        self.assertEqual(["disconnect","connect","enable"],calls)
+        self.assertEqual(["disconnect","connect","reference","enable"],calls)
+        recovery.assert_awaited_once_with(new,backend.model)
         self.assertTrue(backend.policy_enabled)
         self.assertNotIn("left_joints",ctor.call_args.kwargs)
         np.testing.assert_array_equal(backend.gripper_target,[.4,.6])
+        # A failed reference import leaves the new instance disarmed, with no
+        # policy resources inherited from the previous instance.
+        backend.robot=old;backend.enable.reset_mock();backend.read.reset_mock()
+        with patch.dict(sys.modules,{"almond_axol.robot":types.SimpleNamespace(Axol=ctor)}), patch("wrist_reference.restore",AsyncMock(side_effect=ValueError("reference changed"))):
+            with self.assertRaisesRegex(ValueError,"reference changed"):
+                await backend.enable_policy()
+        self.assertFalse(backend.enabled)
+        self.assertFalse(backend.policy_enabled)
+        self.assertIsNone(backend.wrist_reference)
+        backend.enable.assert_not_awaited()
+        backend.read.assert_not_awaited()
     async def test_native_grippers_map_to_both_sdk_channels(self):
         backend=HardwareArms.__new__(HardwareArms)
         backend.robot=types.SimpleNamespace(motion_control=AsyncMock())

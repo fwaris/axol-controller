@@ -17,6 +17,7 @@
     <Compile Include="MotionResult.fs" />
     <Compile Include="BasicPlanner.fs" />
     <Compile Include="RecoveryPlanner.fs" />
+    <Compile Include="TableReadyLift.fs" />
     <Compile Include="PreparationPlanner.fs" />
     <Compile Include="PosePlanner.fs" />
     <Compile Include="TaskTrajectory.fs" />

@@ -328,6 +328,10 @@ module PreparationPlanner =
             if goals.IsEmpty then
                 invalidOp "No forward-fold carry endpoint satisfies this model's posture requirements."
 
+            let liftFirst =
+                (destination |> Option.exists DefaultPose.isTable)
+                && TableReadyLift.requiresRetraction model start (List.exactlyOne goals)
+
             let startBounds = MotionGeometry.bounds model start
 
             let floor =
@@ -431,7 +435,12 @@ module PreparationPlanner =
 
             let tryCandidate (points, limits) =
                 try
-                    let points, corrected, maximumLift = SurfaceClearance.raiseRoute model points token
+                    let points, corrected, maximumLift =
+                        if liftFirst then
+                            TableReadyLift.checkWaypoints model points TableReadyLift.liftWaypoint token
+                            points, 0, 0.
+                        else
+                            SurfaceClearance.raiseRoute model points token
 
                     let bounds =
                         MotionGeometry.checkPath model (sampled points) (Some reference) (Some limits) table token
@@ -512,7 +521,7 @@ module PreparationPlanner =
                                         try
                                             schedule candidate.Points
                                         with :? InvalidOperationException when
-                                            destination |> Option.exists DefaultPose.isTable ->
+                                            destination |> Option.exists DefaultPose.isTable && not liftFirst ->
                                             // Keep the same joint-space path and add stops to fit the per-stage time bound.
                                             let subdivided =
                                                 candidate.Points.Head
@@ -520,6 +529,12 @@ module PreparationPlanner =
                                                     |> List.collect (fun (a, b) -> [ interpolate a b 0.5; b ]))
 
                                             schedule subdivided
+
+                                    if liftFirst then
+                                        let liftEnd =
+                                            int (Math.Round(trajectory.Stages[TableReadyLift.liftWaypoint - 1] * 120.))
+
+                                        TableReadyLift.checkPath model trajectory.Positions liftEnd token
 
                                     let bounds =
                                         MotionGeometry.checkPath
@@ -591,11 +606,55 @@ module PreparationPlanner =
                         direct @ staged
                     | _ -> direct
 
-                let! _ = evaluate routes
+                let! selectedRoutes =
+                    async {
+                        if not liftFirst then
+                            return routes
+                        else
+                            emit "Lifting arms before moving to Table ready" 0 8
+                            let goal = List.exactlyOne goals
+
+                            let! candidates =
+                                [ 0.02, 0.
+                                  0.02, 0.02
+                                  0.03, 0.04
+                                  0.04, 0.04
+                                  0.03, 0.06
+                                  0.04, 0.06
+                                  0.02, 0.08
+                                  0.03, 0.12 ]
+                                |> mapCandidates workers token (fun (height, outward) ->
+                                    try
+                                        let prefix = TableReadyLift.liftPoints model start goal height outward token
+                                        let staged = tails [ prefix ]
+
+                                        let cartesian =
+                                            try
+                                                [ TableReadyLift.points model start goal height outward token,
+                                                  limitsFor goal ]
+                                            with :? InvalidOperationException ->
+                                                []
+
+                                        Ok(cartesian @ staged)
+                                    with
+                                    | :? OperationCanceledException as error -> raise error
+                                    | :? InvalidOperationException as error -> Error error.Message)
+
+                            return
+                                candidates
+                                |> List.choose (function
+                                    | Ok route -> Some route
+                                    | Error reason ->
+                                        errors.Add reason
+                                        None)
+                                |> List.concat
+                    }
+
+                let! _ = evaluate selectedRoutes
 
                 // Give a hand room to pass a local return mid-sweep. Both endpoints
                 // stay exact. The ordinary shortlist, retiming and swept checks apply.
-                if model.DepthScene.IsSome && accepted.IsEmpty && fullyChecked < 8 then
+                if not liftFirst && model.DepthScene.IsSome && accepted.IsEmpty && fullyChecked < 8 then
                     emit "Checking lateral detours around stereo returns" 0 1
                     let goal = List.exactlyOne goals
 
@@ -626,7 +685,12 @@ module PreparationPlanner =
                     let! _ = evaluate detours
                     ()
 
-                if accepted.IsEmpty && (raising || destination.IsSome) && fullyChecked < 8 then
+                if
+                    not liftFirst
+                    && accepted.IsEmpty
+                    && (raising || destination.IsSome)
+                    && fullyChecked < 8
+                then
                     emit "Calculating measured upward and sideways lifts" 0 18
 
                     let! adaptive =
@@ -675,7 +739,7 @@ module PreparationPlanner =
                 let mutable beam = [ [ start ] ]
 
                 for depth in 0..2 do
-                    if accepted.IsEmpty && fullyChecked < 8 && not beam.IsEmpty then
+                    if not liftFirst && accepted.IsEmpty && fullyChecked < 8 && not beam.IsEmpty then
                         emit "Searching coordinated shoulder and elbow stages" depth 3
 
                         let nodes =
@@ -745,7 +809,12 @@ module PreparationPlanner =
 
                 invalidOp (
                     (if destination.IsSome then
-                         "No validated compact route to " + DefaultPose.name destination.Value + ". "
+                         (if liftFirst then
+                              "No validated lift-first route to "
+                          else
+                              "No validated compact route to ")
+                         + DefaultPose.name destination.Value
+                         + ". "
                      elif raising then
                          "No validated forward-fold carry route. "
                      else
@@ -813,6 +882,14 @@ module PreparationPlanner =
                        |> MotionResult.objectOf
                        |> fun item -> item :> System.Text.Json.Nodes.JsonNode)
                       "preparation_binding", MotionResult.raw (action.GetProperty "preparation_binding") ]
+
+            if liftFirst then
+                preview["motion_order"] <-
+                    MotionResult.value
+                        {| policy = TableReadyLift.policy
+                           lift_end_seconds = trajectory.Stages[TableReadyLift.liftWaypoint - 1]
+                           transfer_end_seconds =
+                            trajectory.Stages[min (trajectory.Stages.Length - 1) (2 * TableReadyLift.liftWaypoint - 1)] |}
 
             surfaceAdjustment
             |> Option.iter (fun (count, maximumLift) ->

@@ -551,7 +551,7 @@ module CartesianPlanner =
                 if sequential then
                     copiedAction["execution_strategy"] <- MotionResult.value "observe_move_hold_v1"
                     // Numerical preview has no running pipeline. This estimate
-                    // cannot change live authority or the four-second cap.
+                    // cannot change live authority or the negotiated cycle cap.
                     if isNull copiedAction["latency_budget"] then
                         copiedAction["latency_budget"] <- MotionResult.value 1.
 

@@ -78,7 +78,7 @@ module ConnectionSettings =
         then
             Error "Ports must be between 1 and 65535."
         elif RemoteLinkTimeout.create settings.RemoteTimeoutMilliseconds |> Result.isError then
-            Error "Remote link timeout must be between 100 and 1,000 ms."
+            Error "Remote link timeout must be between 100 and 2,000 ms."
         elif
             EndpointJointTolerance.create settings.EndpointJointToleranceDegrees
             |> Result.isError

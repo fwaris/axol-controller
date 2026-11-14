@@ -38,12 +38,45 @@ class TaskCompletionTests(unittest.TestCase):
         with patch('sequential_cycle.describe',return_value=errors),patch('tip_height.lows',return_value=[('finger',.588)]):
             self.assertTrue(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,.6)['settled'])
             self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,.5)['settled'])
-            for key,value in [('displacement_mm',[2.001,0.]),('rotation_deg',[.601,0.]),('jaw_change',[.011,0.])]:
+            for key,value in [('displacement_mm',[3.001,0.]),('rotation_deg',[.601,0.]),('jaw_change',[.011,0.])]:
                 with patch.dict(errors,{key:value}):self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,1.)['settled'])
             with patch('tip_height.lows',return_value=[('finger',.584)]):self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,1.)['settled'])
         response=dict(joint_error_deg=.7,position_error_mm=0.,orientation_error_deg=0.,jaw_error=0.,surface_clearance_m=.01)
         self.assertIn('maximum 0.600',endpoint_failure_summary(response,.6))
         self.assertNotIn('joint error',endpoint_failure_summary(response,.8))
+
+
+    def test_position_completion_boundary_is_three_mm_and_independent_for_both_hands(self):
+        errors=dict(maximum_joint_change_deg=.4,displacement_mm=[0.,0.],rotation_deg=[.4,.4],jaw_change=[0.,0.])
+        for side in (0,1):
+            for distance,expected in [(2.0088875556,True),(2.999,True),(3.,True),(3.001,False)]:
+                delta=[0.,0.];delta[side]=distance
+                with self.subTest(side=side,distance=distance),patch('sequential_cycle.describe',return_value=dict(errors,displacement_mm=delta)):
+                    response=endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),None,.6)
+                    self.assertEqual(expected,response['settled'])
+                    self.assertEqual(3.,response['position_tolerance_mm'])
+                    if not expected:self.assertIn('maximum 3.000 mm',endpoint_failure_summary(response))
+
+    def test_reported_cup_endpoint_passes_real_fk_with_all_other_criteria_unchanged(self):
+        from arm_model import Model
+        from sequential_cycle import advance_settling,EndpointSettling,SETTLED_SECONDS
+        fixture=json.loads(Path(__file__).with_name('endpoint-position-cup.json').read_text(encoding='utf-8'))
+        model=Model()
+        self.assertIn(model.id,fixture['compatible_geometry_ids'])
+        response=endpoint_response(model,fixture['measured'],fixture['target'],fixture['minimum_tip_height'],.6)
+        self.assertAlmostEqual(2.0088875556028065,response['position_error_mm'],places=8)
+        self.assertAlmostEqual(.5680802707249595,response['joint_error_deg'],places=8)
+        self.assertAlmostEqual(.5709615802144675,response['orientation_error_deg'],places=8)
+        self.assertAlmostEqual(.008572218321699632,response['surface_clearance_m'],places=8)
+        self.assertTrue(response['settled'])
+        # Repeating the recorded posture as FRESH simulated feedback still needs
+        # the full stable window; this is not an assertion about unrecorded hardware samples.
+        evidence=EndpointSettling()
+        for step in range(22):
+            evidence=advance_settling(evidence,response,step/100.,0.)
+            if step<20:self.assertLess(evidence.stable_seconds,SETTLED_SECONDS)
+        self.assertGreaterEqual(evidence.stable_seconds,SETTLED_SECONDS)
+        self.assertFalse(endpoint_response(model,fixture['measured'],fixture['target'],.575,.6)['settled'])
 
 
 class SessionToleranceContractTests(unittest.IsolatedAsyncioTestCase):
@@ -61,7 +94,7 @@ class SessionToleranceContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1,owner.policy_delivery['endpoint_tolerance_version'])
             self.assertEqual(.75,owner.policy_delivery['endpoint_joint_tolerance_degrees'])
             message=dict(kind='task_begin',source_epoch=2,execution_intent='one_chunk',
-                desktop_plan_version=1,execution_strategy='observe_move_hold_v1',endpoint_hold_version=2,
+                desktop_plan_version=1,execution_strategy='observe_move_hold_v1',sequential_cycle_version=2,endpoint_hold_version=2,
                 endpoint_tolerance_version=1,endpoint_joint_tolerance_degrees=.75)
             for changes in [dict(endpoint_tolerance_version=None),dict(endpoint_tolerance_version=2),
                     dict(endpoint_joint_tolerance_degrees=None),dict(endpoint_joint_tolerance_degrees=.60),

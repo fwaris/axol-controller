@@ -45,10 +45,10 @@ module ReserveEntryTests =
             |> List.fold (List.map2 (+)) [ 0.; 0. ]
 
         // The retained receipt commanded only 0.16 / 0.52 mm. Both hands
-        // must now make useful progress with the same four-second stop/caps.
+        // must now make useful progress with the negotiated eight-second stop/caps.
         Assert.True(travel |> List.max > 0.001)
-        Assert.All(travel, fun distance -> Assert.InRange(distance, 0., 0.010))
-        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 4.)
+        Assert.All(travel, fun distance -> Assert.InRange(distance, 0., 0.030))
+        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 8.)
         SurfaceClearance.checkPathWithReserve 0.005 model rows CancellationToken.None
 
         MotionGeometry.checkPath model rows None None None CancellationToken.None
@@ -113,7 +113,7 @@ module ReserveEntryTests =
 
         Assert.Equal("preview_only", preview.GetProperty("cartesian_ik").GetProperty("execution").GetString())
         Assert.Equal("measured", preview.GetProperty("cartesian_ik").GetProperty("ik_reference").GetString())
-        Assert.Equal(4., preview.GetProperty("duration").GetDouble())
+        Assert.Equal(8., preview.GetProperty("duration").GetDouble())
         Assert.True(preview.GetProperty("corrected_links").GetArrayLength() > 1)
 
         for field in [ "id"; "digest"; "path"; "path16"; "operator_token" ] do
@@ -131,7 +131,7 @@ module ReserveEntryTests =
         Assert.InRange(lowest rows.Head, 0.5842, 0.5844)
         Assert.True(lowest (List.last rows) >= 0.585)
         Assert.Equal(1, plan.GetProperty("reserve_entry_version").GetInt32())
-        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 4.)
+        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 8.)
         SurfaceClearance.checkPath model rows CancellationToken.None
         SurfaceClearance.checkReserveEntryPath 0.005 true model rows CancellationToken.None
 
@@ -162,7 +162,7 @@ module ReserveEntryTests =
             |> List.map (fun (a, b) -> List.map2 (fun x y -> Geometry.norm (Geometry.subtract x y)) a b)
             |> List.fold (List.map2 (+)) [ 0.; 0. ]
 
-        Assert.All(travel, fun distance -> Assert.InRange(distance, 0.001, 0.010))
+        Assert.All(travel, fun distance -> Assert.InRange(distance, 0.001, 0.030))
 
     [<Fact>]
     let ``Missing support and an actual live floor violation still reject`` () =
@@ -261,16 +261,16 @@ module IkProgressTests =
             |> List.fold (List.map2 (+)) [ 0.; 0. ]
         // The retained route commanded less than one millimetre at the right
         // hand. This exact request has a fully validated nearby alternative.
-        Assert.InRange(travel[1], 0.002, 0.010)
+        Assert.InRange(travel[1], 0.002, 0.030)
         let first = MotionModel.frames model path.Head
         let last = MotionModel.frames model (List.last path)
 
         let rightTranslation =
             Geometry.norm (Geometry.subtract last["right_gripper"].Position first["right_gripper"].Position)
         // Tool-centre translation must improve too; wrist tilt alone is not progress.
-        Assert.InRange(rightTranslation, 0.0015, 0.010)
-        Assert.All(travel, fun value -> Assert.InRange(value, 0., 0.010))
-        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 4.)
+        Assert.InRange(rightTranslation, 0.0015, 0.030)
+        Assert.All(travel, fun value -> Assert.InRange(value, 0., 0.030))
+        Assert.InRange(plan.GetProperty("duration").GetDouble(), 2., 8.)
         Assert.Equal(10., plan.GetProperty("cartesian_ik").GetProperty("ik_budget_seconds").GetDouble())
         Assert.Contains("Nearby IK", plan.GetProperty("surface_repair").GetProperty("limited_by").GetString())
         SurfaceClearance.checkPathWithReserve 0.005 model path CancellationToken.None
@@ -319,3 +319,73 @@ module IkProgressTests =
                 CancellationToken.None
             |> ignore)
         |> ignore
+
+
+module LargerCycleTests =
+    [<Fact>]
+    let ``Larger cup prefix gains hand progress with unchanged speeds and clearance`` () =
+        let model = RaisedReadyTests.calibrated ()
+
+        let text =
+            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "larger-cup-request.json"))
+
+        let plan =
+            MotionPlanning.plan MotionPlanning.defaults model text (Fixture.element {| |}) ignore CancellationToken.None
+            |> Async.RunSynchronously
+
+        let path = Fixture.rows "path" plan
+        let first = MotionModel.frames model path.Head
+        let last = MotionModel.frames model (List.last path)
+
+        let distance side =
+            Geometry.norm (Geometry.subtract last[side + "_gripper"].Position first[side + "_gripper"].Position)
+        // Original four-second replay translated the right tool only 2.74 mm.
+        Assert.InRange(distance "right", 0.004, 0.030)
+        Assert.InRange(distance "left", 0.0025, 0.030)
+        Assert.Equal(2, plan.GetProperty("sequential_cycle_version").GetInt32())
+        Assert.InRange(plan.GetProperty("duration").GetDouble(), 4.001, 8.)
+        let tips = path |> List.map (MotionGeometry.tips model)
+
+        let travel =
+            tips
+            |> List.pairwise
+            |> List.map (fun (a, b) -> List.map2 (fun x y -> Geometry.norm (Geometry.subtract x y)) a b)
+            |> List.fold (List.map2 (+)) [ 0.; 0. ]
+
+        Assert.All(travel, fun value -> Assert.InRange(value, 0., 0.030))
+        SurfaceClearance.checkPathWithReserve 0.005 model path CancellationToken.None
+
+        MotionGeometry.checkPath model path None None None CancellationToken.None
+        |> ignore
+
+        let native key =
+            plan.GetProperty(key: string).EnumerateArray()
+            |> Seq.map (MotionJson.numbers 16)
+            |> Seq.toList
+
+        let rows = native "path16"
+
+        Assert.All(
+            rows,
+            fun row ->
+                Assert.Equal(rows.Head[7], row[7])
+                Assert.Equal(rows.Head[15], row[15])
+        )
+
+        for key, limit in [ "velocity16", 0.05; "acceleration16", 0.1 ] do
+            let values = native key
+
+            for row in values do
+                for joint in [ 0..6 ] @ [ 8..14 ] do
+                    Assert.InRange(abs row[joint], 0., limit + 1e-6)
+
+            Assert.All(List.last values, fun value -> Assert.InRange(abs value, 0., 1e-10))
+
+        let boundary =
+            int (
+                plan.GetProperty("endpoint_hold").GetProperty("motion_seconds").GetDouble()
+                * 120.
+                + 0.5
+            )
+
+        Assert.All(rows |> List.skip boundary, fun row -> Assert.Equal<float list>(List.last rows, row))

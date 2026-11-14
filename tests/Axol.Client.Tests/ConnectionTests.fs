@@ -22,6 +22,7 @@ module ConnectionTests =
     [<Theory>]
     [<InlineData(500)>]
     [<InlineData(1000)>]
+    [<InlineData(2000)>]
     let ``visualization transport returns display geometry with arms and wheels disabled`` timeoutMilliseconds =
         task {
             use runtime = new ControllerRuntime()

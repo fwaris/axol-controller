@@ -105,11 +105,14 @@ class HardwareArms:
         self.policy_enabled = False
         self.grippers = np.ones(2)
         self.gripper_target = np.ones(2)
+        self.wrist_reference = None
 
     async def open(self):
         await self.robot.connect()
         if self.robot.left is None or self.robot.right is None:
             raise RuntimeError("Both arm channels must be configured for this release")
+        from wrist_reference import restore
+        self.wrist_reference = await restore(self.robot, self.model)
 
     async def enable(self):
         async with self.gate:
@@ -132,10 +135,14 @@ class HardwareArms:
         async with self.gate:
             await self.robot.disconnect()
             self.enabled = False
+            self.policy_enabled = False
+            self.wrist_reference = None
             self.feedback_seen.clear()
             self.robot = Axol(max_vel=self.reset_config.teleop_max_vel,
                               max_accel=self.reset_config.teleop_max_accel, watchdog_ms=150.)
             await self.robot.connect()
+            from wrist_reference import restore
+            self.wrist_reference = await restore(self.robot, self.model)
         await self.enable()  # explicit operator action; cold grippers may calibrate/open
         self.policy_enabled = True
         await self.read()
@@ -382,6 +389,11 @@ class ArmController:
                                  measured=tuple(q), seen=self.clock()-age,
                                  baseline=tuple(q) if self.backend.simulation else None,
                                  reason=str(fault) if fault else self.readonly_reason(q, self.state.reason))
+            reference = getattr(self.backend, "wrist_reference", None)
+            if reference is not None:
+                self.tasks.diagnostic("wrist_reference_restored", **reference)
+                if not fault:
+                    self.state = replace(self.state, reason=self.state.reason + "; verified right wrist reference restored")
             self.planner_warmup = asyncio.create_task(self.warm_planner())
         except Exception as error:
             self.state = replace(self.state, phase="faulted", fault=str(error), reason=str(error))

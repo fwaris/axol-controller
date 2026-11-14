@@ -6,7 +6,7 @@ Current policy serving: [direct F# → vLLM](docs/POLICY_SERVING.md) on port 800
 
 Cartesian policy: [FK labels, local training and rollout status](docs/CARTESIAN_POLICY.md). Matching builds support One chunk and Continuous; the joint policy remains available for rollback. Bulk data and checkpoints stay on D:, outside OneDrive.
 
-Cartesian execution defaults to [Observe → Move → Hold](docs/SEQUENTIAL_TASKS.md): fresh held observations, one prediction, at most four seconds and 10 mm hand travel, then measured verification. Continuous repeats these sequential cycles; streamed handoffs remain experimental. Bounded cycle evidence is stored at `D:\s\diagnostics\axol-cycles`. Movement is not proof of task accomplishment; cup transfer remains operator-confirmed.
+Cartesian execution defaults to [Observe → Move → Hold](docs/SEQUENTIAL_TASKS.md): fresh held observations, one prediction, at most eight seconds and 30 mm hand travel, then measured verification. Continuous repeats these sequential cycles; streamed handoffs remain experimental. Bounded cycle evidence is stored at `D:\s\diagnostics\axol-cycles`. Movement is not proof of task accomplishment; cup transfer remains operator-confirmed.
 
 Planning reliability: [startup, transfer budgets and timing diagnostics](docs/CONTINUOUS_INFERENCE.md#desktop-planning-startup-and-transfer-timing). Continuous Cartesian planning uses a bounded solved prefix; validation, stopping reserve and the configured remote authority deadline remain enforced.
 
@@ -83,7 +83,7 @@ geometry, validation and playback helpers are separate modules. See
 ## Remote arm authority
 
 Arms and Wheels share the **remote link timeout** in **Setup → Connection**:
-100–1,000 ms, default **500 ms**. The choice is saved automatically and applies
+100–2,000 ms, default **500 ms**. The choice is saved automatically and applies
 on reconnect, so both adapters use the same session-bound budget. Higher values
 tolerate longer delivery gaps and also permit a longer interval before stopping
 after link loss. Arm authority is renewed every 20 ms on a
@@ -100,7 +100,7 @@ The remote budget is separate from the robot-local checks:
 
 | Check | Limit |
 | --- | --- |
-| Remote arm/wheel authority, from captured input | Configured 100–1,000 ms; default 500 ms |
+| Remote arm/wheel authority, from captured input | Configured 100–2,000 ms; default 500 ms |
 | Focused UI capture age for a new explicit Start | 100 ms |
 | Ongoing arm UI input age + remaining authority time | Same configured remote budget |
 | Robot servo-loop gap | 50 ms |

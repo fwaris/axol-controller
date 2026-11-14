@@ -830,9 +830,15 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(self.c.state.plan,plan)
             self.assertIsNone(self.c.operator.stereo_review)
             self.backend.simulation=True
-            for _ in range(int((plan['duration']+.2)*100)):
+            # Preparation retains a measured 200 ms stop at every intermediate
+            # waypoint. Completion must be acknowledged after those stops, not
+            # inferred from the nominal motion-only duration.
+            stages=plan['preparation_preview']['stages']
+            maximum=plan['duration']+.25*max(0,len(stages)-1)+.5
+            for _ in range(int(maximum*100)+1):
                 self.c.state=replace(self.c.state,last_authority=self.now+.01)
                 await self.tick(.01)
+                if self.c.state.phase!='moving':break
             self.assertEqual('holding',self.c.state.phase,self.c.state.reason)
             self.assertEqual('pose_complete',self.c.policy_delivery['stage'])
             np.testing.assert_allclose(self.c.state.measured,plan['target'],atol=1e-5)

@@ -94,6 +94,7 @@ module SettingsTests =
     [<InlineData(250)>]
     [<InlineData(500)>]
     [<InlineData(1000)>]
+    [<InlineData(2000)>]
     let ``remote timeout preferences round trip without motion authority`` milliseconds =
         let vault = MemoryVault()
 
@@ -157,15 +158,18 @@ module SettingsTests =
 
     [<Fact>]
     let ``remote timeout bounds and transport allowances are explicit`` () =
-        for value in [ 99; 1001; System.Int32.MaxValue ] do
+        for value in [ 99; 2001; System.Int32.MaxValue ] do
             Assert.True(RemoteLinkTimeout.create value |> Result.isError)
 
         let standard = RemoteLinkTimeout.require 500
         let extended = RemoteLinkTimeout.require 1000
+        let congested = RemoteLinkTimeout.require 2000
         Assert.Equal(32, RemoteLinkTimeout.outstandingCapacity standard)
         Assert.Equal(57, RemoteLinkTimeout.outstandingCapacity extended)
+        Assert.Equal(107, RemoteLinkTimeout.outstandingCapacity congested)
         Assert.Equal(TimeSpan.FromMilliseconds 750., RemoteLinkTimeout.acknowledgementTimeout standard)
         Assert.Equal(TimeSpan.FromMilliseconds 1250., RemoteLinkTimeout.acknowledgementTimeout extended)
+        Assert.Equal(TimeSpan.FromMilliseconds 2250., RemoteLinkTimeout.acknowledgementTimeout congested)
 
 
     [<Theory>]

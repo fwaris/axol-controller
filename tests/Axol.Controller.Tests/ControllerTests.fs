@@ -903,8 +903,8 @@ module ControllerTests =
     [<Fact>]
     let ``remote timeout change persists only offline and cannot grant motion`` () =
         let initial = offlineModel ()
-        let changed, effects = ControllerState.update (RemoteTimeoutChanged 1000) initial
-        Assert.Equal(1000, changed.Settings.RemoteTimeoutMilliseconds)
+        let changed, effects = ControllerState.update (RemoteTimeoutChanged 2000) initial
+        Assert.Equal(2000, changed.Settings.RemoteTimeoutMilliseconds)
 
         Assert.True(
             effects
@@ -926,9 +926,9 @@ module ControllerTests =
                 Session = Connected None }
 
         let ignored, effects = ControllerState.update (RemoteTimeoutChanged 250) online
-        Assert.Equal(1000, ignored.Settings.RemoteTimeoutMilliseconds)
+        Assert.Equal(2000, ignored.Settings.RemoteTimeoutMilliseconds)
         Assert.Empty effects
-        let invalid, effects = ControllerState.update (RemoteTimeoutChanged 1001) initial
+        let invalid, effects = ControllerState.update (RemoteTimeoutChanged 2001) initial
         Assert.Equal(500, invalid.Settings.RemoteTimeoutMilliseconds)
         Assert.True(invalid.Error.IsSome)
         Assert.Empty effects

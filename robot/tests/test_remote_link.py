@@ -9,18 +9,18 @@ from arm_authority import RemoteAuthority
 
 class ConfigurationTests(unittest.TestCase):
     def test_bounds_defaults_and_no_silent_clamping(self):
-        for value in (100,250,500,1000):self.assertEqual(value,validate_timeout_ms(value))
-        for value in (0,99,1001,True,500.,'500',None):
+        for value in (100,250,500,1000,2000):self.assertEqual(value,validate_timeout_ms(value))
+        for value in (0,99,2001,True,500.,'500',None):
             with self.subTest(value=value),self.assertRaises(ValueError):validate_timeout_ms(value)
-        for value in ('500.0','-100','1e3','True','1001',''):
+        for value in ('500.0','-100','1e3','True','2001',''):
             with self.subTest(value=value),self.assertRaises(ValueError):parse_timeout_ms(value)
         with patch.dict(os.environ,{},clear=True):self.assertEqual(500,configured_timeout_ms())
-        with patch.dict(os.environ,{'AXOL_CONTROLLER_REMOTE_TIMEOUT_MS':'1000'}):self.assertEqual(1000,configured_timeout_ms())
-        self.assertEqual(32,outstanding_capacity(500));self.assertEqual(57,outstanding_capacity(1000))
+        with patch.dict(os.environ,{'AXOL_CONTROLLER_REMOTE_TIMEOUT_MS':'2000'}):self.assertEqual(2000,configured_timeout_ms())
+        self.assertEqual(32,outstanding_capacity(500));self.assertEqual(57,outstanding_capacity(1000));self.assertEqual(107,outstanding_capacity(2000))
 
 class WheelBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_each_configured_budget_stops_and_requires_explicit_rearming(self):
-        for timeout in (250,500,1000):
+        for timeout in (250,500,1000,2000):
             with self.subTest(timeout=timeout):
                 now=[10.]
                 controller=Controller(Simulator(),lambda:now[0],remote_timeout_ms=timeout)
@@ -53,7 +53,7 @@ class WheelBudgetTests(unittest.IsolatedAsyncioTestCase):
 
 class ArmBudgetTests(unittest.TestCase):
     def test_all_budgets_expire_without_resurrection_and_keep_a_fresh_explicit_start(self):
-        for timeout in (250,500,1000):
+        for timeout in (250,500,1000,2000):
             with self.subTest(timeout=timeout):
                 now=[100.]
                 authority=RemoteAuthority(lambda:now[0],True,timeout_ms=timeout);authority.connected=True
@@ -76,5 +76,25 @@ class ArmBudgetTests(unittest.TestCase):
         authority=RemoteAuthority(lambda:100.,True,timeout_ms=250);authority.connected=True
         message=dict(authority_id=str(uuid.uuid4()),authority_epoch=2,epoch=2,age_ms=0,can_move=True,authority_deadline=100.251)
         with self.assertRaisesRegex(ValueError,'250 ms'):authority.begin(message)
+
+class RecordedGapTests(unittest.TestCase):
+    def test_recorded_delivery_gap_fits_two_seconds_but_never_revives_expired_authority(self):
+        gap=1.0706518919905648
+        consumed=.4105582690099254
+        for timeout,expected in [(1000,'expired'),(2000,'renewed')]:
+            with self.subTest(timeout=timeout):
+                now=[100.]
+                authority=RemoteAuthority(lambda:now[0],True,timeout_ms=timeout)
+                authority.connected=True
+                message=dict(authority_id=str(uuid.uuid4()),authority_epoch=15,epoch=15,
+                    age_ms=16.8539,can_move=True,authority_deadline=now[0]+timeout/1000.-consumed)
+                authority.begin(message)
+                now[0]+=gap
+                renewed=dict(message,authority_deadline=now[0]+timeout/1000.-consumed)
+                self.assertEqual(expected,authority.renew(renewed))
+                if timeout==2000:
+                    self.assertGreater(authority.lease.deadline-now[0],1.5)
+                    now[0]=authority.lease.deadline
+                    self.assertEqual('expired',authority.renew(dict(renewed,authority_deadline=now[0]+2.)))
 
 if __name__=='__main__':unittest.main()

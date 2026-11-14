@@ -896,7 +896,7 @@ module TaskPlanner =
 
         let horizon =
             if sequential then
-                4.
+                TaskTrajectory.MaximumSequentialSeconds
             else
                 min 24. (max bootstrapHorizon (2. * latency + 2.))
 
@@ -965,8 +965,12 @@ module TaskPlanner =
                         |> List.map (fun (a, b) -> List.map2 (fun x y -> Geometry.norm (Geometry.subtract x y)) a b)
                         |> List.fold (List.map2 (+)) [ 0.; 0. ]
 
-                    if List.exists (fun distance -> distance > 0.010 - 0.000001) travel then
-                        invalidOp "Sequential hand travel exceeds ten millimetres"
+                    if
+                        List.exists
+                            (fun distance -> distance > TaskTrajectory.MaximumSequentialTravel - 0.000001)
+                            travel
+                    then
+                        invalidOp "Sequential hand travel exceeds thirty millimetres"
 
                 samples, duration, spans, blend
             with :? InvalidOperationException ->
@@ -980,7 +984,7 @@ module TaskPlanner =
             // repeatedly samples its near-zero quintic acceleration phase and
             // can reduce a useful prediction to submillimetre movement. Search
             // the prefix clock itself; build still checks the unchanged reserved
-            // dynamics, tip speed, ten-millimetre travel and complete stop before
+            // dynamics, tip speed, thirty-millimetre travel and complete stop before
             // safeBuild checks the complete swept geometry.
             let initialScale = if sequential then 0.125 else 1.
             let samples, duration, spans, blend = build 0 initialScale initialBlend limit
@@ -1089,6 +1093,7 @@ module TaskPlanner =
                 "description", MotionResult.value "Continuous validated prefix with smooth handoff" ]
             @ (if sequential then
                    [ "execution_strategy", MotionResult.value "observe_move_hold_v1"
+                     "sequential_cycle_version", MotionResult.value TaskTrajectory.SequentialCycleVersion
                      "endpoint_hold",
                      MotionResult.value
                          {| version = TaskTrajectory.EndpointHoldVersion
