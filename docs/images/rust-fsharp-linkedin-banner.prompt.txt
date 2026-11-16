@@ -1,0 +1,13 @@
+Generated with the built-in image generation tool.
+
+Final prompt:
+
+Use case: ads-marketing.
+Asset type: polished LinkedIn article banner, wide panoramic landscape composition, approximately 2:1 aspect ratio, high resolution.
+Primary request: an elegant editorial cover for an article about Rust and F# as complementary languages for AI assisted software development, emphasizing their shared functional programming roots.
+Scene/backdrop: clean pale ivory background with very subtle tactile texture and generous negative space.
+Subject: a beautifully composed abstract branching computational structure that grows from a single shared root into two complementary forms. One branch uses precise rust-copper metallic geometry and a restrained gear motif to evoke Rust and backend performance; the other uses layered F#-blue angular chevrons and carefully ordered geometric modules to evoke F# and typed application development. The two remain visibly connected by a common foundation, suggesting shared OCaml roots and synergy rather than rivalry.
+Style/medium: sophisticated technology magazine cover illustration, crisp geometry mixed with subtle dimensional material shading, exceptionally clean art direction, sparse delicate connector lines, refined and readable at thumbnail size.
+Typography: large, sharp, dark charcoal modern sans-serif headline, verbatim: "Rust + F#". Smaller secondary line, verbatim: "AI Assisted Software Development". Use only these two text lines. Balance the typography and illustration across the wide canvas; give the names equal visual importance.
+Composition/framing: coherent full-bleed banner, keep all essential text and geometry safely within the central 80 percent of the canvas, ample breathing room at every edge, clear hierarchy and professional visual restraint.
+Constraints: exact spelling of F# including the hash symbol; no extra text, no fake code, no competing headlines, no watermark, no people, no robots, no mascots, no glowing brains, no neon cyberpunk, no busy dashboard, no mockup frame. The result should be ready to use as an article cover.

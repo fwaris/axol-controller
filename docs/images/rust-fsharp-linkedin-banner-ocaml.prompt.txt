@@ -1,0 +1,6 @@
+Edited with the built-in image generation tool.
+Input: rust-fsharp-linkedin-banner.png
+
+Final prompt:
+Edit the provided LinkedIn article banner. Image 1 is the edit target. Make one localized change: add a clear, elegant label reading exactly "OCaml" at the lower-center shared foundation, immediately below the point where the copper Rust branch and blue F# branch diverge. Spell it O-C-a-m-l with exactly this capitalization: OCaml. Integrate the label into a small refined neutral plinth or plaque at the base, visually connected to BOTH branches so it unmistakably identifies their common root. Use readable bold charcoal sans-serif lettering that matches the existing typography, with ample padding and a comfortable bottom margin. The plaque should feel like part of the existing dimensional geometric structure and remain readable at banner thumbnail size. Preserve the panoramic aspect ratio, canvas, ivory textured background, the exact headline "Rust + F#", the exact subtitle "AI Assisted Software Development", both existing language symbols, all copper and blue colors, the branching composition, connector details, material shading, and overall visual style. Change only the lower-center foundation as needed for this OCaml root label. Do not add any other words, arrows, logos, mascots, or decorative elements.
+
