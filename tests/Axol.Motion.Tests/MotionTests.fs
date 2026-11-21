@@ -3343,9 +3343,9 @@ type PoseSceneOverrideTests() =
         Assert.True(PoseSceneOverride.enabled action)
 
         for raw in
-            [ "{\"kind\":\"task_policy\",\"operator_direct\":true,\"pose_scene_override_policy\":\"set_pose_scene_override_v2\"}"
-              "{\"kind\":\"preparation_default_table\",\"operator_direct\":false,\"pose_scene_override_policy\":\"set_pose_scene_override_v2\"}"
-              "{\"kind\":\"preparation_default_table\",\"operator_direct\":true,\"minimum_tip_height\":0.58,\"pose_scene_override_policy\":\"set_pose_scene_override_v2\"}" ] do
+            [ "{\"kind\":\"task_policy\",\"operator_direct\":true,\"pose_scene_override_policy\":\"set_pose_scene_override_v3\"}"
+              "{\"kind\":\"preparation_default_table\",\"operator_direct\":false,\"pose_scene_override_policy\":\"set_pose_scene_override_v3\"}"
+              "{\"kind\":\"preparation_default_table\",\"operator_direct\":true,\"minimum_tip_height\":0.58,\"pose_scene_override_policy\":\"set_pose_scene_override_v3\"}" ] do
             use document = JsonDocument.Parse raw
 
             Assert.Throws<InvalidOperationException>(fun () -> PoseSceneOverride.enabled document.RootElement |> ignore)

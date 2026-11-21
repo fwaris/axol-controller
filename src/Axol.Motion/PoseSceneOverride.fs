@@ -4,7 +4,7 @@ open System.Text.Json
 
 /// Explicit Set pose exception for estimated surroundings; never task authority.
 module PoseSceneOverride =
-    let policy = "set_pose_scene_override_v2"
+    let policy = "set_pose_scene_override_v3"
 
     let enabled (action: JsonElement) : bool =
         match MotionJson.optional "pose_scene_override_policy" action with

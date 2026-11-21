@@ -129,3 +129,38 @@ class PoseSceneOverrideTests(unittest.TestCase):
             self.assertNotIn('pose_retraction',route)
             self.assertNotIn('minimum_tip_height',route)
             self.assertEqual(POLICY,route['pose_scene_override_policy'])
+
+
+    def test_route_override_omits_only_inferred_entry_limits(self):
+        from pose_scene_override import route_constraints
+        limits=dict(forward=.3,side=.98,rear=.88,floor=-.05)
+        bottoms=dict(left_gripper=-.009466,right_gripper=-.00824)
+        unchanged,reference=route_constraints({},limits,bottoms)
+        self.assertIs(limits,unchanged)
+        self.assertIs(bottoms,reference)
+        action=dict(kind='preparation_default_table_splayed',operator_direct=True,pose_scene_override_policy=POLICY)
+        expanded,reference=route_constraints(action,limits,bottoms)
+        self.assertTrue(np.isinf(expanded['forward']))
+        self.assertIsNone(reference)
+        self.assertEqual({k:v for k,v in limits.items() if k!='forward'}, {k:v for k,v in expanded.items() if k!='forward'})
+        self.assertEqual(.3,limits['forward'])
+        with self.assertRaises(ValueError):route_constraints(dict(action,pose_scene_override_policy='set_pose_scene_override_v2'),limits,bottoms)
+
+    def test_recorded_vr_to_splayed_table_ready_passes_independent_acceptance(self):
+        import tempfile,math
+        from test_raised_ready import sdk_fixture,plan_sdk
+        from preparation_geometry import DEFAULT_POSE_POLICY,scene_default_pose_target
+        start=[-.1643477678,-.1101631224,-.0002253055573,.3011405468,-.00214266777,-.0006921291351,-.1593859196,
+               .1459403038,.08331882954,-.002820253372,-.3164801598,.0006310939789,-.002359628677,.1548082829]
+        for start in (start, [-0.7487860918, -0.2512873411, -0.06235051155, 2.025310516, -0.003676652908, 0.001215219498, -0.1616748571, 0.7591403127, 0.2428505421, 0.06352329254, -2.01457262, 0.001014471054, -0.0008337497711, 0.1574785709]):
+            with tempfile.TemporaryDirectory() as folder:
+                model,bundle=sdk_fixture(folder)
+                action=dict(kind='preparation_default_table_splayed',model_id=model.id,operator_direct=True,
+                    table_ready_goal_height=.570,pose_scene_override_policy=POLICY,default_pose_policy=DEFAULT_POSE_POLICY,
+                    preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY,location='unmodeled_scene'))
+                result=plan_sdk(model,bundle,dict(start=start,action=action))
+                np.testing.assert_allclose(result['target'],scene_default_pose_target(action['kind'],model,action),atol=1e-10,rtol=0.)
+                self.assertEqual(6.,result['rest_contact_threshold'])
+                self.assertEqual({},result['preparation_preview']['minimum_gripper_heights'])
+                self.assertTrue(all(math.isfinite(v) for v in result['preparation_preview']['limits'].values()))
+                self.assertNotIn('path16',result)

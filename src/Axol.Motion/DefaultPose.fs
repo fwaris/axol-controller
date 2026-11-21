@@ -77,7 +77,7 @@ module DefaultPose =
 
             let explicitOverride =
                 MotionJson.optional "pose_scene_override_policy" action
-                |> Option.exists (fun value -> MotionJson.text value = "set_pose_scene_override_v2")
+                |> Option.exists (fun value -> MotionJson.text value = "set_pose_scene_override_v3")
 
             let heightBound =
                 match model.MinimumTipHeight with

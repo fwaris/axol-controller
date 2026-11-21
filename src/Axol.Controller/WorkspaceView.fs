@@ -10,6 +10,9 @@ open Avalonia.Media
 open Axol.Client
 
 module WorkspaceView =
+    [<Literal>]
+    let StatusAreaHeight = 96.
+
     let private color (hex: string) =
         SolidColorBrush(Color.Parse hex) :> IBrush
 
@@ -266,22 +269,9 @@ module WorkspaceView =
         let work = model.Workspace
         let editable = work.Run.IsNone
 
-        let failure =
-            [ model.Session.Error; model.Error ] |> List.choose id |> String.concat "\n"
-
         scroll (
             stack
-                [ if failure <> "" then
-                      TextBox.create
-                          [ TextBox.name "ErrorDetails"
-                            TextBox.text failure
-                            TextBox.isReadOnly true
-                            TextBox.textWrapping TextWrapping.Wrap
-                            TextBox.maxHeight 120. ]
-                      :> IView
-
-                      button "CopyConnectionErrors" "Copy error" true "#24364D" (CopyErrorText failure) dispatch
-                  details
+                [ details
                       "SetupConnectionSettings"
                       "Connection"
                       [ ControllerView.connectionSettings model dispatch ]
@@ -439,7 +429,8 @@ module WorkspaceView =
                         ArmView.view model dispatch
                         if
                             model.Arms.Telemetry
-                            |> Option.exists (fun arm -> arm.Plan.IsSome && arm.Phase = ReadyArmPlan)
+                            |> Option.exists (fun arm ->
+                                arm.Plan.IsSome && arm.Phase = ReadyArmPlan && model.JointNudge.IsNone)
                         then
                             button
                                 "StartAdvancedArmPlan"
@@ -586,23 +577,7 @@ module WorkspaceView =
                                       [ label "AXOL" 22. false
                                         label (if model.Simulation then "SIMULATION" else "REAL ROBOT") 10. true ]
                               ) ]
-                        ContentControl.create
-                            [ Grid.column 1
-                              ContentControl.content (
-                                  stack
-                                      [ navigation
-                                        match model.AppPlanningProgress with
-                                        | Some value when
-                                            model.Arms.Telemetry |> Option.exists (fun arm -> arm.Phase = PlanningArms)
-                                            ->
-                                            let progress = value.Progress
-
-                                            label
-                                                ($"App planner · {progress.Stage} · {progress.Completed}/{progress.Total}")
-                                                11.
-                                                true
-                                        | _ -> () ]
-                              ) ]
+                        ContentControl.create [ Grid.column 1; ContentControl.content navigation ]
                         ContentControl.create
                             [ Grid.column 2
                               ContentControl.content (
@@ -679,8 +654,25 @@ module WorkspaceView =
             |> Option.map _.Name
             |> Option.defaultValue "not selected"
 
+        let jointStatus =
+            match model.JointNudge with
+            | Some(PlanningJointNudge _) -> Some "Planning joint step…"
+            | Some(StartingJointNudge _) -> Some "Starting joint step…"
+            | Some(MovingJointNudge _) -> Some "Moving joint step…"
+            | None when
+                model.PosePanel.Expanded.Contains "JointControls"
+                && (work.Page = SetupPage
+                    || (model.PosePanel.IsOpen && model.PosePanel.Tab = AdvancedPosesTab))
+                ->
+                match ControllerState.jointNudgeStep model with
+                | Ok step -> Some(sprintf "Joint controls ready · %g° per click" (step * 180. / System.Math.PI))
+                | Error reason -> Some reason
+            | None -> None
+
         let status =
-            if work.Status <> WorkspaceIdle then
+            if jointStatus.IsSome && work.Run.IsNone then
+                jointStatus.Value
+            elif work.Status <> WorkspaceIdle then
                 TaskWorkspace.status work
             else
                 match model.Session.Stage with
@@ -690,7 +682,9 @@ module WorkspaceView =
                 | Ready -> model.Operator.Notice
 
         let notice =
-            if model.Session.Stage = Starting || model.Session.Stage = Stopping then
+            if jointStatus.IsSome && work.Run.IsNone && model.Session.Stage = Ready then
+                ""
+            elif model.Session.Stage = Starting || model.Session.Stage = Stopping then
                 model.Session.Progress
             else
                 match work.Status with
@@ -707,24 +701,59 @@ module WorkspaceView =
         let info =
             stack
                 [ label status 16. false
+                  match model.AppPlanningProgress with
+                  | Some value when model.Arms.Telemetry |> Option.exists (fun arm -> arm.Phase = PlanningArms) ->
+                      let progress = value.Progress
+                      label ($"App planner · {progress.Stage} · {progress.Completed}/{progress.Total}") 11. true
+                  | _ -> ()
                   if notice <> "" then
                       label notice 12. true
                   if errors <> "" then
-                      label errors 12. true ]
+                      TextBox.create
+                          [ TextBox.name "ErrorDetails"
+                            TextBox.text errors
+                            TextBox.isReadOnly true
+                            TextBox.textWrapping TextWrapping.Wrap
+                            TextBox.maxHeight 120. ]
+                      :> IView ]
 
         let stopButton =
             button "FreezeRobot" "■ FREEZE / HOLD" true "#A82F44" (Work FreezeRobot) dispatch
 
+        let copyButton =
+            button "CopyConnectionErrors" "Copy error" (errors <> "") "#24364D" (CopyErrorText errors) dispatch
+
         let footerLayout =
             Grid.create
-                [ Grid.columnDefinitions "*,Auto"
+                [ Grid.columnDefinitions "*,Auto,Auto"
+                  Grid.rowDefinitions "*"
                   Grid.children
-                      [ ContentControl.create [ Grid.column 0; ContentControl.content info ]
-                        ContentControl.create [ Grid.column 1; ContentControl.content stopButton ] ] ]
+                      [ ScrollViewer.create
+                            [ Grid.column 0
+                              ScrollViewer.name "WorkspaceStatus"
+                              ScrollViewer.margin (Thickness(0., 0., 18., 0.))
+                              ScrollViewer.verticalScrollBarVisibility Primitives.ScrollBarVisibility.Auto
+                              ScrollViewer.horizontalScrollBarVisibility Primitives.ScrollBarVisibility.Disabled
+                              ScrollViewer.content info ]
+                        :> IView
+                        ContentControl.create
+                            [ Grid.column 1
+                              ContentControl.width 112.
+                              ContentControl.margin (Thickness(0., 0., 10., 0.))
+                              ContentControl.verticalAlignment VerticalAlignment.Center
+                              ContentControl.content copyButton ]
+                        :> IView
+                        ContentControl.create
+                            [ Grid.column 2
+                              ContentControl.verticalAlignment VerticalAlignment.Center
+                              ContentControl.content stopButton ]
+                        :> IView ] ]
 
         let footer =
             Border.create
-                [ Border.background (color "#182438")
+                [ Border.name "WorkspaceFooter"
+                  Border.height StatusAreaHeight
+                  Border.background (color "#182438")
                   Border.padding (Thickness(22., 12.))
                   Border.child footerLayout ]
 

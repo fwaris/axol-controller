@@ -426,8 +426,19 @@ module OperatorControls =
                 Operator = { model.Operator with Intent = None } },
             []
 
-    let update message (model: Model) : Model * WorkspaceEffect list =
+    let rec update message (model: Model) : Model * WorkspaceEffect list =
         match message with
+        | PrepareJointControls ->
+            // Use the existing acknowledged Arms transition without navigating
+            // away from the controls that explicitly requested it.
+            let prepared, effects = update (RequestOperator(SelectOperatorMode ArmsMode)) model
+
+            { prepared with
+                PosePanel = model.PosePanel
+                Workspace =
+                    { prepared.Workspace with
+                        Page = model.Workspace.Page } },
+            effects
         | OperatorModelsChecked(request, endpoint, visionUrl, visionModel, motion, vision) when
             model.Session.Stage = Ready
             && model.Operator.Request = Some request
@@ -1210,7 +1221,7 @@ module OperatorControls =
                 []
             | _ -> model, []
         | _, OperatorReady ArmsMode when
-            model.Operator.Notice = "Moving…"
+            model.Operator.Notice.StartsWith("Moving", StringComparison.Ordinal)
             && (model.Arms.Telemetry
                 |> Option.exists (fun arm -> arm.Phase = HoldingArms && arm.Plan.IsNone))
             ->
@@ -1218,10 +1229,13 @@ module OperatorControls =
             let reached = reason.StartsWith("Target reached", StringComparison.Ordinal)
 
             { model with
+                Error = (if reached then None else Some reason)
                 Operator =
                     { model.Operator with
                         Stage = (if reached then OperatorReady ArmsMode else OperatorInactive)
                         Token = (if reached then model.Operator.Token else None)
+                        Intent = None
+                        Request = None
                         Notice = (if reached then "Holding" else "Stopped: " + reason) } },
             []
         | _, OperatorReady ArmsMode when model.Operator.Intent.IsSome && model.Operator.Request.IsNone ->

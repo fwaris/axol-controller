@@ -170,9 +170,9 @@ type MainWindow
     let notifications =
         WindowNotificationManager(
             this,
-            Position = NotificationPosition.TopRight,
+            Position = NotificationPosition.BottomRight,
             MaxItems = 3,
-            Margin = Thickness(12., 88., 12., 12.)
+            Margin = Thickness(12., 12., 12., WorkspaceView.StatusAreaHeight + 12.)
         )
 
     let notify clear items : Cmd<Msg> =
@@ -559,6 +559,8 @@ type MainWindow
                     send (InputRejected "Release drive keys before policy initialization.")
                 | PolicyRunSegment when not (driveKeysReleased ()) ->
                     send (InputRejected "Release drive keys before policy execution.")
+                | NudgeJointStep _ when not (driveKeysReleased ()) ->
+                    send (InputRejected "Release drive keys before nudging a joint.")
                 | EnableArms when not (driveKeysReleased ()) ->
                     send (InputRejected "Release drive keys before enabling arms.")
                 | StartNavigationStep when not (driveKeysReleased ()) ->
@@ -566,7 +568,8 @@ type MainWindow
                 | PolicyInitialize
                 | PolicyRunSegment
                 | StartNavigationStep
-                | StartReviewedPlan ->
+                | StartReviewedPlan
+                | NudgeJointStep _ ->
                     capture ()
                     send message
                 | Stop

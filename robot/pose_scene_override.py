@@ -1,6 +1,6 @@
 """Explicit Set pose scene exception. Robot limits and execution guards remain active."""
 
-POLICY = "set_pose_scene_override_v2"
+POLICY = "set_pose_scene_override_v3"
 DESTINATIONS = ("vr_ready", "table_ready", "table_ready_splayed")
 PROFILES = ("preparation_default_vr", "preparation_default_table", "preparation_default_table_splayed")
 
@@ -52,3 +52,10 @@ def validate_plan(action, plan, context):
         threshold = context.get("default_contact_threshold", 0)
         if not threshold > 0 or plan.get("rest_contact_threshold") != threshold:
             raise ValueError("Set pose override contact guard mismatch")
+
+
+def route_constraints(action, limits, minimum_grippers):
+    """Keep mechanical floor/side/rear checks; omit inferred scene entry limits."""
+    if not validate_action(action):
+        return limits, minimum_grippers
+    return dict(limits, forward=float("inf")), None

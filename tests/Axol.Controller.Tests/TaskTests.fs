@@ -1058,9 +1058,13 @@ module TaskUiTests =
                         Assert.True(
                             window.GetVisualDescendants()
                             |> Seq.exists (function
-                                | :? TextBlock as label -> label.Text = error && label.IsEffectivelyVisible
+                                | :? TextBox as details ->
+                                    details.Name = "ErrorDetails"
+                                    && details.IsReadOnly
+                                    && (details.Text |> Option.ofObj |> Option.exists (fun text -> text.Contains error))
+                                    && details.IsEffectivelyVisible
                                 | _ -> false),
-                            "Connection error was hidden from the Tasks page"
+                            "Connection error was hidden from the fixed bottom status area"
                         )
                     | None -> ()
 
@@ -2996,6 +3000,53 @@ module OperatorArmDisconnectTests =
         let late, effects = OperatorControls.update (OperatorWire wire) stopped
         Assert.Equal(stopped, late)
         Assert.Empty effects
+
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``annotated pose movement ends on held telemetry and notifies a tracking stop`` reached =
+        let initial = TaskFixtures.ready ReviewInference
+        let token = Guid.NewGuid()
+
+        let moving =
+            { initial with
+                Operator =
+                    { OperatorStateDefaults.empty with
+                        Supported = true
+                        Stage = OperatorReady ArmsMode
+                        Token = Some token
+                        Notice = "Moving… · lowest target surface 0.600 m" } }
+
+        let reason =
+            if reached then
+                "Target reached; holding (max error 0.28°)"
+            else
+                "Preparation joint tracking error exceeds two degrees: right_elbow 2.00 deg"
+
+        let telemetry =
+            { initial.Arms.Telemetry.Value with
+                Reason = reason }
+
+        let message = ArmsChanged(ArmsConnected telemetry)
+        let observed, _ = ControllerState.updateCore message moving
+        let stopped, effects = OperatorControls.synchronize message observed
+        Assert.Empty effects
+        Assert.False(stopped.Operator.Notice.StartsWith("Moving", StringComparison.Ordinal))
+        Assert.Equal((if reached then Some token else None), stopped.Operator.Token)
+        Assert.Equal((if reached then None else Some reason), stopped.Error)
+        Assert.True(stopped.Operator.Intent.IsNone && stopped.Operator.Request.IsNone)
+
+        let errors =
+            ControllerNotifications.transition message moving stopped
+            |> List.choose (function
+                | ErrorNotification item -> Some item
+                | _ -> None)
+
+        Assert.Equal((if reached then 0 else 1), errors.Length)
+        let again, _ = OperatorControls.synchronize message stopped
+        Assert.Equal(stopped, again)
+        Assert.Empty(ControllerNotifications.transition message stopped again)
 
 
 module FingertipFloorUiTests =

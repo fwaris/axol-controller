@@ -225,6 +225,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         limits=dict(forward=max(max(envelope.bounds(q)[3] for q in span),envelope.bounds(goal)[3])+.02,
                     side=float(action.get('side_limit',1.))-.02,rear=float(action.get('rear_limit',.9))-.02,floor=floor)
         if not .1<=limits['side']<=.98 or not .1<=limits['rear']<=.88:raise ValueError('App preparation changed the confirmed corridor')
+        from pose_scene_override import route_constraints
+        limits,bottoms=route_constraints(action,limits,bottoms)
         validate_measurement_span(model,envelope,span,limits,minimum,table,minimum_grippers=bottoms)
         sdk_validate(solver,span)
         bounds=validate(model,envelope,path,limits,minimum,table,minimum_grippers=bottoms)
@@ -250,7 +252,9 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             expected.append([frames[n][:3,3].tolist() for n in LINKS[:8]]+[hand[0].tolist()]+[frames[n][:3,3].tolist() for n in LINKS[8:]]+[hand[1].tolist()])
         if not np.allclose(np.asarray(preview.get('links')),expected,atol=1e-6,rtol=0.):
             raise ValueError('App preview does not describe the submitted trajectory')
-        preview.update(bounds=bounds,limits=limits,normalization=normalization,minimum_gripper_heights=bottoms)
+        if not math.isfinite(limits['forward']):
+            limits=dict(limits,forward=bounds['forward']+.000001)
+        preview.update(bounds=bounds,limits=limits,normalization=normalization,minimum_gripper_heights=bottoms or {})
     elif kind in ('task_policy','task_return','policy'):
         native=_rows(plan.get('path16'),16,maximum)
         if len(native)!=len(path) or not np.array_equal(native[:,ARM_SLOTS],path):raise ValueError('Native/app arm channel mismatch')

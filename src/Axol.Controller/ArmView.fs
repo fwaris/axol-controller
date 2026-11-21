@@ -29,13 +29,26 @@ module ArmView =
         let proposalForPlanning = ControllerState.proposalForPlanning model
 
         let canPlanPose =
-            model.Policy.Stage = PolicyDisconnected
+            model.JointNudge.IsNone
+            && model.Policy.Stage = PolicyDisconnected
             && model.Session.Stage = Ready
             && (model.ClearWorkspace || OperatorPolicy.armsReady model)
             && (telemetry |> Option.exists JointControl.canPlan)
 
-        let canPlanJoint =
-            canPlanPose && (JointControl.stepRadians model.JointStepDegrees |> Result.isOk)
+        let nudgeStep = ControllerState.jointNudgeStep model
+        let canPlanJoint = Result.isOk nudgeStep
+
+        let needsJointHold =
+            not (model.ClearWorkspace || OperatorPolicy.armsReady model)
+            || (telemetry
+                |> Option.exists (fun arm -> not arm.Enabled || arm.Phase = ReadOnlyArms))
+
+        let canPrepareJoint =
+            OperatorControls.poseActionsAvailable model
+            && model.Operator.Supported
+            && model.JointNudge.IsNone
+            && model.Policy.Stage = PolicyDisconnected
+            && not (Preparation.blocksTasks model.Workspace.Preparation)
 
         let proposal =
             match model.ArmProposal with
@@ -85,15 +98,31 @@ module ArmView =
                     group
                         "JointControls"
                         "Joint controls"
-                        [ label "MANUAL JOINT CONTROL"
-                          label
-                              "Set a step in degrees (up to 5°). − / + plans one joint change; review the targets, then press Start reviewed plan."
+                        [ label "JOINT NUDGES"
+                          label "− / + moves one step, then holds. No separate Start. Up to 5° per click."
+                          View.createWithKey
+                              "joint-controls-enable"
+                              Button.create
+                              [ Button.name "EnableJointControls"
+                                Button.content (
+                                    if needsJointHold then
+                                        "Enable joint controls"
+                                    else
+                                        "Joint controls enabled"
+                                )
+                                Button.height 36.
+                                Button.minWidth 210.
+                                Button.isEnabled (needsJointHold && canPrepareJoint)
+                                Button.onClick (fun _ -> dispatch (Operator PrepareJointControls)) ]
+                          label "Step per click (degrees)"
                           View.createWithKey
                               "joint-step-degrees"
                               TextBox.create
-                              [ TextBox.watermark "Joint step (degrees)"
+                              [ TextBox.name "JointStepDegrees"
+                                TextBox.watermark "Joint step (degrees)"
                                 TextBox.text model.JointStepDegrees
                                 TextBox.onTextChanged (JointStepDegreesChanged >> dispatch) ]
+                          label "1 = 1° per click. Use 0.5 for half-degree steps."
                           for side in [ LeftArm; RightArm ] do
                               label (if side = LeftArm then "Left arm" else "Right arm")
 
@@ -110,21 +139,45 @@ module ArmView =
                                           sprintf "%+.3f°" (angles[ArmJoint.index joint] * 180.0 / Math.PI))
                                       |> Option.defaultValue "—"
 
+                                  let nudge direction (title: string) =
+                                      Button.create
+                                          [ Button.name (sprintf "nudge-%A-%A-%A" side joint direction)
+                                            Button.content title
+                                            Button.width 36.
+                                            Button.height 32.
+                                            Button.isEnabled canPlanJoint
+                                            Button.onClick (
+                                                (fun _ -> dispatch (NudgeJointStep(side, joint, direction))),
+                                                subPatchOptions = SubPatchOptions.OnChangeOf(side, joint, direction)
+                                            ) ]
+                                      :> IView
+
                                   View.createWithKey
                                       (sprintf "joint-%A-%A" side joint)
-                                      WrapPanel.create
-                                      [ WrapPanel.children
-                                            [ label (ArmJoint.name joint + "  " + measured)
-                                              button
-                                                  "−"
-                                                  canPlanJoint
-                                                  (PlanJointStep(side, joint, DecreaseAngle))
-                                                  dispatch
-                                              button
-                                                  "+"
-                                                  canPlanJoint
-                                                  (PlanJointStep(side, joint, IncreaseAngle))
-                                                  dispatch ] ] ]
+                                      Grid.create
+                                      [ Grid.name (sprintf "joint-%A-%A" side joint)
+                                        Grid.height 36.
+                                        Grid.columnDefinitions "*,90,42,42"
+                                        Grid.children
+                                            [ TextBlock.create
+                                                  [ Grid.column 0
+                                                    TextBlock.text (ArmJoint.name joint)
+                                                    TextBlock.verticalAlignment VerticalAlignment.Center ]
+                                              :> IView
+                                              TextBlock.create
+                                                  [ Grid.column 1
+                                                    TextBlock.text measured
+                                                    TextBlock.fontFamily (FontFamily "Consolas")
+                                                    TextBlock.textAlignment TextAlignment.Right
+                                                    TextBlock.verticalAlignment VerticalAlignment.Center
+                                                    TextBlock.margin (Avalonia.Thickness(0., 0., 8., 0.)) ]
+                                              :> IView
+                                              ContentControl.create
+                                                  [ Grid.column 2; ContentControl.content (nudge DecreaseAngle "−") ]
+                                              :> IView
+                                              ContentControl.create
+                                                  [ Grid.column 3; ContentControl.content (nudge IncreaseAngle "+") ]
+                                              :> IView ] ] ]
                     group
                         "CosmosControls"
                         "Cosmos"

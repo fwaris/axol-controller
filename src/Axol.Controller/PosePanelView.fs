@@ -696,8 +696,6 @@ module PosePanelView =
                         (Operator(RequestOperator(MoveOperatorPose VrReady)))
                         dispatch ]
 
-              text model.Operator.Notice 13.
-
               let footprint =
                   if model.Workspace.TableMode = MeasuredTable then
                       "Measured footprint required"

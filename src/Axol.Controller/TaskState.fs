@@ -2309,6 +2309,15 @@ module TaskEffects =
 
         let next, operatorEffects = OperatorControls.synchronize message next
         let next, preparationEffects = PreparationState.synchronize next
+        // Recheck joint-step bindings after operator/workspace transitions too.
+        let nudgeMessage =
+            match message with
+            | Work FreezeRobot
+            | Operator PrepareJointControls
+            | Operator(RequestOperator _) -> CancelJointNudge
+            | _ -> SynchronizeJointNudge
+
+        let next, nudgeCommands = legacy nudgeMessage next
 
         let next, supportEffects =
             if next.Operator.Supported then
@@ -2489,4 +2498,4 @@ module TaskEffects =
                 Cmd.OfTask.perform (fun () -> services.Probe(motion, vision, name)) () (fun (a, b) ->
                     Work(TaskServicesChecked(motion, vision, name, a, b)))
 
-        next, Cmd.batch (legacyCommands :: (effects |> List.map perform))
+        next, Cmd.batch (legacyCommands :: nudgeCommands :: (effects |> List.map perform))

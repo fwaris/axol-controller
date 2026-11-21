@@ -974,3 +974,295 @@ module ControllerTests =
         Assert.Equal(0.60, invalid.Settings.EndpointJointToleranceDegrees)
         Assert.True invalid.Error.IsSome
         Assert.Empty effects
+
+    let private pendingNudge () =
+        let arm = armTelemetry HoldingArms true
+
+        let initial =
+            { offlineModel () with
+                Session = Connected None
+                Arms = ArmsConnected arm
+                ClearWorkspace = true
+                JointStepDegrees = "0.5" }
+
+        let pending, effects =
+            ControllerState.update (NudgeJointStep(LeftArm, Wrist1, IncreaseAngle)) initial
+
+        let request = pending.JointNudge.Value.Request
+
+        let target =
+            { arm.Measured with
+                Left =
+                    arm.Measured.Left
+                    |> List.mapi (fun i q -> if i = 4 then q + request.Delta else q) }
+
+        let plan: ArmPlanPreview =
+            { Id = System.Guid.NewGuid()
+              Epoch = arm.Epoch
+              ModelId = arm.ModelId
+              Planner = AppFSharpPlanner
+              Start = arm.Measured
+              Target = target
+              Duration = System.TimeSpan.FromSeconds 1.
+              TipStart = []
+              TipTarget = [] }
+
+        initial, pending, request, plan, effects
+
+    [<Fact>]
+    let ``one click requests exactly one nudge without enabling or bypassing validation`` () =
+        let _, pending, request, _, effects = pendingNudge ()
+
+        Assert.Equal<ControllerEffect list>(
+            [ SendJointNudgeCommand(request.Id, PlanArmAction(AdjustJoint(LeftArm, Wrist1, request.Delta))) ],
+            effects
+        )
+
+        let again, queued =
+            ControllerState.update (NudgeJointStep(LeftArm, Wrist1, IncreaseAngle)) pending
+
+        Assert.Empty queued
+        Assert.Equal(pending.JointNudge, again.JointNudge)
+
+    let private nudgePlanning pending =
+        let arm = pending.Arms.Telemetry.Value
+
+        ControllerState.update (ArmStatusReported { arm with Phase = PlanningArms }) pending
+        |> fst
+
+    let private nudgeReady pending plan =
+        let arm = pending.Arms.Telemetry.Value
+
+        ControllerState.update
+            (ArmStatusReported
+                { arm with
+                    Phase = ReadyArmPlan
+                    Plan = Some plan })
+            pending
+
+    [<Fact>]
+    let ``only the matching accepted joint step starts once`` () =
+        let _, pending, request, plan, _ = pendingNudge ()
+        let _, tooEarly = nudgeReady pending plan
+        Assert.Empty tooEarly
+        let planning = nudgePlanning pending
+        let starting, effects = nudgeReady planning plan
+        Assert.Equal<ControllerEffect list>([ SendJointNudgeCommand(request.Id, StartArmPlan plan.Id) ], effects)
+        let _, repeated = nudgeReady starting plan
+        Assert.Empty repeated
+
+        match starting.JointNudge with
+        | Some(StartingJointNudge(actual, id)) ->
+            Assert.Equal(request, actual)
+            Assert.Equal(plan.Id, id)
+        | _ -> failwith "Accepted nudge should await execution acknowledgement"
+
+    [<Fact>]
+    let ``changed target other joints and model cannot gain nudge authority`` () =
+        let _, pending, _, plan, _ = pendingNudge ()
+
+        let variants =
+            [ { plan with Target = plan.Start }
+              { plan with
+                  Target =
+                      { plan.Target with
+                          Right = 0.01 :: List.tail plan.Target.Right } }
+              { plan with
+                  Start =
+                      { plan.Start with
+                          Left = 0.1 :: List.tail plan.Start.Left } }
+              { plan with
+                  ModelId = String.replicate 64 "b" }
+              { plan with Epoch = plan.Epoch + 1L } ]
+
+        for replacement in variants do
+            let rejected, effects = nudgeReady (nudgePlanning pending) replacement
+            Assert.True rejected.JointNudge.IsNone
+            Assert.True rejected.Error.IsSome
+            Assert.Equal<ControllerEffect list>([ StopArms ], effects)
+
+    [<Fact>]
+    let ``stop focus loss disconnect and edits cancel nudges and late plans stay idle`` () =
+        let _, pending, _, plan, _ = pendingNudge ()
+
+        for message in
+            [ Stop
+              Disconnect
+              ControlStopObserved WindowDeactivated
+              ControlStopObserved TextEntryFocused
+              JointStepDegreesChanged "1" ] do
+            let cancelled, _ = ControllerState.update message (nudgePlanning pending)
+            Assert.True cancelled.JointNudge.IsNone
+            let late, effects = nudgeReady cancelled plan
+            Assert.True late.JointNudge.IsNone
+
+            Assert.DoesNotContain(
+                effects,
+                fun effect ->
+                    match effect with
+                    | SendJointNudgeCommand(_, StartArmPlan _) -> true
+                    | _ -> false
+            )
+
+    [<Fact>]
+    let ``nudge binding rejects new epochs geometry and scene settings`` () =
+        let _, pending, _, _, _ = pendingNudge ()
+        let arm = pending.Arms.Telemetry.Value
+
+        for changed in
+            [ { pending with
+                  Arms = ArmsConnected { arm with Epoch = arm.Epoch + 1L } }
+              { pending with
+                  Arms =
+                      ArmsConnected
+                          { arm with
+                              Generation = System.Guid.NewGuid() } }
+              { pending with
+                  Workspace =
+                      { pending.Workspace with
+                          TipHeightEnabled = not pending.Workspace.TipHeightEnabled } }
+              { pending with
+                  Policy =
+                      { pending.Policy with
+                          TableHeight = "0.9" } }
+              { pending with
+                  Operator =
+                      { pending.Operator with
+                          Token = Some(System.Guid.NewGuid()) } } ] do
+            let stopped, effects = ControllerState.update SynchronizeJointNudge changed
+            Assert.True stopped.JointNudge.IsNone
+            Assert.Equal<ControllerEffect list>([ StopArms ], effects)
+
+    [<Fact>]
+    let ``nudge rejection and expired intent report failure without starting`` () =
+        let _, pending, request, _, _ = pendingNudge ()
+        let planning = nudgePlanning pending
+        let arm = planning.Arms.Telemetry.Value
+
+        let rejected, effects =
+            ControllerState.update
+                (ArmStatusReported
+                    { arm with
+                        Phase = HoldingArms
+                        Reason = "Plan rejected: collision" })
+                planning
+
+        Assert.True rejected.JointNudge.IsNone
+        Assert.Equal(Some "Plan rejected: collision", rejected.Error)
+        Assert.Equal<ControllerEffect list>([ StopArms ], effects)
+
+        let stale =
+            { request with
+                RequestedAt = request.RequestedAt - 31L * System.Diagnostics.Stopwatch.Frequency }
+
+        let expired, effects =
+            ControllerState.update
+                SynchronizeJointNudge
+                { pending with
+                    JointNudge = Some(PlanningJointNudge(stale, false)) }
+
+        Assert.True expired.JointNudge.IsNone
+        Assert.Contains("timed out", expired.Error.Value)
+        Assert.Equal<ControllerEffect list>([ StopArms ], effects)
+
+    [<Fact>]
+    let ``nudge tracks robot movement then returns to holding without scheduling another`` () =
+        let _, pending, _, plan, _ = pendingNudge ()
+        let starting, _ = nudgeReady (nudgePlanning pending) plan
+        let arm = starting.Arms.Telemetry.Value
+
+        let moving, effects =
+            ControllerState.update (ArmStatusReported { arm with Phase = MovingArms }) starting
+
+        Assert.Empty effects
+
+        Assert.True(
+            moving.JointNudge
+            |> Option.exists (function
+                | MovingJointNudge _ -> true
+                | _ -> false)
+        )
+
+        let held, effects =
+            ControllerState.update
+                (ArmStatusReported
+                    { arm with
+                        Phase = HoldingArms
+                        Plan = None
+                        Reason = "Target reached; holding" })
+                moving
+
+        Assert.True held.JointNudge.IsNone
+        Assert.True held.Error.IsNone
+        Assert.Empty effects
+
+    [<Fact>]
+    let ``stale command callbacks cannot cancel a later nudge`` () =
+        let _, pending, request, _, _ = pendingNudge ()
+
+        let unchanged, effects =
+            ControllerState.update (JointNudgeCommandQueued(System.Guid.NewGuid(), Error "late")) pending
+
+        Assert.Equal(pending.JointNudge, unchanged.JointNudge)
+        Assert.Empty effects
+
+        let failed, effects =
+            ControllerState.update (JointNudgeCommandQueued(request.Id, Error "channel closed")) pending
+
+        Assert.True failed.JointNudge.IsNone
+        Assert.Equal(Some "channel closed", failed.Error)
+        Assert.Equal<ControllerEffect list>([ StopArms ], effects)
+
+    [<Fact>]
+    let ``joint readiness explains stopped wheels rather than silently disabling controls`` () =
+        let initial, _, _, _, _ = pendingNudge ()
+
+        let wheelsStopped =
+            { initial with
+                ClearWorkspace = false
+                Operator =
+                    { initial.Operator with
+                        Supported = true
+                        Stage = OperatorProblem "Wheels stopped" } }
+
+        match ControllerState.jointNudgeStep wheelsStopped with
+        | Error reason -> Assert.Contains("Enable joint controls", reason)
+        | Ok _ -> failwith "Stopped wheels must not silently authorize arm nudges"
+
+        let ready =
+            { wheelsStopped with
+                Operator =
+                    { wheelsStopped.Operator with
+                        Stage = OperatorReady ArmsMode } }
+
+        Assert.True(ControllerState.jointNudgeStep ready |> Result.isOk)
+
+    [<Fact>]
+    let ``enable joint controls uses Arms handshake and preserves the current panel`` () =
+        let initial, _, _, _, _ = pendingNudge ()
+
+        for page, isOpen in [ SetupPage, false; TasksPage, true ] do
+            let initial =
+                { initial with
+                    ClearWorkspace = false
+                    Workspace = { initial.Workspace with Page = page }
+                    PosePanel =
+                        { initial.PosePanel with
+                            IsOpen = isOpen
+                            Tab = AdvancedPosesTab }
+                    Operator =
+                        { initial.Operator with
+                            Supported = true } }
+
+            let prepared, effects = OperatorControls.update PrepareJointControls initial
+            Assert.Equal(page, prepared.Workspace.Page)
+            Assert.Equal(initial.PosePanel, prepared.PosePanel)
+            Assert.Equal(OperatorParking ArmsMode, prepared.Operator.Stage)
+            Assert.Equal(Some(SelectOperatorMode ArmsMode), prepared.Operator.Intent)
+
+            Assert.Equal<WorkspaceEffect list>(
+                [ CancelTaskRequests; ParkForOperator prepared.Operator.Token.Value ],
+                effects
+            )
+
+            Assert.True prepared.JointNudge.IsNone

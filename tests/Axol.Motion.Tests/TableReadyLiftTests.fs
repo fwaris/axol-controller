@@ -121,3 +121,89 @@ module TableReadyLiftTests =
         Assert.ThrowsAny<OperationCanceledException>(fun () ->
             TableReadyLift.points model start goal 0.02 0.02 cancelled.Token |> ignore)
         |> ignore
+
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``Clear-scene override can raise recorded VR ready to splayed Table ready`` interrupted =
+        let model = model ()
+
+        let start =
+            [ -0.1643477678
+              -0.1101631224
+              -0.0002253055573
+              0.3011405468
+              -0.00214266777
+              -0.0006921291351
+              -0.1593859196
+              0.1459403038
+              0.08331882954
+              -0.002820253372
+              -0.3164801598
+              0.0006310939789
+              -0.002359628677
+              0.1548082829 ]
+
+        let start =
+            if interrupted then
+                [ -0.7487860918
+                  -0.2512873411
+                  -0.06235051155
+                  2.025310516
+                  -0.003676652908
+                  0.001215219498
+                  -0.1616748571
+                  0.7591403127
+                  0.2428505421
+                  0.06352329254
+                  -2.01457262
+                  0.001014471054
+                  -0.0008337497711
+                  0.1574785709 ]
+            else
+                start
+
+        let action = action model
+        let request = Fixture.json {| start = start; action = action |}
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                request
+                (Fixture.element {| default_contact_threshold = 6. |})
+                ignore
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        let path = Fixture.rows "path" result
+        let preview = result.GetProperty "preparation_preview"
+        let bounds = preview.GetProperty "bounds"
+        let limits = preview.GetProperty "limits"
+        Assert.Equal<float list>(start, path.Head)
+        Assert.Equal<float list>(DefaultPose.targetForAction model action TableReadySplayed, List.last path)
+        Assert.Equal(6., result.GetProperty("rest_contact_threshold").GetDouble())
+        Assert.Empty(preview.GetProperty("minimum_gripper_heights").EnumerateObject())
+        Assert.Equal(bounds.GetProperty("forward").GetDouble() + 0.000001, limits.GetProperty("forward").GetDouble(), 9)
+        Assert.Equal(0.98, limits.GetProperty("side").GetDouble())
+        Assert.Equal(0.88, limits.GetProperty("rear").GetDouble())
+
+        MotionGeometry.checkPath model path None None None CancellationToken.None
+        |> ignore
+
+        for a, b in List.pairwise path do
+            for joint in [ 3; 10 ] do
+                Assert.InRange(abs (b[joint] - a[joint]) * 120., 0., 0.015001)
+
+        Assert.InRange(result.GetProperty("duration").GetDouble(), 1., 600.)
+
+    [<Fact>]
+    let ``Previous scene override version cannot authorize expanded scene routing`` () =
+        let model = model ()
+        let old = MotionResult.raw (action model)
+        old["pose_scene_override_policy"] <- MotionResult.value "set_pose_scene_override_v2"
+
+        Assert.Throws<InvalidOperationException>(fun () ->
+            PoseSceneOverride.enabled (MotionResult.element old) |> ignore)
+        |> ignore

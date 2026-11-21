@@ -217,6 +217,7 @@ module OperatorStateDefaults =
           Notice = "Select Arms or Wheels." }
 
 type OperatorMessage =
+    | PrepareJointControls
     | RequestOperator of OperatorIntent
     | OperatorParked of Guid * Result<RobotStatus, string>
     | OperatorModelsChecked of Guid * string * string * string * ServiceReadiness * Result<unit, string>
@@ -229,6 +230,33 @@ type OperatorMessage =
     | SaveOperatorTable
     | StartOperatorDraft
     | PreviewOperatorDraft
+
+type JointNudgeRequest =
+    { Id: Guid
+      Generation: Guid
+      Epoch: int64
+      ModelId: string
+      Side: ArmSide
+      Joint: ArmJoint
+      Delta: float
+      Measured: ArmPose
+      RequestedAt: int64
+      OperatorToken: Guid option
+      TableMode: TaskTableMode
+      HeightEnabled: bool
+      TableHeight: string
+      TableFootprint: string }
+
+type JointNudgeState =
+    | PlanningJointNudge of JointNudgeRequest * planningObserved: bool
+    | StartingJointNudge of JointNudgeRequest * planId: Guid
+    | MovingJointNudge of JointNudgeRequest * planId: Guid
+
+    member this.Request =
+        match this with
+        | PlanningJointNudge(request, _)
+        | StartingJointNudge(request, _)
+        | MovingJointNudge(request, _) -> request
 
 type Model =
     { Operator: OperatorState
@@ -247,6 +275,7 @@ type Model =
       ArmText: string
       PoseName: string
       JointStepDegrees: string
+      JointNudge: JointNudgeState option
       AppPlanningProgress: Axol.Motion.PlanningUpdate option
       HandPlanner: ArmPlanner
       HandChecks: FsIKChecks
@@ -335,6 +364,10 @@ type Msg =
     | PlanSdkRestPose
     | PlanTrainingReadyPose
     | PlanJointStep of ArmSide * ArmJoint * JointStepDirection
+    | NudgeJointStep of ArmSide * ArmJoint * JointStepDirection
+    | JointNudgeCommandQueued of Guid * Result<unit, string>
+    | SynchronizeJointNudge
+    | CancelJointNudge
     | WorkspaceClearChanged of bool
     | CapturePose
     | SelectPose of Guid
@@ -378,6 +411,7 @@ type ControllerEffect =
     | StartArmConnection
     | StopArms
     | SendArmCommand of ArmCommand
+    | SendJointNudgeCommand of Guid * ArmCommand
     | SaveArmWorkspace of ArmWorkspaceState
     | InterpretArmRequest of Guid * ArmChatSettings * ArmChatRequest
     | CopyTextToClipboard of string
@@ -693,6 +727,7 @@ module ControllerState =
           ArmText = ""
           PoseName = ""
           JointStepDegrees = "1"
+          JointNudge = None
           AppPlanningProgress = None
           HandPlanner = AppFSharpPlanner
           HandChecks = FullChecks
@@ -718,6 +753,28 @@ module ControllerState =
         match incoming.Telemetry with
         | Some telemetry when not (acceptsArmTelemetry current telemetry) -> current
         | _ -> incoming
+
+    let jointNudgeStep (model: Model) : Result<float, string> =
+        if model.Session.Stage <> Ready then
+            Error "Connect to Axol first."
+        elif model.JointNudge.IsSome then
+            Error "Wait for this joint step to finish, or press Freeze / Hold."
+        elif model.Workspace.Run.IsSome || model.Policy.Stage <> PolicyDisconnected then
+            Error "Stop the task before using joint controls."
+        elif Preparation.blocksTasks model.Workspace.Preparation then
+            Error "Finish or cancel the current pose operation first."
+        else
+            match model.Arms.Telemetry with
+            | None -> Error "Waiting for arm feedback."
+            | Some arm when arm.Fault.IsSome -> Error("Arm fault: " + arm.Fault.Value)
+            | Some _ when not (model.ClearWorkspace || OperatorPolicy.armsReady model) ->
+                Error "Joint control is off. Enable joint controls to hold the current pose."
+            | Some arm when not arm.Enabled || arm.Phase = ReadOnlyArms ->
+                Error "Enable joint controls to hold the current pose."
+            | Some arm when arm.Phase = ReadyArmPlan || arm.Plan.IsSome ->
+                Error "A plan is waiting. Press Freeze / Hold to discard it before nudging."
+            | Some arm when arm.Phase <> HoldingArms -> Error "Wait for the arms to finish preparing or moving."
+            | Some _ -> JointControl.stepRadians model.JointStepDegrees
 
     let proposalForPlanning (model: Model) =
         if model.Session.Stage <> Ready then
@@ -1536,6 +1593,47 @@ module ControllerState =
                             "VR baseline planning requested; both arms move only after review and explicit Start." ] },
                 [ SendArmCommand(PlanArmAction action) ]
             | Error error -> { model with Error = Some error }, []
+        | NudgeJointStep(side, joint, direction) when model.JointNudge.IsNone ->
+            match model.Arms.Telemetry, jointNudgeStep model with
+            | Some arm, Ok step ->
+                let delta = if direction = IncreaseAngle then step else -step
+
+                let request =
+                    { Id = Guid.NewGuid()
+                      Generation = arm.Generation
+                      Epoch = arm.Epoch
+                      ModelId = arm.ModelId
+                      Side = side
+                      Joint = joint
+                      Delta = delta
+                      Measured = arm.Measured
+                      RequestedAt = Stopwatch.GetTimestamp()
+                      OperatorToken = model.Operator.Token
+                      TableMode = model.Workspace.TableMode
+                      HeightEnabled = model.Workspace.TipHeightEnabled
+                      TableHeight = model.Policy.TableHeight
+                      TableFootprint = model.Policy.TableFootprint }
+
+                let action = AdjustJoint(side, joint, delta)
+
+                { model with
+                    JointNudge = Some(PlanningJointNudge(request, false))
+                    Error = None
+                    ArmProposal = ProposedArmAction(action, "One-click joint step") },
+                [ SendJointNudgeCommand(request.Id, PlanArmAction action) ]
+            | _, Error reason -> { model with Error = Some reason }, []
+            | _ ->
+                { model with
+                    Error = Some "Select Arms and wait for holding arms before nudging a joint." },
+                []
+        | NudgeJointStep _ -> model, []
+        | JointNudgeCommandQueued(id, Error reason) when
+            model.JointNudge |> Option.exists (fun value -> value.Request.Id = id)
+            ->
+            { model with
+                JointNudge = None
+                Error = Some reason },
+            [ StopArms ]
         | PlanJointStep(side, joint, direction) ->
             match model.Arms.Telemetry, JointControl.stepRadians model.JointStepDegrees with
             | Some telemetry, Ok step when
@@ -1731,7 +1829,8 @@ module ControllerState =
             []
         | ArmCommandQueued(_, Ok()) -> model, []
         | StartReviewedPlan when
-            (model.ClearWorkspace || OperatorPolicy.armsReady model)
+            model.JointNudge.IsNone
+            && (model.ClearWorkspace || OperatorPolicy.armsReady model)
             && not (Preparation.blocksTasks model.Workspace.Preparation)
             ->
             match model.Arms.Telemetry with
@@ -1830,10 +1929,129 @@ module ControllerState =
             [ StopWheels; StopArms; DisconnectSession ]
         | _ -> model, []
 
+    let private synchronizeJointNudge message (model: Model) effects =
+        match model.JointNudge with
+        | None -> model, effects
+        | Some pending ->
+            let request = pending.Request
+
+            let cancel reason =
+                { model with
+                    JointNudge = None
+                    Error = reason |> Option.orElse model.Error },
+                (if List.contains StopArms effects then
+                     effects
+                 else
+                     StopArms :: effects)
+
+            let cancelled =
+                match message with
+                | CancelJointNudge
+                | Stop
+                | Disconnect
+                | ControlStopObserved _
+                | SelectRobotMode _
+                | PlanJointStep _
+                | ApplyArmProposal
+                | PlanSdkRestPose
+                | PlanTrainingReadyPose
+                | SelectPose _
+                | JointStepDegreesChanged _ -> true
+                | _ -> false
+
+            let environmentChanged =
+                model.Operator.Token <> request.OperatorToken
+                || model.Workspace.TableMode <> request.TableMode
+                || model.Workspace.TipHeightEnabled <> request.HeightEnabled
+                || model.Policy.TableHeight <> request.TableHeight
+                || model.Policy.TableFootprint <> request.TableFootprint
+
+            if cancelled || List.contains StopArms effects then
+                cancel None
+            elif model.Session.Stage <> Ready || model.Workspace.Run.IsSome || environmentChanged then
+                cancel None
+            else
+                match model.Arms.Telemetry with
+                | None -> cancel None
+                | Some arm when
+                    arm.Generation <> request.Generation
+                    || arm.Epoch <> request.Epoch
+                    || arm.ModelId <> request.ModelId
+                    || not arm.Enabled
+                    || arm.Fault.IsSome
+                    ->
+                    cancel (Some arm.Reason)
+                | Some arm ->
+                    let waiting =
+                        match pending with
+                        | MovingJointNudge _ -> false
+                        | _ -> true
+
+                    if waiting && Stopwatch.GetElapsedTime(request.RequestedAt).TotalSeconds > 30. then
+                        cancel (Some "Joint step timed out before movement; click again to retry.")
+                    else
+                        match pending, arm.Phase, arm.Plan with
+                        | PlanningJointNudge(_, _), PlanningArms, _ ->
+                            { model with
+                                JointNudge = Some(PlanningJointNudge(request, true)) },
+                            effects
+                        | PlanningJointNudge(_, true), ReadyArmPlan, Some plan ->
+                            let index = ArmJoint.index request.Joint + (if request.Side = LeftArm then 0 else 7)
+                            let observed = ArmPose.values request.Measured
+                            let start = ArmPose.values plan.Start
+                            let target = ArmPose.values plan.Target
+
+                            let matches =
+                                plan.Epoch = request.Epoch
+                                && plan.ModelId = request.ModelId
+                                && List.forall2 (fun a b -> abs (a - b) <= 0.2 * Math.PI / 180.) observed start
+                                && (List.zip start target
+                                    |> List.mapi (fun i (a, b) ->
+                                        abs ((b - a) - (if i = index then request.Delta else 0.)) <= 1e-7)
+                                    |> List.forall id)
+
+                            if matches then
+                                { model with
+                                    JointNudge = Some(StartingJointNudge(request, plan.Id)) },
+                                effects @ [ SendJointNudgeCommand(request.Id, StartArmPlan plan.Id) ]
+                            else
+                                cancel (Some "Joint step plan changed; movement cancelled. Click again to retry.")
+                        | PlanningJointNudge(_, true), HoldingArms, _ -> cancel (Some arm.Reason)
+                        | StartingJointNudge(_, planId), MovingArms, Some plan when plan.Id = planId ->
+                            { model with
+                                JointNudge = Some(MovingJointNudge(request, planId)) },
+                            effects
+                        | StartingJointNudge _, HoldingArms, _ -> cancel (Some arm.Reason)
+                        | MovingJointNudge _, HoldingArms, None ->
+                            let error =
+                                if arm.Reason.StartsWith("Target reached", StringComparison.Ordinal) then
+                                    model.Error
+                                else
+                                    Some arm.Reason
+
+                            { model with
+                                JointNudge = None
+                                Error = error },
+                            effects
+                        | _, phase, _ when
+                            List.contains
+                                phase
+                                [ ReadOnlyArms
+                                  EnablingArms
+                                  FaultedArms
+                                  OperatorWheelHold
+                                  NavigationHoldingArms
+                                  PositioningHoldingArms ]
+                            ->
+                            cancel (Some arm.Reason)
+                        | _ -> model, effects
+
     let update message model =
         let updated, effects =
             PolicyState.tryUpdate message model
             |> Option.defaultWith (fun () -> updateCore message model)
+
+        let updated, effects = synchronizeJointNudge message updated effects
 
         let reset =
             match message with
@@ -2006,7 +2224,15 @@ module ControllerEffects =
             | PrepareNavigationBase(generation, pose) ->
                 Cmd.ofMsg (NavigationCommandFinished(runtime.PrepareNavigation(generation, pose)))
             | ExecuteNavigationStep step -> Cmd.ofMsg (NavigationCommandFinished(runtime.StartNavigation step))
-            | SendArmCommand armCommand ->
+            | SendArmCommand _
+            | SendJointNudgeCommand _ ->
+                let armCommand, completed =
+                    match effect with
+                    | SendJointNudgeCommand(id, armCommand) ->
+                        armCommand, (fun result -> JointNudgeCommandQueued(id, result))
+                    | SendArmCommand armCommand -> armCommand, (fun result -> ArmCommandQueued(armCommand, result))
+                    | _ -> failwith "Arm command effect expected"
+
                 let planned =
                     match armCommand with
                     | PlanArmAction action -> Some(action, SdkPlanner, FullChecks)
@@ -2024,13 +2250,10 @@ module ControllerEffects =
                     with
                     | _, _ when model.Workspace.TipHeightEnabled && not model.Workspace.TipHeightSupported ->
                         Cmd.ofMsg (
-                            ArmCommandQueued(
-                                armCommand,
-                                Error "Reconnect the matching adapter for scene height clearance support."
-                            )
+                            completed (Error "Reconnect the matching adapter for scene height clearance support.")
                         )
                     | Error reason, _
-                    | _, Error reason -> Cmd.ofMsg (ArmCommandQueued(armCommand, Error reason))
+                    | _, Error reason -> Cmd.ofMsg (completed (Error reason))
                     | Ok table, Ok minimum ->
                         let table = if model.Workspace.TableMode = ModelLed then None else table
 
@@ -2043,18 +2266,10 @@ module ControllerEffects =
                                   Planner = planner
                                   Checks = checks }
 
-                        Cmd.OfAsync.perform arms.TrySubmitAsync wire (fun result ->
-                            ArmCommandQueued(armCommand, result))
+                        Cmd.OfAsync.perform arms.TrySubmitAsync wire completed
                 | Some _, _ when model.Workspace.TipHeightEnabled ->
-                    Cmd.ofMsg (
-                        ArmCommandQueued(
-                            armCommand,
-                            Error "Select Arms mode before planning with scene height clearance."
-                        )
-                    )
-                | _ ->
-                    Cmd.OfAsync.perform arms.TrySubmitAsync armCommand (fun result ->
-                        ArmCommandQueued(armCommand, result))
+                    Cmd.ofMsg (completed (Error "Select Arms mode before planning with scene height clearance."))
+                | _ -> Cmd.OfAsync.perform arms.TrySubmitAsync armCommand completed
             | InterpretArmRequest(id, settings, request) ->
                 Cmd.OfTask.perform
                     (fun () ->
@@ -2122,7 +2337,8 @@ module ControllerEffects =
                                 | StopArms ->
                                     arms.Stop()
                                     return Ok()
-                                | SendArmCommand _ -> return Ok()
+                                | SendArmCommand _
+                                | SendJointNudgeCommand _ -> return Ok()
                                 | SaveArmWorkspace value ->
                                     workspace.Save value
                                     return Ok()

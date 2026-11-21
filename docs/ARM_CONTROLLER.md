@@ -102,13 +102,27 @@ when the operator requests a plan.
 
 ## Individual joint control
 
-Under **Manual joint control**, enter a step in degrees (default 1°, maximum 5°).
-Each arm has − / + buttons for shoulder_1, shoulder_2, shoulder_3, elbow,
-wrist_1, wrist_2, and wrist_3. These buttons plan a single joint change from the
-fresh measured pose. All other joints keep their legal held positions. Review
-the joint targets and duration, then press **Start reviewed plan** to move.
-No Cosmos request is needed. Repeated planning clicks do not accumulate queued
-motion. Stop invalidates the plan and retains holding torque.
+Open **Setup → Advanced → Joint controls** or **Set pose → Advanced → Joint controls**.
+Use **Enable joint controls** in the panel to park the base and prepare current-pose
+arm hold without navigating away. Selecting Arms also prepares this hold. A short
+status explains any unavailable controls. **Step per click (degrees)** is the
+signed angle change requested by each − / + click: 1 means 1°, and 0.5 means half a
+degree (default 1°, maximum 5°).
+Each − / + click explicitly requests one joint nudge: plan and independently validate
+from fresh robot measurements, execute the accepted step, then hold. There is no
+separate Start or review checkbox for nudges. Other joints and grippers retain their
+held positions. No Cosmos request is needed.
+
+A fixed-height bottom status area shows Planning, Starting, Moving and failures;
+long messages scroll inside that area. Pop-up notifications appear at the bottom
+right above Freeze / Hold. The activation slot, step field and fixed joint-button
+columns retain their positions across status, error and telemetry updates.
+Additional steps are disabled until completion; clicks do not queue or accumulate. The session-local intent is bound
+to the robot generation, epoch, model, requested joint/delta and scene settings.
+Only a matching plan after the planning acknowledgement can start, exactly once.
+Stop, Freeze, focus loss, mode/session changes, scene edits, failures or an expired
+30-second waiting intent cancel the pending step; late replies cannot restart it.
+The ordinary plan-only API and reviewed Start remain available for other arm tools.
 
 Joint steps use a smooth joint-space trajectory with the same velocity,
 acceleration, tip-speed, collision, stationary-base, and expiry checks as other
@@ -509,11 +523,14 @@ this panel.
 
 The unchecked default retains normal scene validation. Checked, the exception
 omits estimated table footprint, height-floor and depth obstacles for that pose
-only. It does not change task settings. VR ready and ordinary Table ready keep their fixed targets. Splayed Table ready
+only. It also removes the inferred endpoint-based forward ceiling and the
+starting-gripper no-lowering rule. Compact forward sweep remains a ranking
+preference. Side/rear corridor, physical arm floor, self-collision and open-jaw
+cross-arm checks remain enforced. Preview reports the actual finite swept bounds. It does not change task settings. VR ready and ordinary Table ready keep their fixed targets. Splayed Table ready
 retains height-dependent endpoint selection from the validated scene setting,
 with 15 mm settling reserve above the live floor; an override does not certify
 clearance along the route. Both planner and adapter bind
-`set_pose_scene_override_v2` into the accepted plan and preview. Unsupported
+`set_pose_scene_override_v3` into the accepted plan and preview. Unsupported
 adapters reject it. The checkbox clears on disconnect and cannot change during
 planning or movement; changing it discards the old preview.
 
@@ -574,3 +591,24 @@ this commissioning reference before motor calibration or hardware changes.
 This is an adapter-local compatibility bridge for the qualified SDK's private
 offset storage, not a general SDK calibration API. Full trajectory validation,
 contact checks, live tracking and configured remote-link timeout remain active.
+
+### Table-ready tracking and stop reporting, 20 November 2026
+
+The reported clear VR-to-Table-ready start is covered by replay tests, including
+its interrupted posture. Explicit scene override v3 omits the inferred forward
+ceiling and initial-gripper no-lowering rule while retaining mechanical checks.
+Table-ready retiming limits both elbow target rates to 0.015 rad/s after a live
+right-elbow tracking stop; other joint/tip limits and the hard 2-degree live stop
+remain unchanged. Annotated Moving status (including target-surface height) now
+ends on held telemetry and raises the existing error notification on a stop.
+No stopped trajectory resumes automatically; a fresh explicit Move is required.
+
+Live verification on SDK 0.2.47 completed the splayed Table-ready move from the
+interrupted posture. The robot reported Target reached / Holding, maximum joint
+error 0.85 degrees and no fault. FK of the measured endpoint gave a lowest elbow
+surface of 0.60083 m and lowest gripper surface of 0.65830 m, above the configured
+0.580 m scene minimum. These are model-derived heights in the current robot frame.
+
+Final verification: 598 F# tests passed; 575 Python tests passed with 17 optional
+runtime tests skipped. Fantomas and the benchmark consumer build passed. The
+matching Release app and adapter were loaded and the physical move completed.

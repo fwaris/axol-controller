@@ -585,28 +585,28 @@ module ViewTests =
             let row =
                 window.GetVisualDescendants()
                 |> Seq.pick (function
-                    | :? WrapPanel as panel when
-                        panel.Children
-                        |> Seq.exists (function
-                            | :? SelectableTextBlock as text ->
-                                text.Text
-                                |> Option.ofObj
-                                |> Option.exists (fun value -> value.StartsWith("wrist_2  "))
-                            | _ -> false)
-                        ->
-                        Some panel
+                    | :? Grid as panel when panel.Name = "joint-LeftArm-Wrist2" -> Some panel
                     | _ -> None)
 
             let increase =
-                row.Children
+                row.GetVisualDescendants()
                 |> Seq.pick (function
                     | :? Button as button when string button.Content = "+" -> Some button
                     | _ -> None)
 
             Assert.True increase.IsEnabled
             increase.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-            Assert.Contains(PlanJointStep(LeftArm, Wrist2, IncreaseAngle), pending.ToArray())
+            Assert.Contains(NudgeJointStep(LeftArm, Wrist2, IncreaseAngle), pending.ToArray())
             drain ()
+            Assert.True model.JointNudge.IsSome
+
+            Assert.DoesNotContain(
+                window.GetVisualDescendants(),
+                fun item ->
+                    match item with
+                    | :? Button as button -> string button.Content = "+" && button.IsEnabled
+                    | _ -> false
+            )
 
             match model.ArmProposal with
             | ProposedArmAction(AdjustJoint(LeftArm, Wrist2, delta), _) ->
@@ -1044,11 +1044,92 @@ module ViewTests =
                             window.ArmSnapshot.Telemetry
                             |> Option.exists (fun arm -> arm.Phase = ReadOnlyArms))
 
-                        (button "Arms").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        (button "Setup").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
+
+                        for name in [ "SetupAdvanced"; "JointControls" ] do
+                            let group =
+                                window.GetVisualDescendants()
+                                |> Seq.pick (function
+                                    | :? Expander as item when item.Name = name -> Some item
+                                    | _ -> None)
+
+                            group.IsExpanded <- true
+                            Dispatcher.UIThread.RunJobs()
+
+                        waitFor "Joint control activation did not become available" (fun () ->
+                            (button "Enable joint controls").IsEnabled)
+
+                        Assert.True(
+                            window.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? SelectableTextBlock as item -> item.Text = "Step per click (degrees)"
+                                | _ -> false)
+                        )
+
+                        (button "Enable joint controls")
+                            .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         waitFor "Arms mode did not prepare current-pose hold" (fun () ->
                             window.ArmSnapshot.Telemetry
                             |> Option.exists (fun arm -> arm.Enabled && arm.Phase = HoldingArms))
+
+                        // Exercise the real one-click path through the app, planning
+                        // host, adapter validation, Start and execution receipts.
+                        let beforeNudge = window.ArmSnapshot.Telemetry.Value.Measured.Left[4]
+                        (button "Setup").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
+
+                        for name in [ "SetupAdvanced"; "JointControls" ] do
+                            let group =
+                                window.GetVisualDescendants()
+                                |> Seq.pick (function
+                                    | :? Expander as item when item.Name = name -> Some item
+                                    | _ -> None)
+
+                            group.IsExpanded <- true
+                            Dispatcher.UIThread.RunJobs()
+
+                        let jointRow =
+                            window.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? Grid as panel when panel.Name = "joint-LeftArm-Wrist1" -> Some panel
+                                | _ -> None)
+
+                        let nudge =
+                            jointRow.GetVisualDescendants()
+                            |> Seq.pick (function
+                                | :? Button as item when string item.Content = "+" -> Some item
+                                | _ -> None)
+
+                        Assert.True nudge.IsEnabled
+                        nudge.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
+
+                        Assert.DoesNotContain(
+                            window.GetVisualDescendants(),
+                            fun item ->
+                                match item with
+                                | :? Button as button -> string button.Content = "+" && button.IsEnabled
+                                | _ -> false
+                        )
+
+                        waitFor "One-click joint nudge never started" (fun () ->
+                            window.ArmSnapshot.Telemetry
+                            |> Option.exists (fun arm -> arm.Phase = MovingArms))
+
+                        waitFor "One-click joint nudge did not move and hold" (fun () ->
+                            window.ArmSnapshot.Telemetry
+                            |> Option.exists (fun arm ->
+                                arm.Phase = HoldingArms
+                                && arm.Plan.IsNone
+                                && abs (arm.Measured.Left[4] - beforeNudge - System.Math.PI / 180.) < 0.001))
+
+                        waitFor "Joint buttons stayed disabled after holding" (fun () ->
+                            window.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? Button as item -> string item.Content = "+" && item.IsEnabled
+                                | _ -> false))
 
                         (button "Wheels").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
@@ -1374,6 +1455,163 @@ module ViewTests =
             finally
                 window.Close()
 
+    let private findLayoutControl<'a when 'a :> Control> (root: Control) name : 'a =
+        root.GetVisualDescendants()
+        |> Seq.pick (function
+            | :? Control as item when item.Name = name -> Some(item :?> 'a)
+            | _ -> None)
+
+    let private assertJointControlsDoNotJump () =
+        for width, height in [ 1000., 730.; 1360., 940.; 1600., 760. ] do
+            let initial = TaskFixtures.ready ReviewInference
+            let arm = initial.Arms.Telemetry.Value
+
+            let ready =
+                { initial with
+                    Policy =
+                        { initial.Policy with
+                            Stage = PolicyDisconnected }
+                    Workspace =
+                        { initial.Workspace with
+                            Page = SetupPage
+                            Compact = width < 1200. }
+                    PosePanel =
+                        { initial.PosePanel with
+                            Expanded = Set.ofList [ "SetupAdvanced"; "JointControls" ] }
+                    Operator =
+                        { initial.Operator with
+                            Supported = true
+                            Stage = OperatorReady ArmsMode } }
+
+            let pending, _ =
+                ControllerState.update (NudgeJointStep(LeftArm, Wrist1, IncreaseAngle)) ready
+
+            let request = pending.JointNudge.Value.Request
+
+            let progress: Axol.Motion.PlanningUpdate =
+                { Generation = arm.Generation
+                  Epoch = arm.Epoch
+                  Progress =
+                    { RequestId = "layout-test"
+                      Stage = "Checking the complete swept trajectory"
+                      Completed = 10
+                      Total = 100 } }
+
+            let planning =
+                { pending with
+                    Arms = ArmsConnected { arm with Phase = PlanningArms }
+                    AppPlanningProgress = Some progress }
+
+            let before =
+                { ready with
+                    ClearWorkspace = false
+                    Operator =
+                        { ready.Operator with
+                            Stage = OperatorInactive }
+                    Arms =
+                        ArmsConnected
+                            { arm with
+                                Enabled = false
+                                Phase = ReadOnlyArms } }
+
+            let states =
+                [ ready
+                  planning
+                  { pending with
+                      JointNudge = Some(StartingJointNudge(request, System.Guid.NewGuid())) }
+                  { pending with
+                      JointNudge = Some(MovingJointNudge(request, System.Guid.NewGuid()))
+                      Arms = ArmsConnected { arm with Phase = MovingArms } }
+                  { ready with
+                      Error = Some(String.replicate 40 "Detailed failure with enough text to require scrolling. ") }
+                  { ready with
+                      Arms =
+                          ArmsConnected
+                              { arm with
+                                  Measured =
+                                      { arm.Measured with
+                                          Left = [ -1.745; -1.; 0.; 1.; -1.745; 0.; 0. ] } } }
+                  before
+                  ready ]
+
+            let host = ContentControl()
+            let observation = ObservationPanel(StackPanel(), MotionCanvas())
+            let mutable previous = None
+
+            let render model =
+                observation.Update(model, ignore)
+                let view = WorkspaceView.view model ignore observation
+                Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some view)
+                previous <- Some view
+                Dispatcher.UIThread.RunJobs()
+
+            let window = Window(Content = host, Width = width, Height = height)
+
+            let position (item: Control) =
+                item.TranslatePoint(Point(0., 0.), window) |> Option.ofNullable |> Option.get
+
+            try
+                window.Show()
+                render ready
+                let focused = findLayoutControl<Button> host "nudge-LeftArm-Wrist1-IncreaseAngle"
+
+                let scroll =
+                    host.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? ScrollViewer as item when
+                            item.GetVisualDescendants()
+                            |> Seq.exists (function
+                                | :? Expander as group -> group.Name = "JointControls"
+                                | _ -> false)
+                            ->
+                            Some item
+                        | _ -> None)
+
+                let desired =
+                    scroll.Offset.Y + (position focused).Y
+                    - (position scroll).Y
+                    - scroll.Viewport.Height * 0.5
+
+                scroll.Offset <- Vector(0., max 0. desired)
+                Dispatcher.UIThread.RunJobs()
+                focused.Focus() |> ignore
+                Dispatcher.UIThread.RunJobs()
+                let joint = position focused
+                Assert.InRange(joint.Y, 0., height - WorkspaceView.StatusAreaHeight)
+                let freeze = position (findLayoutControl<Button> host "FreezeRobot")
+                let enabled = position (findLayoutControl<Button> host "EnableJointControls")
+                let step = position (findLayoutControl<TextBox> host "JointStepDegrees")
+
+                let offset = scroll.Offset
+
+                for index, state in List.indexed states do
+                    render state
+
+                    let unchanged (expected: Point) (actual: Point) =
+                        let footerBounds = (findLayoutControl<Border> host "WorkspaceFooter").Bounds
+
+                        Assert.True(
+                            abs (expected.X - actual.X) <= 0.01 && abs (expected.Y - actual.Y) <= 0.01,
+                            $"{width}x{height} state {index}: {expected} -> {actual}; offset {offset} -> {scroll.Offset}; footer {footerBounds}"
+                        )
+
+                    unchanged joint (position (findLayoutControl<Button> host "nudge-LeftArm-Wrist1-IncreaseAngle"))
+                    unchanged enabled (position (findLayoutControl<Button> host "EnableJointControls"))
+                    unchanged step (position (findLayoutControl<TextBox> host "JointStepDegrees"))
+                    unchanged freeze (position (findLayoutControl<Button> host "FreezeRobot"))
+                    Assert.Equal(offset, scroll.Offset)
+
+                    Assert.Equal(
+                        WorkspaceView.StatusAreaHeight,
+                        (findLayoutControl<Border> host "WorkspaceFooter").Bounds.Height
+                    )
+
+                    if state.Error.IsSome then
+                        let status = findLayoutControl<ScrollViewer> host "WorkspaceStatus"
+                        Assert.True(status.Extent.Height > status.Viewport.Height)
+            finally
+                window.Close()
+
     [<Fact>]
     let ``desktop renders and reconnects with cameras without enabling hardware`` () =
         AppBuilder
@@ -1383,6 +1621,7 @@ module ViewTests =
             .SetupWithoutStarting()
         |> ignore
 
+        assertJointControlsDoNotJump ()
         EndpointToleranceViewTests.``endpoint setting renders consistently and cannot edit an online session`` ()
         assertGripperClearanceSurvivesRestart ()
         assertTaskCardsKeepTheirIdentityAfterEditing ()
@@ -1498,6 +1737,21 @@ module ViewTests =
         Assert.Contains("SSH password", notification.Message)
         Assert.Equal(System.TimeSpan.Zero, notification.Expiration)
         Assert.True(errorToast.IsEffectivelyVisible)
+
+        let freezeButton =
+            window.GetVisualDescendants()
+            |> Seq.pick (function
+                | :? Button as button when button.Name = "FreezeRobot" -> Some button
+                | _ -> None)
+
+        let toastOrigin = errorToast.TranslatePoint(Point(0., 0.), window).Value
+        let freezeOrigin = freezeButton.TranslatePoint(Point(0., 0.), window).Value
+
+        Assert.True(
+            toastOrigin.Y + errorToast.Bounds.Height <= freezeOrigin.Y,
+            "Bottom notifications must not cover Freeze / Hold"
+        )
+
         errorDetails.Focus() |> ignore
         errorDetails.SelectAll()
         Assert.Equal(errorDetails.Text, errorDetails.SelectedText)

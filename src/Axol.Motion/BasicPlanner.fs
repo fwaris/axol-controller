@@ -12,10 +12,10 @@ module BasicPlanner =
         | Ok value -> value
         | Error error -> invalidOp error
 
-    let private timingAtScale scale (model: MotionModel) (points: float list list) maximum cancellation =
+    let private timingAtScale scale velocities (model: MotionModel) (points: float list list) maximum cancellation =
         let limits =
             { Rate = 120
-              Velocity = List.replicate 14 (0.1 * scale)
+              Velocity = velocities
               Acceleration = List.replicate 14 (0.2 * scale * scale)
               TipSpeed = 0.02 * scale
               MaxSegmentSeconds = 150.
@@ -25,12 +25,20 @@ module BasicPlanner =
         |> require
 
     let timing (model: MotionModel) (points: float list list) maximum cancellation =
-        timingAtScale 1. model points maximum cancellation
+        timingAtScale 1. (List.replicate 14 0.1) model points maximum cancellation
 
     /// Table-ready moves allow extra settling time for the compliant SDK controller.
     /// Retiming changes the validated schedule; it never relaxes tracking limits.
     let tableReadyTiming (model: MotionModel) (points: float list list) maximum cancellation =
-        timingAtScale 0.5 model points maximum cancellation
+        timingAtScale 0.5 (List.replicate 14 0.05) model points maximum cancellation
+
+    /// Preparation routes can subdivide long stages while preserving their limits.
+    let tableReadyTrackingTiming (model: MotionModel) (points: float list list) maximum cancellation =
+        // The live right elbow accumulated two degrees of lag during the
+        // previous 0.05 rad/s route. Retime both elbows more slowly; retain
+        // the same path, hard tracking stop and all other motion ceilings.
+        let velocities = List.init 14 (fun index -> if index % 7 = 3 then 0.015 else 0.05)
+        timingAtScale 0.5 velocities model points maximum cancellation
 
     let private allowedTarget (model: MotionModel) (target: float list) =
         if target.Length <> 14 || not (List.forall Double.IsFinite target) then

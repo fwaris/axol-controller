@@ -268,6 +268,7 @@ module PreparationPlanner =
             let raising = kind = "preparation_raise"
 
             let destination = DefaultPose.parse kind
+            let sceneOverride = PoseSceneOverride.enabled action
 
             if not raising && kind <> "preparation_unfold" && destination.IsNone then
                 invalidArg "kind" "Unknown preparation operation"
@@ -342,7 +343,9 @@ module PreparationPlanner =
                 |> _.Z
 
             let reference =
-                if raising then
+                if sceneOverride then
+                    { Tips = []; Grippers = Map.empty }
+                elif raising then
                     references
                 elif destination.IsSome then
                     let endpoint = MotionGeometry.references model goals.Head goals.Head
@@ -379,22 +382,16 @@ module PreparationPlanner =
                 invalidArg "corridor" "Preparation exceeds the confirmed corridor"
 
             let limitsFor goal : SweepLimits =
-                { Forward = max startBounds.Forward (MotionGeometry.bounds model goal).Forward + 0.02
+                { Forward =
+                    if sceneOverride then
+                        Double.PositiveInfinity
+                    else
+                        max startBounds.Forward (MotionGeometry.bounds model goal).Forward + 0.02
                   Side = side
                   Rear = rear
                   Floor = floor }
 
-            let broad =
-                { Forward =
-                    max
-                        startBounds.Forward
-                        (goals
-                         |> List.map (fun goal -> (MotionGeometry.bounds model goal).Forward)
-                         |> List.max)
-                    + 0.02
-                  Side = side
-                  Rear = rear
-                  Floor = floor }
+            let broad = goals |> List.map limitsFor |> List.maxBy _.Forward
 
             let requestId = MotionJson.text (action.GetProperty "request_id")
 
@@ -510,7 +507,7 @@ module PreparationPlanner =
                                 try
                                     let retime =
                                         if destination |> Option.exists DefaultPose.isTable then
-                                            BasicPlanner.tableReadyTiming
+                                            BasicPlanner.tableReadyTrackingTiming
                                         else
                                             BasicPlanner.timing
 
@@ -831,6 +828,15 @@ module PreparationPlanner =
                         CarryPolicy.rank (fun (bounds, _, _, _) -> bounds) (fun (_, trajectory, _, _) ->
                             trajectory.Duration))
                 |> List.head
+
+            // An explicit scene override keeps compactness as a ranking preference,
+            // not an inferred endpoint-based obstruction. Publish finite actual bounds.
+            let limits =
+                if sceneOverride then
+                    { limits with
+                        Forward = bounds.Forward + 0.000001 }
+                else
+                    limits
 
             emit "Plan calculated; waiting for robot acceptance" 1 1
             let samples = trajectory.Positions |> List.toArray
