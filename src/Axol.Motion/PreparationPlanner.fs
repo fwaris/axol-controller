@@ -1,6 +1,7 @@
 namespace Axol.Motion
 
 open System
+open System.Collections.Generic
 open System.Text.Json
 open System.Threading
 open FSharp.Control
@@ -424,6 +425,7 @@ module PreparationPlanner =
             | None -> ()
 
             let errors = ResizeArray<string>()
+            let checkedLiftRoutes = HashSet<float list list>()
             let mutable fullyChecked = 0
 
             let mutable accepted
@@ -461,7 +463,7 @@ module PreparationPlanner =
                 | :? InvalidOperationException as error -> Choice2Of2 error.Message
                 | :? ArgumentException as error -> Choice2Of2 error.Message
 
-            let evaluateBatch points =
+            let evaluateBatch checkLimit points =
                 async {
                     let! results = mapCandidates workers token tryCandidate points
 
@@ -489,7 +491,7 @@ module PreparationPlanner =
                                                 let _, _, _, cost = candidate.Score in cost)))
 
                     for candidate in candidates do
-                        if fullyChecked < 8 then
+                        if fullyChecked < checkLimit then
                             token.ThrowIfCancellationRequested()
 
                             let dominated =
@@ -500,7 +502,7 @@ module PreparationPlanner =
                                                               + (if destination.IsSome then 1e-7 else 0.05)
                                                               + 1e-9
 
-                            if not dominated then
+                            if not dominated && (not liftFirst || checkedLiftRoutes.Add candidate.Points) then
                                 fullyChecked <- fullyChecked + 1
                                 emit "Retiming and checking complete trajectories" fullyChecked 8
 
@@ -555,21 +557,23 @@ module PreparationPlanner =
                     return not accepted.IsEmpty
                 }
 
-            let evaluate points =
+            let evaluateUpTo checkLimit points =
                 let rec batches remaining =
                     async {
                         match remaining with
                         | [] -> return not accepted.IsEmpty
                         | batch :: rest ->
-                            let! found = evaluateBatch batch
+                            let! found = evaluateBatch checkLimit batch
 
-                            if found || fullyChecked >= 8 then
+                            if found || fullyChecked >= checkLimit then
                                 return found
                             else
                                 return! batches rest
                     }
 
                 points |> List.chunkBySize 96 |> batches
+
+            let evaluate points = evaluateUpTo 8 points
 
             let tails prefixes =
                 [ for prefix in prefixes do
@@ -647,7 +651,50 @@ module PreparationPlanner =
                                 |> List.concat
                     }
 
-                let! _ = evaluate selectedRoutes
+                // Reserve part of the full-path validation budget for retargeting.
+                let! _ = evaluateUpTo (if liftFirst then 4 else 8) selectedRoutes
+
+                if liftFirst && accepted.IsEmpty && fullyChecked < 8 then
+                    emit "Checking retargeted elbow lifts" 0 1
+                    let goal = List.exactlyOne goals
+
+                    let! candidates =
+                        [ 0.06, 0.09, 0.60
+                          0.04, 0.09, 0.60
+                          0.02, 0.09, 0.60
+                          0.04, 0.09, 0.45
+                          0.02, 0.06, 0.60
+                          0.02, 0.09, 0.45 ]
+                        |> mapCandidates workers token (fun (height, outward, orientationFraction) ->
+                            try
+                                let lift =
+                                    TableReadyLift.retargetedLiftPoints
+                                        model
+                                        start
+                                        goal
+                                        height
+                                        outward
+                                        orientationFraction
+                                        token
+
+                                Ok(lift @ [ goal ], limitsFor goal)
+                            with
+                            | :? OperationCanceledException as error -> raise error
+                            | :? InvalidOperationException as error -> Error error.Message)
+
+                    let routes =
+                        candidates
+                        |> List.choose (function
+                            | Ok route -> Some route
+                            | Error error ->
+                                errors.Add("Retargeted lift: " + error)
+                                None)
+
+                    let! _ = evaluateUpTo 6 routes
+
+                    if accepted.IsEmpty then
+                        let! _ = evaluate selectedRoutes
+                        ()
 
                 // Give a hand room to pass a local return mid-sweep. Both endpoints
                 // stay exact. The ordinary shortlist, retiming and swept checks apply.

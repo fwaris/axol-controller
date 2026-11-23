@@ -100,6 +100,55 @@ module TableReadyLiftTests =
         |> ignore
 
     [<Fact>]
+    let ``Retargeted lift raises the recorded low elbows before retracting the hands`` () =
+        let model = model ()
+
+        let start =
+            [ -0.567778945
+              -0.1224347949
+              -0.0009922981262
+              2.476677895
+              0.0151143074
+              0.4017645121
+              -0.137260437
+              0.5662449598
+              0.08600327373
+              -0.00435423851
+              -2.387708187
+              0.1406047344
+              -0.854957521
+              0.1055979729 ]
+
+        let action = action model
+        let request = Fixture.json {| start = start; action = action |}
+        let stages = ResizeArray<string>()
+
+        let result =
+            MotionPlanning.plan
+                MotionPlanning.defaults
+                model
+                request
+                (Fixture.element {| default_contact_threshold = 6. |})
+                (fun progress -> stages.Add progress.Stage)
+                CancellationToken.None
+            |> Async.RunSynchronously
+
+        Assert.Contains("Checking retargeted elbow lifts", stages)
+        let path = Fixture.rows "path" result
+        let order = result.GetProperty("preparation_preview").GetProperty "motion_order"
+
+        let liftEnd =
+            int (Math.Round(order.GetProperty("lift_end_seconds").GetDouble() * 120.))
+
+        Assert.Equal<float list>(start, path.Head)
+        Assert.Equal<float list>(DefaultPose.targetForAction model action TableReadySplayed, List.last path)
+        TableReadyLift.checkPath model path liftEnd CancellationToken.None
+
+        for joints in List.skip liftEnd path do
+            for height in TableReadyLift.heights model joints do
+                Assert.True(height >= 0.580)
+
+    [<Fact>]
     let ``Lift-first rejects the old lowered elbow route and respects cancellation`` () =
         use fixture = read "table-lift-first-starts.json"
         let model = model ()

@@ -197,6 +197,7 @@ module TableReadyLift =
 
     let private generate
         liftOnly
+        retargetLift
         (model: MotionModel)
         (start: float list)
         (finish: float list)
@@ -265,19 +266,28 @@ module TableReadyLift =
                 let t = float step / 8.
 
                 let wanted =
-                    List.map2
-                        (fun (a: Pose) (b: Pose) ->
+                    List.map3
+                        (fun (a: Pose) (b: Pose) (destination: Pose) ->
+                            let handOrientation =
+                                match phase, retargetLift with
+                                | Lift, Some(orientationFraction, _) ->
+                                    orientation (t * orientationFraction) a.Orientation destination.Orientation
+                                | _ -> orientation t a.Orientation b.Orientation
+
                             { Position =
                                 Geometry.add a.Position (Geometry.scale t (Geometry.subtract b.Position a.Position))
-                              Orientation = orientation t a.Orientation b.Orientation })
+                              Orientation = handOrientation })
                         from
                         target
+                        final
 
                 let preferred =
-                    match phase with
-                    | Lift -> current
-                    | Transfer -> List.map2 (fun a b -> a + t * (b - a)) fromJoints finish
-                    | Settle -> finish
+                    match phase, retargetLift with
+                    | Lift, Some(_, postureFraction) ->
+                        List.map2 (fun a b -> a + t * postureFraction * (b - a)) fromJoints finish
+                    | Lift, None -> current
+                    | Transfer, _ -> List.map2 (fun a b -> a + t * (b - a)) fromJoints finish
+                    | Settle, _ -> finish
 
                 try
                     current <- solve model current wanted preferred bounds token
@@ -294,7 +304,12 @@ module TableReadyLift =
         List.ofSeq path
 
     let points model start finish height outward token =
-        generate false model start finish height outward token
+        generate false None model start finish height outward token
 
     let liftPoints model start finish height outward token =
-        generate true model start finish height outward token
+        generate true None model start finish height outward token
+
+    let retargetedLiftPoints model start finish height outward orientationFraction token =
+        // Seed IK toward the destination elbow posture while holding each hand's
+        // forward position. The destination itself stays fixed.
+        generate true (Some(orientationFraction, 0.4)) model start finish height outward token
