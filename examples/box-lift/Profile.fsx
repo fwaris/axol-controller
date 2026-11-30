@@ -1,5 +1,5 @@
-#r "../../../FsIK/src/FsIK/bin/Release/net10.0/FsIK.dll"
-#r "../../../FsIK/src/FsMotion/bin/Release/net10.0/FsMotion.dll"
+#r "../../src/Axol.Controller/bin/Release/net11.0-windows/FsIK.dll"
+#r "../../src/Axol.Controller/bin/Release/net11.0-windows/FsMotion.dll"
 
 open System
 open System.IO

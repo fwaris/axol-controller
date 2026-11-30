@@ -629,6 +629,8 @@ module PosePanelView =
         stack
             [ button "BackFromPoses" "← Back" true (PoseControls ClosePosePanel) dispatch
               text "Set pose" 20.
+              if not model.Simulation then
+                  ArmView.torqueRecovery model dispatch
               CheckBox.create
                   [ CheckBox.name "OverridePoseScene"
                     CheckBox.content "Override table/depth checks"

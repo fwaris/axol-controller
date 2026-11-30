@@ -147,6 +147,7 @@ class Bridge:
 
     async def websocket(self,stream,path):
         from websockets.asyncio.client import connect
+        from websockets.exceptions import ConnectionClosed
         try:
             async with connect(route(path,self.purpose,self.base_port),max_size=MAX_MESSAGE,max_queue=2,compression=None) as socket:
                 self.streams[stream]=(path,socket)
@@ -154,6 +155,9 @@ class Bridge:
                 async for payload in socket:
                     await self.forward_payload(stream,path,payload,first)
                     first=False
+        except ConnectionClosed:
+            if path != '/task-plan':
+                raise
         finally:
             self.streams.pop(stream,None)
             self.closed.append(stream)
@@ -181,9 +185,13 @@ class Bridge:
             self.streams.pop(stream,None);writer.close();await writer.wait_closed()
             await self.send(stream,3);self.sequences.pop(stream,None)
 
+    async def next_fragment(self):
+        return await self.incoming.get()
+
     async def dispatch(self):
+        from websockets.exceptions import ConnectionClosed
         while not self.stopped.is_set():
-            completed=self.assembler.accept(await self.incoming.get())
+            completed=self.assembler.accept(await self.next_fragment())
             if completed is None:continue
             stream,kind,binary,data=completed
             if kind==1:
@@ -201,19 +209,30 @@ class Bridge:
                 while socket is None and time.monotonic()-began<3:
                     await asyncio.sleep(.001)
                     current=self.streams.get(stream)
-                    if current is None:raise ValueError('LiveKit stream closed while opening')
+                    if current is None:
+                        if path == '/task-plan' and stream in self.closed:
+                            break
+                        raise ValueError('LiveKit stream closed while opening')
                     path,socket=current
+                if current is None:
+                    continue
                 if socket is None:raise ValueError('LiveKit local stream did not open')
                 if path=='/planner':
                     if not binary:raise ValueError('Binary planning stream required')
                     socket.write(data);await socket.drain()
                 else:
-                    if path=='/stream' and not binary and self.video_transport=='rtp_v1':
+                    if path=='/stream' and not binary and self.video_transport in ('rtp_v1','quic_v1'):
                         hello=json.loads(data)
                         if hello.get('kind')=='hello':
-                            hello['delivery']='rtp'
+                            hello['delivery']='rtp' if self.video_transport=='rtp_v1' else 'quic'
                             data=json.dumps(hello,separators=(',',':')).encode()
-                    await socket.send(data if binary else data.decode('utf-8'))
+                    try:
+                        await socket.send(data if binary else data.decode('utf-8'))
+                    except ConnectionClosed:
+                        # A rejected upload may close locally while its final data
+                        # is in flight. The websocket worker owns stream teardown.
+                        if path != '/task-plan':
+                            raise
             elif kind==3:
                 current=self.streams.pop(stream,None)
                 if current:

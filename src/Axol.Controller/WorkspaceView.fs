@@ -595,7 +595,7 @@ module WorkspaceView =
                                                  "Connect"
                                              else
                                                  "Disconnect")
-                                            true
+                                            (not model.JogPending)
                                             "#24364D"
                                             (if model.Session.Stage = Offline then
                                                  Connect
@@ -701,6 +701,24 @@ module WorkspaceView =
         let info =
             stack
                 [ label status 16. false
+                  if model.Session.Stage = Ready then
+                      let measured =
+                          model.Arms.Telemetry
+                          |> Option.filter (fun arm ->
+                              Diagnostics.Stopwatch.GetElapsedTime(arm.CapturedAt).TotalSeconds <= 1.)
+                          |> Option.bind _.LowestParts
+
+                      let heightText =
+                          match measured with
+                          | Some(left, right) ->
+                              let format (part: ArmPartHeight) =
+                                  let name = part.Part.Substring(1 + part.Part.IndexOf('_')).Replace('_', ' ')
+                                  $"{part.HeightMetres:F3} m ({name})"
+
+                              $"Lowest part · Left {format left} · Right {format right}"
+                          | None -> "Lowest part · Left — · Right —"
+
+                      label heightText 12. true
                   match model.AppPlanningProgress with
                   | Some value when model.Arms.Telemetry |> Option.exists (fun arm -> arm.Phase = PlanningArms) ->
                       let progress = value.Progress

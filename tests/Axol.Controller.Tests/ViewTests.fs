@@ -537,6 +537,7 @@ module ViewTests =
                   Plan = None
                   Fault = None
                   Reason = "Holding the measured pose"
+                  LowestParts = None
                   MaxErrorRadians = 0.0 }
 
             for epoch in 1L .. 20L do
@@ -1270,6 +1271,7 @@ module ViewTests =
               Plan = None
               Fault = None
               Reason = "Navigation hold"
+              LowestParts = None
               MaxErrorRadians = 0.0 }
 
         let robot: RobotStatus =

@@ -123,12 +123,22 @@ module ControllerView =
               label "Live transport" muted 12.0
               ComboBox.create
                   [ ComboBox.name "RealtimeTransport"
-                    ComboBox.dataItems [ "SSH tunnels"; "LiveKit · H.265 over Tailscale" ]
-                    ComboBox.selectedIndex (if settings.UseLiveKit then 1 else 0)
+                    ComboBox.dataItems
+                        [ "SSH tunnels"
+                          "LiveKit · H.265 over Tailscale"
+                          "tmo-teleop · QUIC over Tailscale" ]
+                    ComboBox.selectedIndex (
+                        match settings.Transport with
+                        | SshTunnels -> 0
+                        | LiveKit -> 1
+                        | TmoQuic -> 2
+                    )
                     ComboBox.isEnabled offline
                     ComboBox.onSelectedIndexChanged (fun index ->
-                        if index >= 0 && (index = 1) <> settings.UseLiveKit then
-                            dispatch (SettingsChanged { settings with UseLiveKit = index = 1 })) ]
+                        match List.tryItem index [ SshTunnels; LiveKit; TmoQuic ] with
+                        | Some mode when mode <> settings.Transport ->
+                            dispatch (SettingsChanged { settings with Transport = mode })
+                        | _ -> ()) ]
               :> IView
               field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
               field
@@ -358,12 +368,22 @@ module ControllerView =
               label "Live transport" muted 12.0
               ComboBox.create
                   [ ComboBox.name "RealtimeTransport"
-                    ComboBox.dataItems [ "SSH tunnels"; "LiveKit · H.265 over Tailscale" ]
-                    ComboBox.selectedIndex (if settings.UseLiveKit then 1 else 0)
+                    ComboBox.dataItems
+                        [ "SSH tunnels"
+                          "LiveKit · H.265 over Tailscale"
+                          "tmo-teleop · QUIC over Tailscale" ]
+                    ComboBox.selectedIndex (
+                        match settings.Transport with
+                        | SshTunnels -> 0
+                        | LiveKit -> 1
+                        | TmoQuic -> 2
+                    )
                     ComboBox.isEnabled offline
                     ComboBox.onSelectedIndexChanged (fun index ->
-                        if index >= 0 && (index = 1) <> settings.UseLiveKit then
-                            dispatch (SettingsChanged { settings with UseLiveKit = index = 1 })) ]
+                        match List.tryItem index [ SshTunnels; LiveKit; TmoQuic ] with
+                        | Some mode when mode <> settings.Transport ->
+                            dispatch (SettingsChanged { settings with Transport = mode })
+                        | _ -> ()) ]
               :> IView
               field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
               field

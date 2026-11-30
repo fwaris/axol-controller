@@ -192,7 +192,16 @@ module LocalServer =
             let videoTransport = EncodedRtp
 
             let session =
-                new RealtimeSession(binding, links, media, planningPort, videoTransport = videoTransport)
+                let transportLinks =
+                    links
+                    |> Map.map (fun _ (link: RoomLink) ->
+                        { Messages = link.Messages
+                          Failed = link.Failed
+                          StartAsync = fun token -> link.StartAsync token :> Task
+                          StopAsync = fun () -> link.StopAsync() :> Task
+                          Send = fun _ id seq msg lossy token -> link.SendAsync(id, seq, msg, lossy, token) :> Task })
+
+                new RealtimeSession(binding, transportLinks, Some media, planningPort, videoTransport = videoTransport)
 
             try
                 do! session.StartAsync cancellation

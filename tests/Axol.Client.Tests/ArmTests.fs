@@ -30,6 +30,7 @@ module ArmFixtures =
           Plan = None
           Fault = None
           Reason = "Read only"
+          LowestParts = None
           MaxErrorRadians = 0.0 }
 
     let request () =
@@ -399,6 +400,32 @@ module ArmTests =
             |> Encoding.UTF8.GetBytes
 
         Assert.True(ArmProtocol.decode altered |> Result.isError)
+
+    [<Fact>]
+    let ``optional lowest part telemetry preserves both arms`` () =
+        let reply =
+            System.Text.Json.Nodes.JsonNode.Parse(ArmFixtures.reply 0.0)
+            |> Option.ofObj
+            |> Option.get
+
+        let status = reply["status"] |> Option.ofObj |> Option.get
+
+        let decode () =
+            match ArmProtocol.decode (Encoding.UTF8.GetBytes(reply.ToJsonString())) with
+            | Ok result -> result.Status.LowestParts
+            | Error reason -> failwith reason
+
+        Assert.True((decode ()).IsNone)
+
+        status["lowest_arm_parts"] <-
+            System.Text.Json.Nodes.JsonNode.Parse
+                """{"left":{"part":"left_finger_1","height_m":0.584},"right":{"part":"right_elbow","height_m":0.612}}"""
+
+        match decode () with
+        | Some(left, right) ->
+            Assert.Equal("left_finger_1", left.Part)
+            Assert.Equal(0.612, right.HeightMetres)
+        | None -> failwith "Expected both heights"
 
     [<Theory>]
     [<InlineData(100, 80., true)>]

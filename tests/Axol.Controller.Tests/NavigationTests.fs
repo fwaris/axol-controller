@@ -31,6 +31,7 @@ module NavigationTests =
               Plan = None
               Fault = None
               Reason = "Target reached"
+              LowestParts = None
               MaxErrorRadians = 0. }
 
         let robot: RobotStatus =

@@ -41,6 +41,32 @@ module ArmProtocol =
     let private pose (value: JsonElement) =
         value.EnumerateArray() |> Seq.map number |> ArmPose.ofValues
 
+    let private lowestParts (status: JsonElement) =
+        let read side (value: JsonElement) =
+            match value.TryGetProperty(side: string) with
+            | true, part when part.ValueKind = JsonValueKind.Object ->
+                match part.TryGetProperty "part", part.TryGetProperty "height_m" with
+                | (true, name), (true, height) when
+                    name.ValueKind = JsonValueKind.String && height.ValueKind = JsonValueKind.Number
+                    ->
+                    match Option.ofObj (name.GetString()), height.TryGetDouble() with
+                    | Some name, (true, z) when
+                        name.Length <= 40
+                        && name.StartsWith(side + "_", StringComparison.Ordinal)
+                        && Double.IsFinite z
+                        ->
+                        Some { Part = name; HeightMetres = z }
+                    | _ -> None
+                | _ -> None
+            | _ -> None
+
+        match status.TryGetProperty "lowest_arm_parts" with
+        | true, value when value.ValueKind = JsonValueKind.Object ->
+            match read "left" value, read "right" value with
+            | Some left, Some right -> Some(left, right)
+            | _ -> None
+        | _ -> None
+
     let private points (value: JsonElement) =
         let result =
             value.EnumerateArray()
@@ -182,6 +208,7 @@ module ArmProtocol =
                       ModeActive = value.GetProperty("mode_active").GetBoolean()
                       Measured = pose (value.GetProperty "measured")
                       Target = pose (value.GetProperty "target")
+                      LowestParts = lowestParts value
                       CapturedAt =
                         Stopwatch.GetTimestamp()
                         - int64 (min age 60000.0 / 1000.0 * float Stopwatch.Frequency)

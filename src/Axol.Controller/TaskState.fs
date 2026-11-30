@@ -2314,6 +2314,7 @@ module TaskEffects =
             match message with
             | Work FreezeRobot
             | Operator PrepareJointControls
+            | Operator(PrepareSingleArmJoints _)
             | Operator(RequestOperator _) -> CancelJointNudge
             | _ -> SynchronizeJointNudge
 

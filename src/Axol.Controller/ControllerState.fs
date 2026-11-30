@@ -218,6 +218,7 @@ module OperatorStateDefaults =
 
 type OperatorMessage =
     | PrepareJointControls
+    | PrepareSingleArmJoints of ArmSide
     | RequestOperator of OperatorIntent
     | OperatorParked of Guid * Result<RobotStatus, string>
     | OperatorModelsChecked of Guid * string * string * string * ServiceReadiness * Result<unit, string>
@@ -283,6 +284,13 @@ type Model =
       ArmHistory: (string * string) list
       ArmJournal: string list
       Navigation: NavigationModel
+      TorqueReleaseConfirmed: bool
+      TorqueReleasePending: bool
+      ReleasedArm: ArmSide option
+      ArmScopeVerified: bool
+      ArmScopeChange: Guid option
+      JogPending: bool
+      JogStatus: string option
       ClearWorkspace: bool
       Error: string option }
 
@@ -375,6 +383,15 @@ type Msg =
     | AskCosmos
     | CosmosFinished of Guid * Guid * Result<ArmChatReply, string>
     | EnableArms
+    | ConfirmTorqueRelease of bool
+    | ReleaseArmTorque
+    | ReleaseSingleArm of ArmSide
+    | RestoreArmPair
+    | ArmPairChanged of Guid * ArmSide option * Result<unit, string>
+    | TorqueReleaseFinished of Result<unit, string>
+    | ReconnectArmTelemetry
+    | StartNativeJog
+    | NativeJogFinished of Result<unit, string>
     | ApplyArmProposal
     | ArmCommandQueued of ArmCommand * Result<unit, string>
     | StartReviewedPlan
@@ -410,6 +427,9 @@ type ControllerEffect =
     | StopCameras
     | StartArmConnection
     | StopArms
+    | ReleaseArmTorqueOnRobot
+    | ChangeArmPairOnRobot of Guid * ArmSide option
+    | StartNativeJogOnRobot of ConnectionSettings * LoginSecrets
     | SendArmCommand of ArmCommand
     | SendJointNudgeCommand of Guid * ArmCommand
     | SaveArmWorkspace of ArmWorkspaceState
@@ -735,12 +755,25 @@ module ControllerState =
           ArmHistory = []
           ArmJournal = []
           Navigation = Navigation.empty
+          TorqueReleaseConfirmed = false
+          TorqueReleasePending = false
+          ReleasedArm = None
+          ArmScopeVerified = true
+          ArmScopeChange = None
+          JogPending = false
+          JogStatus = None
           ClearWorkspace = false
           Error = error }
 
     let canSelectRobotMode (model: Model) =
         model.Session.Stage = Offline
         && model.Runtime.Connection = ConnectionState.Offline
+        && not model.JogPending
+
+    let canStartNativeJog (model: Model) =
+        canSelectRobotMode model
+        && not model.Simulation
+        && not model.TorqueReleasePending
 
     let private acceptsArmTelemetry (current: ArmSnapshot) (incoming: ArmTelemetry) =
         current.Telemetry
@@ -757,6 +790,8 @@ module ControllerState =
     let jointNudgeStep (model: Model) : Result<float, string> =
         if model.Session.Stage <> Ready then
             Error "Connect to Axol first."
+        elif model.TorqueReleasePending || not model.ArmScopeVerified then
+            Error "Confirm the arm torque configuration before using joint controls."
         elif model.JointNudge.IsSome then
             Error "Wait for this joint step to finish, or press Freeze / Hold."
         elif model.Workspace.Run.IsSome || model.Policy.Stage <> PolicyDisconnected then
@@ -1593,7 +1628,7 @@ module ControllerState =
                             "VR baseline planning requested; both arms move only after review and explicit Start." ] },
                 [ SendArmCommand(PlanArmAction action) ]
             | Error error -> { model with Error = Some error }, []
-        | NudgeJointStep(side, joint, direction) when model.JointNudge.IsNone ->
+        | NudgeJointStep(side, joint, direction) when model.JointNudge.IsNone && model.ReleasedArm <> Some side ->
             match model.Arms.Telemetry, jointNudgeStep model with
             | Some arm, Ok step ->
                 let delta = if direction = IncreaseAngle then step else -step
@@ -1776,6 +1811,103 @@ module ControllerState =
                     ArmHistory = model.ArmHistory @ [ "assistant", text ] },
                 []
             | _ -> model, []
+        | ConfirmTorqueRelease value when model.Session.Stage = Ready && not model.TorqueReleasePending ->
+            { model with
+                TorqueReleaseConfirmed = value },
+            []
+        | ReleaseArmTorque when
+            model.Session.Stage = Ready
+            && not model.Simulation
+            && model.TorqueReleaseConfirmed
+            && not model.TorqueReleasePending
+            && model.ReleasedArm.IsNone
+            ->
+            { model with
+                TorqueReleaseConfirmed = false
+                TorqueReleasePending = true },
+            [ ReleaseArmTorqueOnRobot ]
+        | ReleaseSingleArm side when
+            model.Session.Stage = Ready
+            && not model.Simulation
+            && model.TorqueReleaseConfirmed
+            && not model.TorqueReleasePending
+            && (model.ReleasedArm.IsNone || model.ReleasedArm = Some side)
+            ->
+            let request = Guid.NewGuid()
+
+            { model with
+                ReleasedArm = Some side
+                ArmScopeVerified = false
+                ArmScopeChange = Some request
+                TorqueReleaseConfirmed = false
+                TorqueReleasePending = true },
+            [ ChangeArmPairOnRobot(request, Some side) ]
+        | RestoreArmPair when
+            model.Session.Stage = Ready
+            && model.ReleasedArm.IsSome
+            && not model.TorqueReleasePending
+            ->
+            let request = Guid.NewGuid()
+
+            { model with
+                TorqueReleasePending = true
+                ArmScopeChange = Some request
+                ArmScopeVerified = false },
+            [ ChangeArmPairOnRobot(request, None) ]
+        | ArmPairChanged(request, side, result) when model.Session.Stage = Ready && model.ArmScopeChange = Some request ->
+            { model with
+                TorqueReleasePending = false
+                ArmScopeChange = None
+                ReleasedArm = if Result.isOk result then side else model.ReleasedArm
+                ArmScopeVerified = Result.isOk result
+                Error =
+                    match result, side with
+                    | Ok(), Some _ -> Some "Arm released. Reconnecting read-only telemetry for joint controls."
+                    | Ok(), None -> Some "Both-arm controls restored. Reconnect telemetry before enabling hold."
+                    | Error reason, _ -> Some reason },
+            (match result, side with
+             | Ok(), Some _ -> [ StartArmConnection ]
+             | _ -> [])
+        | TorqueReleaseFinished result ->
+            let error =
+                match result with
+                | Ok() ->
+                    Some "Arm torque released. Reconnect arm telemetry when the wrists are away from the end stops."
+                | Error reason -> Some("Torque release unconfirmed: " + reason)
+
+            { model with
+                TorqueReleasePending = false
+                Error = error },
+            []
+        | ReconnectArmTelemetry when
+            model.Session.Stage = Ready
+            && not model.TorqueReleasePending
+            && model.ArmScopeVerified
+            ->
+            model, [ StartArmConnection ]
+        | StartNativeJog when canStartNativeJog model ->
+            if String.IsNullOrWhiteSpace model.Settings.HostKey then
+                { model with
+                    Error = Some "Connect and verify the robot’s SSH host key before using Jog." },
+                []
+            else
+                { model with
+                    JogPending = true
+                    JogStatus = None
+                    Error = None },
+                [ StartNativeJogOnRobot(model.Settings, model.Secrets) ]
+        | NativeJogFinished result when model.JogPending ->
+            { model with
+                JogPending = false
+                JogStatus =
+                    match result with
+                    | Ok() -> Some "Jog is ready. Use Operations → Jog in the Almond web panel to drive and stop it."
+                    | Error reason -> Some reason
+                Error =
+                    match result with
+                    | Ok() -> None
+                    | Error reason -> Some reason },
+            []
         | EnableArms when
             model.Session.Stage = Ready
             && (model.ClearWorkspace || OperatorPolicy.armsReady model)
@@ -1864,6 +1996,11 @@ module ControllerState =
 
             { model with
                 Session = value
+                TorqueReleaseConfirmed = value.Stage = Ready && model.TorqueReleaseConfirmed
+                ReleasedArm = if value.Stage = Ready then model.ReleasedArm else None
+                ArmScopeVerified = value.Stage <> Ready || model.ArmScopeVerified
+                ArmScopeChange = if value.Stage = Ready then model.ArmScopeChange else None
+                TorqueReleasePending = value.Stage = Ready && model.TorqueReleasePending
                 Navigation =
                     if value.Stage = Ready then
                         model.Navigation
@@ -1890,7 +2027,7 @@ module ControllerState =
         | InputRejected error
         | ActionFinished(Error error) -> { model with Error = Some error }, []
         | ActionFinished(Ok()) -> model, []
-        | Connect when model.Session.Stage = Offline ->
+        | Connect when model.Session.Stage = Offline && not model.JogPending ->
             let valid =
                 if model.Simulation then
                     Ok()
@@ -1906,6 +2043,7 @@ module ControllerState =
             | Ok() ->
                 { model with
                     Error = None
+                    JogStatus = None
                     Session = Connecting "Connecting…" },
                 [ ConnectSession(model.Settings, model.Secrets, model.Mode) ]
         | Arm when model.Session.Stage = Ready && not model.Arms.ModeActive -> model, [ ArmWheels ]
@@ -1920,7 +2058,7 @@ module ControllerState =
                     Error = None
                     Navigation = Navigation.stop "Stopped by operator" model.Navigation },
             [ StopWheels; StopArms ]
-        | Disconnect ->
+        | Disconnect when not model.JogPending ->
             { model with
                 Navigation = Navigation.stop "Disconnected" model.Navigation
                 Session = Disconnecting "Ending arm/base sessions and restoring Axol service…"
@@ -2224,6 +2362,51 @@ module ControllerEffects =
             | PrepareNavigationBase(generation, pose) ->
                 Cmd.ofMsg (NavigationCommandFinished(runtime.PrepareNavigation(generation, pose)))
             | ExecuteNavigationStep step -> Cmd.ofMsg (NavigationCommandFinished(runtime.StartNavigation step))
+            | ReleaseArmTorqueOnRobot
+            | ChangeArmPairOnRobot _ ->
+                let action, finished =
+                    match effect with
+                    | ChangeArmPairOnRobot(request, Some side) ->
+                        ArmRecovery.releaseSingleArm side, (fun result -> ArmPairChanged(request, Some side, result))
+                    | ChangeArmPairOnRobot(request, None) ->
+                        ArmRecovery.restorePair, (fun result -> ArmPairChanged(request, None, result))
+                    | _ -> ArmRecovery.releaseTorque, TorqueReleaseFinished
+
+                Cmd.OfTask.perform
+                    (fun () ->
+                        task {
+                            try
+                                match connection.Snapshot.Stage, connection.ArmAccess with
+                                | Ready, Some access ->
+                                    runtime.Stop()
+                                    do! arms.DisconnectAsync()
+
+                                    if connection.Snapshot.Stage = Ready && connection.ArmAccess = Some access then
+                                        return! action access
+                                    else
+                                        return Error "Robot session changed before torque release"
+                                | _ -> return Error "Robot session ended before torque release"
+                            with error ->
+                                return Error error.Message
+                        })
+                    ()
+                    finished
+            | StartNativeJogOnRobot(settings, secrets) ->
+                Cmd.OfTask.perform
+                    (fun () ->
+                        task {
+                            try
+                                if connection.Snapshot.Stage = Offline then
+                                    return! NativeJog.start settings secrets
+                                else
+                                    return Error "Disconnect the desktop session before starting Jog."
+                            with error ->
+                                return
+                                    Error
+                                        $"Jog request unconfirmed. Check Almond Operations before retrying. {error.Message}"
+                        })
+                    ()
+                    NativeJogFinished
             | SendArmCommand _
             | SendJointNudgeCommand _ ->
                 let armCommand, completed =
@@ -2337,6 +2520,9 @@ module ControllerEffects =
                                 | StopArms ->
                                     arms.Stop()
                                     return Ok()
+                                | ReleaseArmTorqueOnRobot
+                                | ChangeArmPairOnRobot _
+                                | StartNativeJogOnRobot _
                                 | SendArmCommand _
                                 | SendJointNudgeCommand _ -> return Ok()
                                 | SaveArmWorkspace value ->

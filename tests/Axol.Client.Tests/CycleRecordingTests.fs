@@ -36,10 +36,7 @@ module CycleRecordingTests =
             CycleRecording.writeAt root cycle "prepared.png" [| 1uy; 2uy; 3uy |]
             CycleRecording.writeAt root cycle "prepared.png" [| 4uy; 5uy |]
 
-            Assert.Equal<byte array>(
-                [| 4uy; 5uy |],
-                File.ReadAllBytes(Path.Combine(root, string cycle, "prepared.png"))
-            )
+            Assert.Equal<byte>([| 4uy; 5uy |], File.ReadAllBytes(Path.Combine(root, string cycle, "prepared.png")))
 
             Assert.Single(Directory.GetFiles(Path.Combine(root, string cycle))) |> ignore
         finally

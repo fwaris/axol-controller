@@ -1,0 +1,222 @@
+{
+  "version": 2,
+  "maxPendingBytes": 4194304,
+  "channels": [
+    {
+      "id": 1,
+      "name": "desktop-control",
+      "source": "peer",
+      "delivery": {
+        "strategy": "reliable-ordered",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": null,
+        "priority": 30,
+        "recovery": false,
+        "maxMessage": 16384,
+        "maxPending": 8,
+        "maxPendingBytes": 131072,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 2,
+      "name": "robot-control",
+      "source": "robot",
+      "delivery": {
+        "strategy": "reliable-ordered",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": null,
+        "priority": 30,
+        "recovery": false,
+        "maxMessage": 16384,
+        "maxPending": 8,
+        "maxPendingBytes": 131072,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 3,
+      "name": "authority",
+      "source": "peer",
+      "delivery": {
+        "strategy": "datagram",
+        "queue": "latest",
+        "acceptance": "newest",
+        "admissionMs": 60,
+        "priority": 32,
+        "recovery": false,
+        "maxMessage": 512,
+        "maxPending": 8,
+        "maxPendingBytes": 4096,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 4,
+      "name": "telemetry",
+      "source": "robot",
+      "delivery": {
+        "strategy": "datagram",
+        "queue": "latest",
+        "acceptance": "newest",
+        "admissionMs": 60,
+        "priority": 16,
+        "recovery": false,
+        "maxMessage": 512,
+        "maxPending": 8,
+        "maxPendingBytes": 4096,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 5,
+      "name": "observation",
+      "source": "robot",
+      "delivery": {
+        "strategy": "deadline-stream",
+        "queue": "latest",
+        "acceptance": "newest",
+        "admissionMs": 60,
+        "priority": 12,
+        "recovery": false,
+        "maxMessage": 65536,
+        "maxPending": 8,
+        "maxPendingBytes": 524288,
+        "retentionMs": 150,
+        "partialTimeoutMs": 150
+      }
+    },
+    {
+      "id": 6,
+      "name": "video-fragment",
+      "source": "robot",
+      "delivery": {
+        "strategy": "deadline-stream",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": 150,
+        "priority": 4,
+        "recovery": false,
+        "maxMessage": 65536,
+        "maxPending": 8,
+        "maxPendingBytes": 524288,
+        "retentionMs": 400,
+        "partialTimeoutMs": 400
+      }
+    },
+    {
+      "id": 7,
+      "name": "trajectory-fragment",
+      "source": "peer",
+      "delivery": {
+        "strategy": "reliable-ordered",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": null,
+        "priority": 10,
+        "recovery": false,
+        "maxMessage": 32768,
+        "maxPending": 8,
+        "maxPendingBytes": 262144,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 8,
+      "name": "disposition",
+      "source": "robot",
+      "delivery": {
+        "strategy": "reliable-ordered",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": null,
+        "priority": 24,
+        "recovery": false,
+        "maxMessage": 16384,
+        "maxPending": 8,
+        "maxPendingBytes": 131072,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 9,
+      "name": "desktop-bulk",
+      "source": "peer",
+      "delivery": {
+        "strategy": "reliable-ordered",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": null,
+        "priority": 2,
+        "recovery": false,
+        "maxMessage": 16384,
+        "maxPending": 8,
+        "maxPendingBytes": 131072,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 10,
+      "name": "robot-bulk",
+      "source": "robot",
+      "delivery": {
+        "strategy": "reliable-ordered",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": null,
+        "priority": 2,
+        "recovery": false,
+        "maxMessage": 16384,
+        "maxPending": 8,
+        "maxPendingBytes": 131072,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 11,
+      "name": "peer-media-control",
+      "source": "peer",
+      "delivery": {
+        "strategy": "reliable-ordered",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": null,
+        "priority": 30,
+        "recovery": false,
+        "maxMessage": 16384,
+        "maxPending": 8,
+        "maxPendingBytes": 131072,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    },
+    {
+      "id": 12,
+      "name": "robot-media-control",
+      "source": "robot",
+      "delivery": {
+        "strategy": "reliable-ordered",
+        "queue": "fifo",
+        "acceptance": "all",
+        "admissionMs": null,
+        "priority": 30,
+        "recovery": false,
+        "maxMessage": 16384,
+        "maxPending": 8,
+        "maxPendingBytes": 131072,
+        "retentionMs": null,
+        "partialTimeoutMs": null
+      }
+    }
+  ]
+}

@@ -165,6 +165,8 @@ type ArmPlanPreview =
       TipStart: HandTranslation list
       TipTarget: HandTranslation list }
 
+type ArmPartHeight = { Part: string; HeightMetres: float }
+
 type ArmTelemetry =
     { Generation: Guid
       Epoch: int64
@@ -173,6 +175,7 @@ type ArmTelemetry =
       ModeActive: bool
       Measured: ArmPose
       Target: ArmPose
+      LowestParts: (ArmPartHeight * ArmPartHeight) option
       CapturedAt: int64
       ModelId: string
       Simulation: bool

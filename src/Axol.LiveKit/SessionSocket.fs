@@ -146,7 +146,8 @@ type SessionSocket() =
     let outgoing = new MemoryStream()
 
     static member IsManagedEndpoint(endpoint: Uri) =
-        endpoint.Scheme = "lkws" && Sessions.contains endpoint.Host
+        (endpoint.Scheme = "lkws" || endpoint.Scheme = "tmows")
+        && Sessions.contains endpoint.Host
 
     member _.Options =
         legacy
@@ -155,7 +156,7 @@ type SessionSocket() =
 
     member _.ConnectAsync(endpoint: Uri, token: CancellationToken) =
         task {
-            if endpoint.Scheme = "lkws" then
+            if endpoint.Scheme = "lkws" || endpoint.Scheme = "tmows" then
                 legacy |> Option.iter _.Dispose()
                 legacy <- None
                 let! value = Sessions.connect endpoint token
@@ -247,16 +248,26 @@ type SessionSocket() =
             | _ -> raise (IOException "Socket is not connected")
         }
 
+/// A direction-preserving message link inside one managed controller session.
+type SessionLink =
+    { Messages: IEvent<Guid * StreamMessage>
+      Failed: IEvent<string>
+      StartAsync: CancellationToken -> Task
+      StopAsync: unit -> Task
+      Send: string -> Guid -> uint32 -> StreamMessage -> bool -> CancellationToken -> Task }
+
 /// One connection lifetime, containing separately isolated room links and
 /// logical channels within one room. Native SDK reconnects always end this lifetime.
 type RealtimeSession
     (
         binding: SessionBinding,
-        links: Map<LinkPurpose, RoomLink>,
-        media: MediaPeer,
+        links: Map<LinkPurpose, SessionLink>,
+        media: MediaPeer option,
         planningPort: int,
-        ?videoTransport: EncodedVideoTransport
+        ?videoTransport: EncodedVideoTransport,
+        ?scheme: string
     ) =
+    let scheme = defaultArg scheme "lkws"
     let videoTransport = defaultArg videoTransport EncodedRtp
     let channels = ConcurrentDictionary<Guid, LogicalChannel>()
     let closedGate = obj ()
@@ -294,7 +305,7 @@ type RealtimeSession
 
         let send message lossy (token: CancellationToken) =
             let id = Interlocked.Increment(&sequence)
-            link.SendAsync(stream, uint32 id, message, lossy, token) :> Task
+            link.Send path stream (uint32 id) message lossy token
 
         let value =
             LogicalChannel(
@@ -324,7 +335,7 @@ type RealtimeSession
 
             let stream = Guid.NewGuid()
             let channel = create stream path
-            do! links[purpose path].SendAsync(stream, 0u, OpenStream path, false, token)
+            do! links[purpose path].Send path stream 0u (OpenStream path) false token
             return channel
         }
 
@@ -375,7 +386,11 @@ type RealtimeSession
 
     do
         for pair in links do
-            pair.Value.Failed.Add(fun reason -> fail $"LiveKit {RoomNames.suffix pair.Key} failure: {reason}")
+            pair.Value.Failed.Add(fun reason ->
+                if scheme = "tmows" then
+                    fail $"QUIC peer failure: {reason}"
+                else
+                    fail $"LiveKit {RoomNames.suffix pair.Key} failure: {reason}")
 
             pair.Value.Messages.Add(fun (stream, message) ->
                 try
@@ -394,33 +409,44 @@ type RealtimeSession
                 with error ->
                     fail error.Message)
 
-        media.Failed.Add(fun reason -> fail $"LiveKit media_peer failure: {reason}")
+        media
+        |> Option.iter (fun media ->
+            media.Failed.Add(fun reason -> fail $"LiveKit media_peer failure: {reason}")
 
-        media.Frames.Add(fun packet ->
-            // Native decoded frames are independent; a dropped presentation frame
-            // cannot corrupt the decoder's reference chain.
-            for channel in channels.Values do
-                if channel.Path = "/stream" then
-                    channel.PostVideo(true, packet))
+            media.Frames.Add(fun packet ->
+                // Native decoded frames are independent; a dropped presentation frame
+                // cannot corrupt the decoder's reference chain.
+                for channel in channels.Values do
+                    if channel.Path = "/stream" then
+                        channel.PostVideo(true, packet)))
 
     member _.Failed = failed.Publish
-    member _.Endpoint path = Uri $"lkws://{key}{path}"
+    member _.Endpoint path = Uri $"{scheme}://{key}{path}"
 
     member _.StartAsync(token: CancellationToken) =
         task {
             for pair in links do
                 do! pair.Value.StartAsync token
 
-            if videoTransport = EncodedRtp then
-                do! media.StartAsync token
+            match media with
+            | Some receiver when videoTransport = EncodedRtp -> do! receiver.StartAsync token
+            | _ -> ()
 
             Sessions.register key openLocal
         }
 
     member _.StopAsync() =
         task {
-            fail "LiveKit session ending"
-            do! media.StopAsync()
+            fail (
+                if scheme = "tmows" then
+                    "QUIC session ending"
+                else
+                    "LiveKit session ending"
+            )
+
+            match media with
+            | Some receiver -> do! receiver.StopAsync()
+            | None -> ()
 
             for pair in links do
                 do! pair.Value.StopAsync()

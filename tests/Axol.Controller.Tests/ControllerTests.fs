@@ -22,6 +22,7 @@ module ControllerTests =
           Plan = None
           Fault = None
           Reason = "test"
+          LowestParts = None
           MaxErrorRadians = 0.0 }
 
     let private offlineModel () =
@@ -1238,6 +1239,25 @@ module ControllerTests =
         Assert.True(ControllerState.jointNudgeStep ready |> Result.isOk)
 
     [<Fact>]
+    let ``joint enable retries offline feedback without granting motion authority`` () =
+        let initial =
+            { offlineModel () with
+                Session = Connected None
+                Arms = ArmsOffline "Wrist reference unresolved" }
+
+        Assert.Equal(Some ReconnectArmTelemetry, OperatorControls.jointEnableAction initial)
+        let _, effects = ControllerState.update ReconnectArmTelemetry initial
+        Assert.Equal<ControllerEffect list>([ StartArmConnection ], effects)
+        Assert.True(ControllerState.jointNudgeStep initial |> Result.isError)
+        Assert.True((OperatorControls.jointEnableAction { initial with Arms = ArmsConnecting }).IsNone)
+
+        let connected =
+            { initial with
+                Arms = ArmsConnected(armTelemetry ReadOnlyArms false) }
+
+        Assert.Equal(Some(Operator PrepareJointControls), OperatorControls.jointEnableAction connected)
+
+    [<Fact>]
     let ``enable joint controls uses Arms handshake and preserves the current panel`` () =
         let initial, _, _, _, _ = pendingNudge ()
 
@@ -1266,3 +1286,133 @@ module ControllerTests =
             )
 
             Assert.True prepared.JointNudge.IsNone
+
+    [<Fact>]
+    let ``torque recovery requires confirmation and keeps the robot session`` () =
+        let ready =
+            { offlineModel () with
+                Session = Connected None }
+
+        let _, denied = ControllerState.update ReleaseArmTorque ready
+        Assert.Empty denied
+        let confirmed, _ = ControllerState.update (ConfirmTorqueRelease true) ready
+        let pending, effects = ControllerState.update ReleaseArmTorque confirmed
+        Assert.True pending.TorqueReleasePending
+        Assert.False pending.TorqueReleaseConfirmed
+        Assert.Equal<ControllerEffect list>([ ReleaseArmTorqueOnRobot ], effects)
+        let _, duplicate = ControllerState.update ReleaseArmTorque pending
+        Assert.Empty duplicate
+        let finished, effects = ControllerState.update (TorqueReleaseFinished(Ok())) pending
+        Assert.Empty effects
+        Assert.Equal(Ready, finished.Session.Stage)
+        let _, reconnect = ControllerState.update ReconnectArmTelemetry finished
+        Assert.Equal<ControllerEffect list>([ StartArmConnection ], reconnect)
+
+    [<Fact>]
+    let ``single arm controls require a matching torque acknowledgement`` () =
+        let ready =
+            { offlineModel () with
+                Session = Connected None }
+
+        let _, effects = ControllerState.update (ReleaseSingleArm RightArm) ready
+        Assert.Empty effects
+        let supported, _ = ControllerState.update (ConfirmTorqueRelease true) ready
+        let pending, effects = ControllerState.update (ReleaseSingleArm RightArm) supported
+        Assert.False pending.ArmScopeVerified
+        let request = pending.ArmScopeChange.Value
+        Assert.Equal<ControllerEffect list>([ ChangeArmPairOnRobot(request, Some RightArm) ], effects)
+
+        let ignored, _ =
+            ControllerState.update (ArmPairChanged(System.Guid.NewGuid(), Some RightArm, Ok())) pending
+
+        Assert.False ignored.ArmScopeVerified
+
+        let failed, _ =
+            ControllerState.update (ArmPairChanged(request, Some RightArm, Error "no acknowledgement")) pending
+
+        let _, recoveryEffects = ControllerState.update ReconnectArmTelemetry failed
+        Assert.Empty recoveryEffects
+
+        let released, releaseEffects =
+            ControllerState.update (ArmPairChanged(request, Some RightArm, Ok())) pending
+
+        Assert.True released.ArmScopeVerified
+        Assert.Equal(Some RightArm, released.ReleasedArm)
+        Assert.Equal<ControllerEffect list>([ StartArmConnection ], releaseEffects)
+
+        let readOnly =
+            { released with
+                Arms = ArmsConnected(armTelemetry ReadOnlyArms false)
+                Operator =
+                    { released.Operator with
+                        Supported = true } }
+
+        let _, releasedSideEffects =
+            OperatorControls.update (PrepareSingleArmJoints RightArm) readOnly
+
+        Assert.Empty releasedSideEffects
+
+        let leftPrepared, poweredSideEffects =
+            OperatorControls.update (PrepareSingleArmJoints LeftArm) readOnly
+
+        Assert.Equal(Some(SelectOperatorMode ArmsMode), leftPrepared.Operator.Intent)
+        Assert.NotEmpty poweredSideEffects
+
+        let _, nudgeEffects =
+            ControllerState.update (NudgeJointStep(RightArm, Wrist1, IncreaseAngle)) released
+
+        Assert.Empty nudgeEffects
+        let restoring, effects = ControllerState.update RestoreArmPair released
+        let restoration = restoring.ArmScopeChange.Value
+        Assert.Equal<ControllerEffect list>([ ChangeArmPairOnRobot(restoration, None) ], effects)
+
+        let restored, _ =
+            ControllerState.update (ArmPairChanged(restoration, None, Ok())) restoring
+
+        Assert.True restored.ArmScopeVerified
+        Assert.Equal(None, restored.ReleasedArm)
+
+    [<Fact>]
+    let ``native Jog only starts from a trusted disconnected real session`` () =
+        let initial = offlineModel ()
+
+        let offline =
+            { initial with
+                Mode = RealRobot
+                Settings =
+                    { initial.Settings with
+                        HostKey = "SHA256:trusted" } }
+
+        for blocked in
+            [ initial
+              { offline with Mode = SimulatedRobot }
+              { offline with
+                  Session = Connected None }
+              { offline with
+                  Session = Disconnecting "Releasing hardware" }
+              { offline with
+                  TorqueReleasePending = true } ] do
+            let _, effects = ControllerState.update StartNativeJog blocked
+            Assert.Empty effects
+
+        let pending, effects = ControllerState.update StartNativeJog offline
+        Assert.True pending.JogPending
+        Assert.Equal<ControllerEffect list>([ StartNativeJogOnRobot(offline.Settings, offline.Secrets) ], effects)
+
+        for action in [ StartNativeJog; Connect; Disconnect ] do
+            let ignored, effects = ControllerState.update action pending
+            Assert.True ignored.JogPending
+            Assert.Equal(Offline, ignored.Session.Stage)
+            Assert.Empty effects
+
+        let refused, _ =
+            ControllerState.update (NativeJogFinished(Error "Motor fault")) pending
+
+        Assert.False refused.JogPending
+        Assert.Equal(Some "Motor fault", refused.JogStatus)
+        Assert.Equal(Some "Motor fault", refused.Error)
+
+        let accepted, _ = ControllerState.update (NativeJogFinished(Ok())) pending
+        Assert.False accepted.JogPending
+        Assert.Contains("Jog is ready", accepted.JogStatus.Value)
+        Assert.Equal(Offline, accepted.Session.Stage)

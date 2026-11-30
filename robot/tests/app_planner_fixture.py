@@ -9,7 +9,7 @@ import threading
 
 ROOT=Path(__file__).resolve().parents[2]
 PROJECT=ROOT/'tests/Axol.Motion.TestHost/Axol.Motion.TestHost.fsproj'
-DLL=ROOT/'tests/Axol.Motion.TestHost/bin/Release/net10.0/Axol.Motion.TestHost.dll'
+DLL=ROOT/'tests/Axol.Motion.TestHost/bin/Release/net11.0/Axol.Motion.TestHost.dll'
 _host=None
 
 def configure():

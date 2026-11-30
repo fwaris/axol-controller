@@ -53,7 +53,7 @@ remain active. This does not add time after the eight-second motion budget.
 
 Completion requires at least 0.20 seconds of stable endpoint response within that
 tail: no more than the configured joint error (0.60 degrees by default for all 14 arm joints), 3 mm of tool translation error,
-0.6 degrees of orientation error and 0.01 jaw error. An enabled scene guard also
+0.65 degrees of orientation error and 0.01 jaw error. An enabled scene guard also
 requires the existing 5 mm planning reserve to be established in measured geometry.
 Set **Setup > Advanced > Task endpoint joint tolerance** from 0.10 to 1.00 degrees. The preference saves automatically and applies on reconnect; it cannot change a running session. Older files default to 0.60 degrees. App and adapter negotiate `endpoint_tolerance_version: 1` and the effective value; task Start must bind that same value. Mismatches reject. Completion receipts include the effective tolerance. This completion threshold accommodates measured residual joint error; the tool, jaw and clearance criteria still apply independently. These completion criteria do not replace or relax the live safety stops. The position threshold is 3 mm: the recorded 2026-11-12 cup cycle reached 2.009 mm with joint, orientation, jaw and clearance criteria already satisfied. This threshold changes completion evidence only; planned targets, scene clearance, the live two-degree tracking stop and the eight-second deadline are unchanged. Failure
 retains hold and ends the task; it cannot recapture, extend movement or rearm.

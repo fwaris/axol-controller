@@ -3,6 +3,7 @@
     <Compile Include="Domain.fs" />
     <Compile Include="Protocol.fs" />
     <Compile Include="Runtime.fs" />
+    <Compile Include="PinnedPeer.fs" />
     <Compile Include="ConnectionSettings.fs" />
     <Compile Include="PolicyDomain.fs" />
     <Compile Include="PolicyContract.fs" />
@@ -15,6 +16,8 @@
     <Compile Include="ArmRemoteAuthority.fs" />
     <Compile Include="ArmRuntime.fs" />
     <Compile Include="AdapterDeployment.fs" />
+    <Compile Include="QuicCamera.fs" />
+    <Compile Include="QuicSession.fs" />
     <Compile Include="RobotSession.fs" />
     <Compile Include="LocalSimulationSession.fs" />
     <Compile Include="ManagedConnection.fs" />
@@ -37,6 +40,8 @@
     <ProjectReference Include="../Axol.LiveKit/Axol.LiveKit.fsproj" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../../robot/quic_policy_guard.py" LogicalName="Axol.Robot.quic_policy_guard.py" />
+    <EmbeddedResource Include="../../robot/quic_bridge.py" LogicalName="Axol.Robot.quic_bridge.py" />
     <EmbeddedResource Include="../../robot/livekit_bridge.py" LogicalName="Axol.Robot.livekit_bridge.py" />
     <EmbeddedResource Include="../../robot/rtc_wire.py" LogicalName="Axol.Robot.rtc_wire.py" />
     <EmbeddedResource Include="../../robot/rtc_hevc.py" LogicalName="Axol.Robot.rtc_hevc.py" />

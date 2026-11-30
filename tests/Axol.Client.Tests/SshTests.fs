@@ -25,6 +25,28 @@ module RobotTransportDiagnosticTests =
         )
 
     [<Fact>]
+    let ``Session failure logging preserves safe LiveKit and base failure codes`` () =
+        Assert.Equal(
+            Some "LiveKit transport failure: component=media_peer code=video_capture_identity_missing",
+            RobotTransportDiagnostics.sessionFailure
+                "LiveKit media_peer failure: Native H.265 frame lacks capture identity; matching publisher required"
+        )
+
+        Assert.Equal(
+            Some "LiveKit transport failure: component=control code=reconnecting",
+            RobotTransportDiagnostics.sessionFailure
+                "LiveKit control failure: LiveKit reconnecting; movement authority revoked"
+        )
+
+        Assert.Equal(
+            Some "Base transport failure: code=acknowledgement_timeout",
+            RobotTransportDiagnostics.sessionFailure
+                "Connection ended: Base acknowledgement timed out after 3000 ms for Status."
+        )
+
+        Assert.Equal(None, RobotTransportDiagnostics.sessionFailure "Unknown error at wss://private/?token=secret")
+
+    [<Fact>]
     let ``Bridge machine failures remain visible without forwarding arbitrary remote output`` () =
         let message =
             "LiveKit bridge operation failed: purpose=media operation=forward_video code=video_codec"
@@ -309,7 +331,7 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(47, first)
+            Assert.Equal(49, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 

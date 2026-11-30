@@ -394,6 +394,8 @@ gripper bodies and all four fingers. It also checks both elbow-link envelopes.
 Finger hulls include both ends of sliding
 jaw travel, conservatively bounding every opening without moving or initializing
 the jaws. The profile includes the mesh hashes and a versioned geometry identity.
+The status bar shows the lowest modeled part on each arm in robot-frame metres.
+This readout uses measured joints, arm-link envelopes, and the full jaw travel.
 Reproduce the fragment with `scripts/Export-GripperSurfaces.py` under the SDK
 Python environment, passing the installed `axol_jelly.urdf` path. Mesh changes need
 a new identity, matching app/adapter policy, fixtures and commissioning.

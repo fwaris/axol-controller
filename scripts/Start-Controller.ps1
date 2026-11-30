@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $repoRoot 'src\Axol.Controller\Axol.Controller.fsproj'
-$application = Join-Path $repoRoot 'src\Axol.Controller\bin\Release\net10.0-windows\Axol.Controller.dll'
+$application = Join-Path $repoRoot 'src\Axol.Controller\bin\Release\net11.0-windows\Axol.Controller.dll'
 $seedLocalPort = if ($PSBoundParameters.ContainsKey('LocalPort')) { [string]$LocalPort } else { $null }
 $seedRemotePort = if ($PSBoundParameters.ContainsKey('RemotePort')) { [string]$RemotePort } else { $null }
 

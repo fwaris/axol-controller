@@ -15,7 +15,7 @@ Current operation: [Arms / Wheels controls](docs/OPERATOR_CONTROLS.md). Preview 
 Live transport: [local LiveKit with an encoded H.265 receive bridge](docs/LIVEKIT_TRANSPORT.md), selectable in Setup while disconnected. Video, control, telemetry, heartbeats and planning use WebRTC over Tailscale; SSH retains deployment, bootstrap and shutdown. The previous SSH transport remains available for rollback.
 
 
-F#/.NET 10 Windows robot controls built with Avalonia.FuncUI/Elmish. Use **Arms / Wheels / Setup**, optional Preview, and explicit Move/Start. Tasks support **One chunk / Continuous**. Continuous defaults to Stop / time limit; automatic goal detection is available in Advanced settings. Overlong predictions use a short validated prefix, with fresh observations between continuous moves. See [current operator controls](docs/OPERATOR_CONTROLS.md) for operation and the optional table model.
+F#/.NET 11 Windows robot controls built with Avalonia.FuncUI/Elmish. Use **Arms / Wheels / Setup**, optional Preview, and explicit Move/Start. Tasks support **One chunk / Continuous**. Continuous defaults to Stop / time limit; automatic goal detection is available in Advanced settings. Overlong predictions use a short validated prefix, with fresh observations between continuous moves. See [current operator controls](docs/OPERATOR_CONTROLS.md) for operation and the optional table model.
 
 ```text
 Avalonia UI -> F# runtime -> LiveKit/WebRTC over Tailscale
@@ -32,7 +32,7 @@ Local simulation requires `.venv/Scripts/python.exe` with `robot/requirements-si
 
 With `AXOL_MODE=simulation` and no `AXOL_ENDPOINT`, Connect starts and owns the local base, arm and camera simulator services. Supply `AXOL_ENDPOINT` only when connecting to an already running external simulator.
 
-Requires the .NET 10 SDK (`global.json` pins 10.0.401, allowing newer patches) and Tailscale. The Windows app uses SSH.NET; no terminal or local Python is required for a normal robot connection. Windows OpenSSH is used only for manual recovery.
+Requires the .NET 11 SDK (`global.json` pins 11.0.100, allowing newer patches) and Tailscale. The Windows app uses SSH.NET; no terminal or local Python is required for a normal robot connection. Windows OpenSSH is used only for manual recovery.
 
 ```powershell
 cd 'D:\s\repos\axol-controller'

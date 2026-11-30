@@ -7,7 +7,7 @@ import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from adapter import Controller,Simulator,Motion
 from arm_interlock import Interlock
-from arm_server import ArmController,SimulatedArms
+from arm_server import ArmController,HardwareArms,SimulatedArms
 from app_planner_fixture import plan
 
 class OperatorTests(unittest.IsolatedAsyncioTestCase):
@@ -44,6 +44,62 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def lift_sample(self,binding,held):
         return await self.base_send('lift_sample',**binding,held=held,input_deadline=self.now+.20)
+
+    async def test_single_arm_mode_blocks_other_controls_and_retains_wheel_interlock(self):
+        self.backend.released_arm = "right"
+        self.interlock.enter()
+        for mode, grippers in (("wheels", False), ("lift", False), ("arms", True)):
+            reply = await self.send("task_operator_prepare", mode=mode, token=str(uuid.uuid4()),
+                                    initialize_grippers=grippers)
+            self.assertFalse(reply["ok"])
+        self.assertFalse((await self.send("task_begin"))["ok"])
+        token = await self.prepare("arms")
+        reply = await self.send("plan", operator_direct=True, operator_token=token, table_mode="model_led",
+                                action=dict(kind="joint", side="right", joint="wrist_1", delta_rad=.01))
+        self.assertFalse(reply["ok"])
+        token = await self.prepare("arms")
+        reply = await self.send("plan", operator_direct=True, operator_token=token, table_mode="model_led",
+                                action=dict(kind="joint", side="left", joint="wrist_1", delta_rad=.01))
+        self.assertTrue(reply["ok"], reply["error"])
+        await self.c.operation
+        self.assertEqual("ready", self.c.state.phase, self.c.state.reason)
+        route = np.asarray(self.c.state.plan["path"])
+        np.testing.assert_array_equal(route[:, 7:], np.tile(self.backend.q[7:], (len(route), 1)))
+        await self.c.release()
+        self.assertTrue(self.interlock.locked)
+
+    async def test_single_arm_command_omits_released_side(self):
+        for released in ("left", "right"):
+            backend = HardwareArms.__new__(HardwareArms)
+            backend.released_arm = released
+            backend.policy_enabled = False
+            backend.robot = AsyncMock()
+            await backend.command(np.zeros(14))
+            sent = backend.robot.motion_control.await_args.kwargs
+            self.assertIsNone(sent[released])
+            self.assertEqual((8,), sent["right" if released == "left" else "left"].shape)
+
+    async def test_single_arm_read_rejects_movement_or_loss_of_the_released_arm(self):
+        backend = HardwareArms.__new__(HardwareArms)
+        backend.gate = asyncio.Lock()
+        backend.released_arm = "right"
+        backend.enabled = False
+        backend.policy_enabled = False
+        backend.passive_origin = None
+        backend.robot = AsyncMock()
+        backend.robot.get_positions.return_value = (np.zeros(8), None)
+        backend.passive_robot = AsyncMock()
+        backend.passive_robot.get_positions.return_value = (None, np.zeros(8))
+        measured, _ = await backend.read()
+        np.testing.assert_array_equal(measured, np.zeros(14))
+        changed = np.zeros(8)
+        changed[2] = np.deg2rad(.5)
+        backend.passive_robot.get_positions.return_value = (None, changed)
+        with self.assertRaisesRegex(RuntimeError, "Released arm moved"):
+            await backend.read()
+        backend.passive_robot.get_positions.return_value = (None, None)
+        with self.assertRaisesRegex(RuntimeError, "Fresh released-arm feedback"):
+            await backend.read()
 
     def test_approach_detects_predicted_finger_path_and_reports_missing_coverage(self):
         import base64

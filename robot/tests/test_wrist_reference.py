@@ -137,11 +137,12 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         model = types.SimpleNamespace(id="test-geometry", validate_measured=validate)
         return robot, model
 
-    async def run_recovery(self, robot, model, load=None, **kwargs):
+    async def run_recovery(self, robot, model, load=None, identity=None, **kwargs):
         clock = FakeClock()
         def resolver(joint, raw): raise FakeMotorError("native ambiguity")
         return await _restore(robot, model, 5, 6, set(range(7)), FakeMotorError, "healthy", resolver,
-                              load or record, lambda: IDENTITY, clock, clock.sleep, **kwargs)
+                              load or record, lambda: IDENTITY if identity is None else identity,
+                              clock, clock.sleep, **kwargs)
 
     async def test_restore_reads_only_exact_reference_and_all_other_native_gates(self):
         robot, model = self.setup_backend()
@@ -164,6 +165,17 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         def load(): raise AssertionError("Normal SDK must not use a reference")
         self.assertIsNone(await self.run_recovery(robot, model, load))
         robot.get_positions.assert_not_awaited()
+
+    async def test_sdk_upgrade_reports_native_failure_and_does_not_reuse_the_reference(self):
+        robot, model = self.setup_backend()
+        upgraded = dict(IDENTITY, sdk_version="0.2.48")
+        with self.assertRaisesRegex(
+            ValueError, r"sdk_version \(recorded '0\.2\.43', installed '0\.2\.48'\).*native ambiguity"
+        ):
+            await self.run_recovery(robot, model, identity=upgraded)
+        self.assertTrue(math.isnan(robot.right._joint_offsets[6]))
+        self.assertEqual({6}, robot.right._unresolved_offsets)
+        robot.right.motors[6].get_position.assert_not_awaited()
 
     async def test_fault_wrong_driver_scale_identity_and_changed_posture_never_restore(self):
         for error in ("fault", "driver", "motor_id", "feedback_id", "scale", "armed", "posture", "identity", "missing"):

@@ -23,7 +23,7 @@ import numpy as np
 from arm_interlock import Interlock
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS
 from task_executor import TaskExecutor
-from tip_height import height_floor, bind_height, check_rows, require_binding
+from tip_height import height_floor, bind_height, check_rows, require_binding, lowest_arm_parts
 from arm_model import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE
 from sdk_reset import reset_profile, validate_reset_config
 
@@ -81,8 +81,7 @@ class SimulatedArms:
 class HardwareArms:
     simulation = False
     def __init__(self):
-        from almond_axol.robot import Axol
-        from almond_axol.constants import ARM_JOINTS, URDF_PATH
+        from almond_axol.constants import URDF_PATH
         self.model = Model(URDF_PATH)
         # Excluding grippers prevents enable/calibration from opening the jaws.
         from almond_axol.settings import load_store, shared_config
@@ -91,9 +90,7 @@ class HardwareArms:
         validate_reset_config(self.reset_config)
         # SDK hardware ceilings permit the commissioned native reset. Ordinary
         # trajectories retain their existing 0.1 rad/s and 0.2 rad/s² limits.
-        self.robot = Axol(left_joints=ARM_JOINTS, right_joints=ARM_JOINTS,
-                          max_vel=self.reset_config.teleop_max_vel,
-                          max_accel=self.reset_config.teleop_max_accel, watchdog_ms=150.0)
+        self.robot = self.pose_robot()
         if not hasattr(self.robot, "_link"):
             raise RuntimeError("The installed Rust arm controller is required; no SDK upgrade was attempted")
         self.enabled = False
@@ -106,8 +103,75 @@ class HardwareArms:
         self.grippers = np.ones(2)
         self.gripper_target = np.ones(2)
         self.wrist_reference = None
+        self.released_arm = None
+        self.passive_robot = None
+        self.passive_origin = None
+        self.release_confirmed = False
+
+    def pose_robot(self, side=None):
+        from almond_axol.robot import Axol
+        from almond_axol.constants import ARM_JOINTS
+        channels = {} if side is None else {("right_channel" if side == "left" else "left_channel"): None}
+        return Axol(left_joints=ARM_JOINTS, right_joints=ARM_JOINTS,
+                    max_vel=self.reset_config.teleop_max_vel,
+                    max_accel=self.reset_config.teleop_max_accel, watchdog_ms=150.0, **channels)
+
+    async def release_torque(self, side=None):
+        from almond_axol.robot import Axol
+        async with self.gate:
+            self.gravity_hold = False
+            self.wrist_reference = None
+            self.feedback_seen.clear()
+            if side == "restore":
+                self.robot = self.pose_robot()
+                self.released_arm = None
+                self.release_confirmed = False
+                return
+            if side is not None:
+                if self.released_arm not in (None, side):
+                    raise ValueError("Restore both-arm controls before releasing the other arm")
+                self.released_arm = side
+                self.release_confirmed = False
+            # Use a fresh maintenance owner after the previous core has closed.
+            channels = {} if side is None else {("right_channel" if side == "left" else "left_channel"): None}
+            maintenance = Axol(**channels)
+            try:
+                await maintenance.connect()
+                if (side in (None, "left") and maintenance.left is None
+                        or side in (None, "right") and maintenance.right is None):
+                    raise RuntimeError("The requested arm channels are required to release torque")
+                await maintenance.disable()
+            finally:
+                await maintenance.disconnect()
+            self.released_arm = side
+            self.release_confirmed = side is not None
+            active = None if side is None else "right" if side == "left" else "left"
+            self.robot = self.pose_robot(active)
+            self.enabled = False
+            self.policy_enabled = False
 
     async def open(self):
+        if self.released_arm is not None:
+            if not self.release_confirmed:
+                raise RuntimeError("Torque release was not confirmed; retry recovery before using joint controls")
+            self.passive_origin = None
+            self.passive_robot = self.pose_robot(self.released_arm)
+            await self.passive_robot.connect()
+            passive = self.passive_robot.left if self.released_arm == "left" else self.passive_robot.right
+            if passive is None:
+                raise RuntimeError("Released arm telemetry is required for collision checks")
+            try:
+                await passive.resolve_joint_offsets()
+            except Exception as error:
+                raise RuntimeError(
+                    f"{self.released_arm.capitalize()} arm torque is off, but its joint angles are unavailable for collision checks: {error}"
+                ) from error
+            await self.robot.connect()
+            active = self.robot.right if self.released_arm == "left" else self.robot.left
+            if active is None:
+                raise RuntimeError("The other arm is unavailable")
+            await active.resolve_joint_offsets()
+            return
         await self.robot.connect()
         if self.robot.left is None or self.robot.right is None:
             raise RuntimeError("Both arm channels must be configured for this release")
@@ -116,6 +180,7 @@ class HardwareArms:
 
     async def enable(self):
         async with self.gate:
+            self.feedback_seen.clear()
             await self.robot.enable(hold=True)
             self.enabled = True
             original = self.robot._link.on_feedback
@@ -130,6 +195,8 @@ class HardwareArms:
             await asyncio.sleep(.025)
 
     async def enable_policy(self):
+        if self.released_arm is not None:
+            raise ValueError("Restore both-arm controls before enabling a task")
         from almond_axol.robot import Axol
         # Single-owner acknowledged handoff; the old core preserves holding torque.
         async with self.gate:
@@ -151,6 +218,22 @@ class HardwareArms:
     async def read(self):
         async with self.gate:
             left, right = await self.robot.get_positions()
+            if self.released_arm is not None:
+                began = time.monotonic()
+                passive_left, passive_right = await self.passive_robot.get_positions()
+                if self.released_arm == "left":
+                    left, passive = passive_left, passive_left
+                else:
+                    right, passive = passive_right, passive_right
+                if passive is None or time.monotonic() - began > .100:
+                    raise RuntimeError("Fresh released-arm feedback is required")
+                passive = np.asarray(passive[:7], dtype=float)
+                if not np.isfinite(passive).all():
+                    raise RuntimeError("Invalid released-arm feedback")
+                if self.passive_origin is None:
+                    self.passive_origin = passive.copy()
+                elif np.max(np.abs(passive - self.passive_origin)) > math.radians(.25):
+                    raise RuntimeError("Released arm moved; support it and reconnect telemetry")
             if left is None or right is None:
                 raise RuntimeError("Both arms must report positions")
             q = np.concatenate((left[:7], right[:7])).astype(float)
@@ -158,14 +241,16 @@ class HardwareArms:
                 self.grippers = np.array([left[7], right[7]], dtype=float)
                 if not np.isfinite(self.grippers).all() or np.any(self.grippers<0) or np.any(self.grippers>1):
                     raise RuntimeError("Normalized gripper telemetry unavailable")
+            active_sides = (1,) if self.released_arm == "left" else (0,) if self.released_arm == "right" else (0, 1)
             age = (max(time.monotonic() - self.feedback_seen.get((side, slot), 0)
-                       for side in (0, 1) for slot in range(8 if self.policy_enabled else 7)) if self.enabled else 0.0)
+                       for side in active_sides for slot in range(8 if self.policy_enabled else 7)) if self.enabled else 0.0)
             return q, age
 
     async def command(self, q):
         # The inactive gripper slots are ignored by the restricted SDK instance.
-        await self.robot.motion_control(left=np.r_[q[:7], self.gripper_target[0] if self.policy_enabled else 0].astype(np.float32),
-                                        right=np.r_[q[7:], self.gripper_target[1] if self.policy_enabled else 0].astype(np.float32))
+        left = None if self.released_arm == "left" else np.r_[q[:7], self.gripper_target[0] if self.policy_enabled else 0].astype(np.float32)
+        right = None if self.released_arm == "right" else np.r_[q[7:], self.gripper_target[1] if self.policy_enabled else 0].astype(np.float32)
+        await self.robot.motion_control(left=left, right=right)
 
     def commanded_target(self):
         # Diagnostic-only cache read: detect SDK clipping or silently dropped targets.
@@ -232,8 +317,13 @@ class HardwareArms:
     async def close(self):
         async with self.gate:
             # Deliberately preserve torque, including SDK fault/limp semantics.
-            await self.robot.disconnect()
-            self.enabled = False
+            try:
+                await self.robot.disconnect()
+                self.enabled = False
+            finally:
+                if self.passive_robot is not None:
+                    await self.passive_robot.disconnect()
+                    self.passive_robot = None
 
 
 @dataclass(frozen=True)
@@ -330,6 +420,7 @@ class ArmController:
         from arm_authority import RemoteAuthority
         self.remote_authority=RemoteAuthority(clock,remote_authority_required,remote_timeout_ms)
         self.state = State()
+        self.arm_height_readout = (None, -math.inf, None)
         self.operation = None  # at most one enabling/planning resource
         self.navigation_pose = None
         from preparation import Preparation
@@ -339,6 +430,7 @@ class ArmController:
         self.command_gate = asyncio.Lock()
         self.last_tick = clock()
         self.planner_warmup = None
+        self.quic_policy = os.environ.get("AXOL_QUIC_POLICY") == "1"
         self.desktop_profile = None
         self.desktop_warmup_error = None
         self.closed = False
@@ -515,6 +607,15 @@ class ArmController:
             if self.state.epoch == epoch and self.state.phase == "planning":
                 if self.backend.model.id != plan["model_id"]:
                     raise ValueError("Planner/model mismatch")
+                released = getattr(self.backend, "released_arm", None)
+                if released is not None:
+                    inactive = slice(0, 7) if released == "left" else slice(7, 14)
+                    path = np.asarray(plan["path"], dtype=float)
+                    if (plan.get("native_reset") or plan.get("policy") or path.ndim != 2 or path.shape[1] != 14
+                            or not np.all(np.isfinite(path))
+                            or not np.allclose(path[:, inactive], np.asarray(request["start"])[inactive], atol=1e-6, rtol=0)):
+                        raise ValueError("Single-arm plan changes the released arm")
+                    plan["single_arm"] = True
                 adjustments = plan.get("boundary_adjustments", [])
                 details = "; ".join(
                     f"{item['joint']} {item['measured_deg']:.3f}° → {item['planned_deg']:.3f}° ({item['source']})"
@@ -602,7 +703,7 @@ class ArmController:
                                 target_deg=np.rad2deg(self.target).tolist(),
                                 sdk_target_deg=np.rad2deg(sdk_target).tolist() if sdk_target is not None else None,
                                 feedback_age_ms=(now-self.state.seen)*1000)
-                    if (plan.get("policy") or plan.get("preparation_profile")) and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(2):
+                    if (plan.get("policy") or plan.get("preparation_profile") or plan.get("single_arm")) and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(2):
                         joint = int(np.argmax(np.abs(np.asarray(self.state.measured)-self.target)))
                         measured = math.degrees(self.state.measured[joint])
                         target = math.degrees(self.target[joint])
@@ -612,7 +713,7 @@ class ArmController:
                             command_step_deg=math.degrees(float(np.max(np.abs(self.target-previous_target)))) if previous_target is not None else None,
                             path_index=index,elapsed_s=now-self.state.started,
                             feedback_age_ms=(now-self.state.seen)*1000,loop_gap_ms=gap*1000)
-                        kind = "Preparation" if plan.get("preparation_profile") else "Policy"
+                        kind = "Single-arm" if plan.get("single_arm") else "Preparation" if plan.get("preparation_profile") else "Policy"
                         self.stop(f"{kind} joint tracking error exceeds two degrees: {name} {abs(measured-target):.2f} deg "
                                   f"(measured {measured:.2f}, target {target:.2f}; feedback {(now-self.state.seen)*1000:.1f} ms)")
                         return
@@ -737,6 +838,17 @@ class ArmController:
 
     def status(self):
         state = self.state
+        now = self.clock()
+        arm_heights = None
+        if state.measured and now - state.seen <= .5:
+            model = self.backend.model
+            cached_model, cached_at, arm_heights = self.arm_height_readout
+            if cached_model != model.id or now - cached_at >= .2:
+                try:
+                    arm_heights = lowest_arm_parts(model, state.measured)
+                except (ValueError, KeyError, OSError):
+                    arm_heights = None
+                self.arm_height_readout = (model.id, now, arm_heights)
         preview = ({key: value for key, value in state.plan.items() if key not in ("path","path16","velocity16","acceleration16","links","preparation_preview","task_trajectory","surface_repair")}
                    if state.plan is not None else None)
         error = (float(np.max(np.abs(np.asarray(state.measured)-self.target)))
@@ -745,7 +857,8 @@ class ArmController:
                 "enabled": self.backend.enabled, "mode_active": self.interlock.locked,
                 "baseline_initialized": state.baseline is not None,
                 "measured": list(state.measured), "target": self.target.tolist() if self.target is not None else list(state.measured),
-                "age_ms": max(0, (self.clock()-state.seen)*1000), "error_rad": error,
+                "age_ms": max(0, (now-state.seen)*1000), "error_rad": error,
+                "lowest_arm_parts": arm_heights,
                 "model_id": self.backend.model.id, "joint_names": self.backend.model.names,
                 "simulation": self.backend.simulation, "plan": preview, "fault": state.fault, "reason": state.reason}
 
@@ -768,6 +881,20 @@ class ArmController:
             await self.tick()
             valid_session = True
             kind = message.get("kind")
+            released = getattr(self.backend, "released_arm", None)
+            if released is not None:
+                if kind not in ("stop", "status", "pulse", "plan", "start", "task_capabilities",
+                                "task_operator_prepare", "task_operator_table"):
+                    raise ValueError("Single-arm mode only permits joint nudges; restore both-arm controls first")
+                if kind == "task_operator_prepare" and (message.get("mode") != "arms"
+                        or message.get("initialize_grippers") is not False):
+                    raise ValueError("Single-arm mode blocks wheel, lift and gripper initialization")
+                if kind == "plan":
+                    action = message.get("action")
+                    if (not isinstance(action, dict) or action.get("kind") != "joint"
+                            or action.get("side") != ("right" if released == "left" else "left")
+                            or message.get("operator_direct") is not True):
+                        raise ValueError("Only joint nudges on the powered arm are allowed")
             if kind == "stop":
                 self.stop("Stopped; arm torque retained")
             elif kind == "status":
@@ -1067,7 +1194,8 @@ class ArmController:
         await self.planning_session.close()
         async with self.command_gate:
             await self.backend.close()
-        self.interlock.leave()  # only after SDK confirms bus/core teardown
+        if getattr(self.backend, "released_arm", None) is None:
+            self.interlock.leave()  # only after SDK confirms bus/core teardown
         self.target = None
         self.state = State(epoch=self.state.epoch+1, reason="Disconnected; torque preserved")
 
@@ -1105,7 +1233,7 @@ async def serve(backend, interlock, port, token, stopped):
                 raise ValueError("Use /arms")
             hello = json.loads(await asyncio.wait_for(read_control(socket), 3))
             import hmac
-            if hello.get("version") != 1 or hello.get("kind") != "hello" or not isinstance(hello.get("token"), str) or not hmac.compare_digest(hello["token"], token):
+            if hello.get("version") != 1 or hello.get("kind") not in ("hello", "release_torque", "release_single_arm", "restore_arm_pair") or not isinstance(hello.get("token"), str) or not hmac.compare_digest(hello["token"], token):
                 raise ValueError("Invalid arm session token")
             if owner is not None and owner.state != SocketState.OPEN:
                 await asyncio.wait_for(owner_released.wait(), 3)
@@ -1113,6 +1241,37 @@ async def serve(backend, interlock, port, token, stopped):
                 raise ValueError("Another controller owns the arms")
             owner = socket
             owner_released.clear()
+            if hello["kind"] != "hello":
+                try:
+                    if backend.simulation:
+                        raise ValueError("Torque release is available only on hardware")
+                    if controller.state.generation is not None:
+                        raise ValueError("Arm teardown has not completed")
+                    interlock.enter()
+                    try:
+                        reason = interlock.stationary_error()
+                        if reason:
+                            raise ValueError(reason)
+                        if hello["kind"] == "release_single_arm":
+                            side = hello.get("side")
+                            if side not in ("left", "right"):
+                                raise ValueError("Select the arm to release")
+                            await backend.release_torque(side)
+                        elif hello["kind"] == "restore_arm_pair":
+                            await backend.release_torque("restore")
+                        else:
+                            await backend.release_torque()
+                    finally:
+                        if getattr(backend, "released_arm", None) is None:
+                            interlock.leave()
+                    result = dict(ok=True)
+                except Exception as error:
+                    result = dict(ok=False, error=str(error))
+                finally:
+                    owner = None
+                    owner_released.set()
+                await socket.send(json.dumps(result))
+                return
             claimed = True
             await controller.claim()
             await socket.send(json.dumps({"version": 1, "kind": "hello", "sequence": 0, "ok": controller.state.fault is None,
@@ -1156,7 +1315,7 @@ async def serve(backend, interlock, port, token, stopped):
                     controller.stop("Arm telemetry unavailable")
             await asyncio.sleep(.04)
 
-    async with websocket_server(peer, "127.0.0.1", port, max_size=MAX_TASK_UPLOAD, max_queue=1,
+    async with websocket_server(peer, "127.0.0.1", port, max_size=MAX_TASK_UPLOAD + (131076 if controller.quic_policy else 0), max_queue=1,
                                 ping_interval=5, ping_timeout=5, close_timeout=1) as server:
         print(f"ARM_READY {server.sockets[0].getsockname()[1]}", flush=True)
         tasks = [asyncio.create_task(ticker()), asyncio.create_task(reader())]

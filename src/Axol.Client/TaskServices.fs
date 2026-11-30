@@ -236,6 +236,7 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
     let gate = obj ()
     let mutable current: (Guid * CancellationTokenSource) option = None
     let mutable taskModel: MotionModel option = None
+    let mutable offeredContext: (Guid * Guid * JsonElement) option = None
 
     let currentToken run =
         lock gate (fun () ->
@@ -286,7 +287,18 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
     member _.Predict(run, endpoint, instruction, observation, cameras) =
         task {
             let started = Stopwatch.GetTimestamp()
-            let! result = PolicyClient.predictTaskWithCancellation endpoint instruction observation cameras (token run)
+            let requestToken = token run
+            use observed = JsonDocument.Parse(observation: string)
+            let id = observed.RootElement.GetProperty("id").GetGuid()
+
+            lock gate (fun () ->
+                offeredContext <-
+                    match observed.RootElement.TryGetProperty("planning_context") with
+                    | true, context when context.GetProperty("version").GetInt32() = 1 ->
+                        Some(run, id, context.Clone())
+                    | _ -> None)
+
+            let! result = PolicyClient.predictTaskWithCancellation endpoint instruction observation cameras requestToken
             let seconds = Stopwatch.GetElapsedTime(started).TotalSeconds
             use captured = JsonDocument.Parse observation
             let cycle = captured.RootElement.GetProperty("id").GetGuid()
@@ -364,7 +376,11 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                             use budget = CancellationTokenSource.CreateLinkedTokenSource cancellation
                             budget.CancelAfter(TimeSpan.FromSeconds 30.)
                             use socket = new Axol.LiveKit.SessionSocket()
-                            do! socket.ConnectAsync(access.TaskEndpoint, budget.Token)
+                            let quic = access.TaskEndpoint.Scheme = "tmows"
+
+                            if not quic then
+                                do! socket.ConnectAsync(access.TaskEndpoint, budget.Token)
+
                             advance "context exchange" PlanningContext
                             let cached = lock gate (fun () -> taskModel)
 
@@ -381,8 +397,32 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                        inference_seconds = inferenceSeconds
                                        profile_id = cached |> Option.map _.ProfileId |}
 
-                            do! socket.SendAsync(ReadOnlyMemory hello, WebSocketMessageType.Text, true, budget.Token)
-                            use! reply = DesktopTaskWire.receive socket budget.Token
+                            let! response =
+                                task {
+                                    if quic then
+                                        let context =
+                                            lock gate (fun () ->
+                                                match offeredContext with
+                                                | Some(r, o, value) when r = run && o = observation -> value
+                                                | _ -> invalidOp "QUIC observation context was superseded")
+
+                                        if context.GetProperty("run_id").GetGuid() <> run then
+                                            invalidOp "QUIC run mismatch"
+
+                                        return JsonDocument.Parse(context.GetRawText())
+                                    else
+                                        do!
+                                            socket.SendAsync(
+                                                ReadOnlyMemory hello,
+                                                WebSocketMessageType.Text,
+                                                true,
+                                                budget.Token
+                                            )
+
+                                        return! DesktopTaskWire.receive socket budget.Token
+                                }
+
+                            use reply = response
                             advance "planning" PlanningModel
                             let root = reply.RootElement
                             let planningSeconds = TaskPlanningBudget.seconds root
@@ -414,7 +454,28 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                             if model.ProfileId <> fingerprint || model.Simulation <> simulation then
                                 invalidOp "Desktop task profile or mode changed"
 
-                            let request = MotionJson.text (root.GetProperty "request")
+                            let request =
+                                if quic then
+                                    let template =
+                                        (System.Text.Json.Nodes.JsonNode.Parse(root.GetProperty("request").GetRawText())
+                                         |> nonNull)
+                                            .AsObject()
+
+                                    let action = (template["action"] |> nonNull).AsObject()
+                                    action["actions"] <- JsonSerializer.SerializeToNode actions
+
+                                    action["latency_budget"] <-
+                                        JsonSerializer.SerializeToNode(
+                                            min 12. (latency + root.GetProperty("planning_latency").GetDouble())
+                                        )
+
+                                    cartesian
+                                    |> Option.iter (fun binding ->
+                                        action["cartesian"] <- JsonSerializer.SerializeToNode binding)
+
+                                    template.ToJsonString()
+                                else
+                                    MotionJson.text (root.GetProperty "request")
 
                             do!
                                 System.Threading.Tasks.Task.Run(fun () ->
@@ -438,7 +499,40 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                 System.Threading.Tasks.Task.Run(fun () ->
                                     CycleRecording.json observation "trajectory.json" plan)
 
-                            let payload = DesktopTaskWire.pack plan
+                            let packed = DesktopTaskWire.pack plan
+
+                            let! payload =
+                                task {
+                                    if quic then
+                                        let header =
+                                            JsonSerializer.SerializeToUtf8Bytes
+                                                {| version = 2
+                                                   token = access.Token
+                                                   generation = generation
+                                                   run_id = run
+                                                   observation_id = observation
+                                                   latency_budget = latency
+                                                   inference_seconds = inferenceSeconds
+                                                   request = request |}
+
+                                        if header.Length > 131072 then
+                                            invalidOp "QUIC planning evidence exceeds size limit"
+
+                                        let bytes = Array.zeroCreate<byte> (4 + header.Length + packed.Length)
+
+                                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+                                            bytes.AsSpan(0, 4),
+                                            header.Length
+                                        )
+
+                                        Array.Copy(header, 0, bytes, 4, header.Length)
+                                        Array.Copy(packed, 0, bytes, 4 + header.Length, packed.Length)
+                                        do! socket.ConnectAsync(access.TaskEndpoint, planningBudget.Token)
+                                        return bytes
+                                    else
+                                        return packed
+                                }
+
                             advance "submission" PlanningUpload
 
                             do!

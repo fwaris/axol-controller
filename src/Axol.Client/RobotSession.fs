@@ -1,6 +1,7 @@
 namespace Axol.Client
 
 open System
+open System.Diagnostics
 open System.IO
 open System.Reflection
 open System.Text
@@ -39,10 +40,30 @@ module RobotTransportDiagnostics =
                 "participant_disconnected"
             elif reason.Contains("LiveKit receive backlog exceeded", StringComparison.Ordinal) then
                 "receive_backlog"
+            elif reason.Contains("frame lacks capture identity", StringComparison.Ordinal) then
+                "video_capture_identity_missing"
+            elif reason.Contains("Invalid native H.265 capture binding or pixels", StringComparison.Ordinal) then
+                "video_capture_binding_invalid"
+            elif reason.Contains("Native LiveKit negotiated ", StringComparison.Ordinal) then
+                "video_codec_mismatch"
+            elif reason.Contains("Native LiveKit video track ended", StringComparison.Ordinal) then
+                "video_track_ended"
+            elif reason.Contains("reconnecting", StringComparison.Ordinal) then
+                "reconnecting"
+            elif reason.Contains("disconnected:", StringComparison.Ordinal) then
+                "disconnected"
             else
                 "link_failed"
 
         $"LiveKit transport failure: component={source} code={code}"
+
+    let sessionFailure (reason: string) =
+        if reason.StartsWith("LiveKit ", StringComparison.Ordinal) then
+            Some(transportFailure reason)
+        elif reason.Contains("Base acknowledgement timed out", StringComparison.Ordinal) then
+            Some "Base transport failure: code=acknowledgement_timeout"
+        else
+            None
 
     /// Only the bridge's fixed machine fields may enter the desktop rolling log.
     let bridgeFailure (line: string) : string option =
@@ -135,6 +156,144 @@ print(json.dumps(result))
             if sftp.Exists(path name) then
                 sftp.DeleteFile(path name)
 
+module NativeJog =
+    // Use the same ownership lock as the managed adapter. Only trust the
+    // loopback HTTPS listener inside the already pinned SSH connection.
+    let private startCommand simulation =
+        let simulated = if simulation then "true" else "false"
+
+        """
+        sudo -S -p '' -- /usr/bin/flock -n -E 75 /run/axol-controller.lock /bin/sh -c '
+            test ! -e /run/axol-controller-state.json || exit 76
+            /usr/bin/systemctl is-active --quiet axol.service || exit 77
+            exec /usr/bin/curl --silent --show-error --fail-with-body --noproxy "*" \
+                --insecure --connect-timeout 3 --max-time 15 \
+                --header "Content-Type: application/json" \
+                --data "{\"op\":\"jog\",\"args\":{\"sim\":SIMULATION,\"arms\":true}}" \
+                https://127.0.0.1:8001/api/op/start
+        '
+        """
+            .ReplaceLineEndings("\n")
+            .Replace("SIMULATION", simulated)
+
+    let private statusCommand =
+        "/usr/bin/curl --silent --show-error --fail --noproxy '*' --insecure --connect-timeout 3 --max-time 5 https://127.0.0.1:8001/api/op/status"
+
+    let private unconfirmed =
+        "Jog startup was not confirmed. Check Operations in the Almond web panel before retrying."
+
+    let private property (name: string) (value: JsonElement) =
+        match value.ValueKind with
+        | JsonValueKind.Object ->
+            match value.TryGetProperty name with
+            | true, field -> Some field
+            | _ -> None
+        | _ -> None
+
+    let private text name value =
+        property name value
+        |> Option.filter (fun field -> field.ValueKind = JsonValueKind.String)
+        |> Option.bind (fun field -> field.GetString() |> Option.ofObj)
+
+    let private readReply (body: string) parse =
+        try
+            use document = JsonDocument.Parse body
+            parse document.RootElement
+        with :? JsonException ->
+            Error unconfirmed
+
+    let private accepted status body =
+        match status with
+        | 75
+        | 76 -> Error "The managed adapter still owns the robot. Wait for disconnect to finish before starting Jog."
+        | 77 -> Error "Almond’s service is offline. Check that it was restored after disconnecting."
+        | _ ->
+            readReply body (fun result ->
+                match status, text "id" result, text "status" result, text "error" result with
+                | 0, Some id, Some("starting" | "running"), None -> Ok id
+                | _, _, _, Some reason -> Error reason
+                | _ -> Error unconfirmed)
+
+    let private readiness id body =
+        readReply body (fun result ->
+            match property "session" result with
+            | Some session when text "id" session = Some id ->
+                match text "status" session, text "error" session with
+                | _, Some reason -> Error reason
+                | Some("starting" | "running"), None ->
+                    property "progress" session
+                    |> Option.bind (property "ready")
+                    |> Option.exists (fun ready -> ready.ValueKind = JsonValueKind.True)
+                    |> Ok
+                | _ -> Error "Almond Jog stopped before it was ready. Check its operation log in the web panel."
+            | _ -> Error "The Almond Jog session changed before it was ready.")
+
+    let private waitForReady (ssh: SshClient) id (token: CancellationToken) =
+        let timer = Stopwatch.StartNew()
+
+        let rec poll () =
+            task {
+                use command = ssh.CreateCommand statusCommand
+                do! command.ExecuteAsync token
+
+                match readiness id command.Result with
+                | Ok true -> return Ok()
+                | Error reason -> return Error reason
+                | Ok false when timer.Elapsed >= TimeSpan.FromSeconds 40. -> return Error unconfirmed
+                | Ok false ->
+                    do! Task.Delay(TimeSpan.FromSeconds 1., token)
+                    return! poll ()
+            }
+
+        poll ()
+
+    let private startOperation simulation (settings: ConnectionSettings) (secrets: LoginSecrets) =
+        task {
+            match ConnectionSettings.validate settings secrets with
+            | Error reason -> return Error reason
+            | Ok() ->
+                use budget = new CancellationTokenSource(TimeSpan.FromSeconds 70.)
+
+                let authentication =
+                    new PasswordAuthenticationMethod(settings.Username, secrets.Password)
+
+                let info =
+                    ConnectionInfo(settings.Host, settings.SshPort, settings.Username, authentication)
+
+                info.Timeout <- TimeSpan.FromSeconds 8.
+                use ssh = new SshClient(info)
+
+                ssh.HostKeyReceived.Add(fun args ->
+                    args.CanTrust <- HostKeyPolicy.accepts settings.HostKey ("SHA256:" + args.FingerPrintSHA256))
+
+                do! ssh.ConnectAsync budget.Token
+                use command = ssh.CreateCommand(startCommand simulation)
+                let execution = command.ExecuteAsync budget.Token
+                use input = command.CreateInputStream()
+
+                let password =
+                    if settings.SameSudoPassword then
+                        secrets.Password
+                    else
+                        secrets.SudoPassword
+
+                let bytes = Encoding.UTF8.GetBytes(password + "\n")
+
+                try
+                    do! input.WriteAsync(bytes.AsMemory(), budget.Token)
+                    do! input.FlushAsync budget.Token
+                finally
+                    Array.Clear bytes
+
+                do! execution
+
+                match accepted (command.ExitStatus.GetValueOrDefault(-1)) command.Result with
+                | Error reason -> return Error reason
+                | Ok id -> return! waitForReady ssh id budget.Token
+        }
+
+    let start settings secrets = startOperation false settings secrets
+
 /// SSH and remote process resources live only in this transport boundary.
 type SshRobotSession
     (settings: ConnectionSettings, secrets: LoginSecrets, progress: string -> unit, ?planningHost: AppPlanningHost) =
@@ -151,6 +310,8 @@ type SshRobotSession
     let mutable armClient: SshClient option = None
     let mutable armForward: ForwardedPortLocal option = None
     let mutable taskForward: ForwardedPortLocal option = None
+    let mutable startQuic: (CancellationToken -> Task<unit>) option = None
+    let mutable stopQuic: (unit -> unit) option = None
     let mutable realtime: Axol.LiveKit.SessionBootstrap option = None
     let mutable stoppingRealtime = false
     let mutable armAccess: ArmAccess option = None
@@ -405,7 +566,9 @@ type SshRobotSession
                         sftp.CreateDirectory directory
 
                 let files =
-                    [ "livekit_bridge.py"
+                    [ "quic_policy_guard.py"
+                      "quic_bridge.py"
+                      "livekit_bridge.py"
                       "rtc_wire.py"
                       "rtc_hevc.py"
                       "app_motion_model.py"
@@ -488,7 +651,17 @@ type SshRobotSession
                 startupBudget.CancelAfter ConnectionBudgets.robotStartup
                 let startupToken = startupBudget.Token
 
-                if settings.UseLiveKit then
+                if settings.Transport = TmoQuic then
+                    let value, start, stop = QuicSession.prepare planner.Value.Port
+                    realtime <- Some value
+                    startQuic <- Some start
+                    stopQuic <- Some stop
+
+                    value.Session.Failed.Add(fun reason ->
+                        if not stoppingRealtime then
+                            completion.TrySetException(IOException reason) |> ignore)
+
+                if settings.Transport = LiveKit then
                     progress "Preparing local LiveKit rooms; movement stays disarmed…"
                     let! value = Axol.LiveKit.LocalServer.prepare planner.Value.Port startupToken
                     realtime <- Some value
@@ -504,13 +677,13 @@ type SshRobotSession
                 planningSsh.HostKeyReceived.Add checkHostKey
                 planningSsh.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
 
-                if not settings.UseLiveKit then
+                if settings.Transport = SshTunnels then
                     do! planningSsh.ConnectAsync startupToken
 
                 let planningPort =
                     new ForwardedPortRemote("127.0.0.1", 0u, "127.0.0.1", uint32 planner.Value.Port)
 
-                if not settings.UseLiveKit then
+                if settings.Transport = SshTunnels then
                     planningSsh.AddForwardedPort planningPort
                     planningPort.Start()
 
@@ -518,7 +691,7 @@ type SshRobotSession
 
                 // Complete all SSH handshakes before control sockets start timed requests.
                 if
-                    not settings.UseLiveKit
+                    settings.Transport = SshTunnels
                     && settings.LocalPort < 65535
                     && settings.RemotePort < 65535
                 then
@@ -550,7 +723,7 @@ type SshRobotSession
                         progress ("Camera tunnel unavailable: " + safeText error.Message)
 
                 if
-                    not settings.UseLiveKit
+                    settings.Transport = SshTunnels
                     && settings.LocalPort <= 65533
                     && settings.RemotePort <= 65533
                 then
@@ -581,13 +754,13 @@ type SshRobotSession
                         uint32 settings.RemotePort
                     )
 
-                if not settings.UseLiveKit then
+                if settings.Transport = SshTunnels then
                     ssh.AddForwardedPort tunnel
 
                 forward <- Some tunnel
 
                 try
-                    if not settings.UseLiveKit then
+                    if settings.Transport = SshTunnels then
                         tunnel.Start()
                 with _ ->
                     raise (
@@ -637,17 +810,29 @@ type SshRobotSession
                 let planningConfig =
                     JsonSerializer.Serialize
                         {| port =
-                            if settings.UseLiveKit then
+                            if settings.Transport <> SshTunnels then
                                 1
                             else
                                 int planningPort.BoundPort
                            token = planner.Value.Token |}
 
                 realtime
-                |> Option.iter (fun value -> writeLine ("AXOL_LIVEKIT " + value.RobotConfiguration))
+                |> Option.iter (fun value ->
+                    writeLine (
+                        (if settings.Transport = TmoQuic then
+                             "AXOL_QUIC "
+                         else
+                             "AXOL_LIVEKIT ")
+                        + value.RobotConfiguration
+                    ))
 
                 writeLine ("AXOL_APP_PLANNER " + planningConfig)
                 writeLine "AXOL_START"
+
+                match startQuic with
+                | Some start -> do! start startupToken
+                | None -> ()
+
                 do! awaitMarker ready.Task completion.Task startupToken
 
                 return
@@ -663,7 +848,7 @@ type SshRobotSession
 
                 try
                     match execution with
-                    | Some _ ->
+                    | Some running ->
                         progress "Stopping the adapter and restoring Axol’s previous service…"
 
                         try
@@ -673,7 +858,9 @@ type SshRobotSession
 
                         input |> Option.iter _.Dispose()
                         input <- None
-                        do! completion.Task.WaitAsync(TimeSpan.FromSeconds 20.0)
+                        // A QUIC/LiveKit failure may already have faulted Completion.
+                        // Restoration is confirmed independently by the SSH supervisor.
+                        do! Task.WhenAll(Array.append [| running |] pumps).WaitAsync(TimeSpan.FromSeconds 20.0)
 
                         if startSent.Task.IsCompletedSuccessfully && not ended.Task.IsCompletedSuccessfully then
                             raise (
@@ -696,6 +883,10 @@ type SshRobotSession
 
                     realtime <- None
                 | None -> ()
+
+                stopQuic |> Option.iter (fun stop -> stop ())
+                stopQuic <- None
+                startQuic <- None
 
                 forward
                 |> Option.iter (fun port ->

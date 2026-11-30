@@ -128,16 +128,39 @@ module SettingsTests =
             |> Option.get
 
         json.AsObject().Remove("RemoteTimeoutMilliseconds") |> ignore
-        json.AsObject().Remove("UseLiveKit") |> ignore
+        json.AsObject().Remove("Transport") |> ignore
         File.WriteAllText(path, json.ToJsonString())
         let restored, _ = repository.Load()
         Assert.Equal(500, restored.RemoteTimeoutMilliseconds)
-        Assert.False restored.UseLiveKit
+        Assert.Equal(SshTunnels, restored.Transport)
         json["RemoteTimeoutMilliseconds"] <- System.Text.Json.Nodes.JsonValue.Create(0)
         File.WriteAllText(path, json.ToJsonString())
         let invalid, _ = repository.Load()
         Assert.Equal(0, invalid.RemoteTimeoutMilliseconds)
         Assert.True(RemoteLinkTimeout.create invalid.RemoteTimeoutMilliseconds |> Result.isError)
+
+    [<Fact>]
+    let ``legacy LiveKit and pinned QUIC selections survive migration`` () =
+        let path =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString(), "settings.json")
+
+        let repository = SettingsRepository(path, MemoryVault())
+
+        repository.Save(
+            { ConnectionSettings.defaults with
+                Transport = TmoQuic },
+            LoginSecrets("", "")
+        )
+
+        Assert.Equal(TmoQuic, (repository.Load() |> fst).Transport)
+
+        let old =
+            (System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText path) |> nonNull).AsObject()
+
+        old.Remove("Transport") |> ignore
+        old["UseLiveKit"] <- System.Text.Json.Nodes.JsonValue.Create(true)
+        File.WriteAllText(path, old.ToJsonString())
+        Assert.Equal(LiveKit, (repository.Load() |> fst).Transport)
 
     [<Fact>]
     let ``LiveKit preference persists without restoring authority`` () =
@@ -148,12 +171,12 @@ module SettingsTests =
 
         repository.Save(
             { ConnectionSettings.defaults with
-                UseLiveKit = true },
+                Transport = LiveKit },
             LoginSecrets("", "")
         )
 
         let restored, _ = repository.Load()
-        Assert.True restored.UseLiveKit
+        Assert.Equal(LiveKit, restored.Transport)
         Assert.DoesNotContain("authority", File.ReadAllText path, StringComparison.OrdinalIgnoreCase)
 
     [<Fact>]

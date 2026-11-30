@@ -374,10 +374,43 @@ module private VideoTransport =
                     let diagnosticPath =
                         Environment.GetEnvironmentVariable "AXOL_VIDEO_DIAGNOSTICS_PATH" |> Option.ofObj
 
+                    let timing =
+                        if access.Endpoint.Scheme = "tmows" then
+                            Some(QuicCamera.load QuicCamera.directory)
+                        else
+                            None
+
+                    let markStale () =
+                        let stale =
+                            CameraSlot.all
+                            |> List.map (fun slot ->
+                                let serial =
+                                    feeds
+                                    |> Option.bind (Map.tryFind slot)
+                                    |> Option.map _.Serial
+                                    |> Option.defaultValue ""
+
+                                slot,
+                                { Serial = serial
+                                  Condition = StaleCamera
+                                  Detail = "Waiting for a complete QUIC camera frame" })
+                            |> Map.ofList
+
+                        feeds <- Some stale
+                        healthy false
+                        report (VideoStreaming stale)
+
                     while not token.IsCancellationRequested do
-                        use receiveBudget = CancellationTokenSource.CreateLinkedTokenSource token
-                        receiveBudget.CancelAfter(TimeSpan.FromSeconds 3.)
-                        let! bytes = receive socket receiveBudget.Token
+                        let! bytes =
+                            match timing with
+                            | Some settings -> QuicCamera.readFrame settings markStale (receive socket) token
+                            | None ->
+                                task {
+                                    use budget = CancellationTokenSource.CreateLinkedTokenSource token
+                                    budget.CancelAfter(TimeSpan.FromSeconds 3.)
+                                    return! receive socket budget.Token
+                                }
+
                         byteCount <- byteCount + int64 bytes.Length
                         let length = int (BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(0, 4)))
 

@@ -575,3 +575,32 @@ module OperatorPosePreviewTests =
         match next.Workspace.Visualization with
         | VisualizationReady preview -> Assert.Equal(plan.ModelId, preview.ModelId)
         | _ -> failwith "Expected decoded display geometry"
+
+    [<Fact>]
+    let ``background pose identity requires an executing matching default trajectory`` () =
+        let model, plan = PreparationFixtures.review ()
+
+        let arm =
+            { model.Arms.Telemetry.Value with
+                Phase = MovingArms
+                Enabled = true
+                ModeActive = true }
+
+        let running =
+            { plan with
+                Kind = MoveToDefault Axol.Motion.TableReadySplayed }
+
+        let identity candidate feedback =
+            let workspace =
+                { model.Workspace with
+                    Preparation =
+                        { model.Workspace.Preparation with
+                            Plan = Some candidate } }
+
+            OperatorControls.executingDefaultPose workspace (ArmsConnected feedback)
+
+        Assert.Equal(Some(arm.Generation, arm.Epoch, plan.Id), identity running arm)
+        Assert.True((identity plan arm).IsNone)
+        Assert.True((identity { running with Id = Guid.NewGuid() } arm).IsNone)
+        Assert.True((identity running { arm with Phase = ReadyArmPlan }).IsNone)
+        Assert.True((identity running { arm with Epoch = arm.Epoch + 1L }).IsNone)

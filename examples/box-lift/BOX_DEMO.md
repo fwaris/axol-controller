@@ -1,9 +1,9 @@
 # Coordinated cardboard-box lift (offline example)
 
-Place the FsIK repository beside axol-controller. Build both numerical projects:
+Place the FsIK repository beside axol-controller for the model fixtures and local package feed. From axol-controller, build the Release controller to make the pinned FsIK and FsMotion assemblies available to the example:
 
 ```text
-dotnet fsi ../FsIK/scripts/Build-Motion.fsx
+dotnet build src/Axol.Controller -c Release
 ```
 
 From axol-controller, install `examples/box-lift/requirements.txt` in a Python

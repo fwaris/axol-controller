@@ -1,9 +1,9 @@
 #r "nuget: SSH.NET, 2026.0.0"
-#r "../src/Axol.Controller/bin/Release/net10.0-windows/FsIK.dll"
-#r "../src/Axol.Controller/bin/Release/net10.0-windows/FsMotion.dll"
-#r "../src/Axol.Client/bin/Release/net10.0/Axol.Motion.dll"
-#r "../src/Axol.Client/bin/Release/net10.0/Axol.LiveKit.dll"
-#r "../src/Axol.Client/bin/Release/net10.0/Axol.Client.dll"
+#r "../src/Axol.Controller/bin/Release/net11.0-windows/FsIK.dll"
+#r "../src/Axol.Controller/bin/Release/net11.0-windows/FsMotion.dll"
+#r "../src/Axol.Client/bin/Release/net11.0/Axol.Motion.dll"
+#r "../src/Axol.Client/bin/Release/net11.0/Axol.LiveKit.dll"
+#r "../src/Axol.Client/bin/Release/net11.0/Axol.Client.dll"
 
 open System
 open System.IO

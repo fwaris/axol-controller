@@ -253,12 +253,7 @@ disconnect/reconnect the complete session before planning again.
 
 The base and arm channels are separate: Session Ready with ArmsOffline means
 the base session remains connected, while arms have no usable telemetry or
-startable plan. A canceled arm channel can retain arm holding torque. Editing
-request text or deactivating the window revokes movement authority. While
-numerical planning is running, it may finish without granting movement authority.
-During movement these events still Stop; explicit Stop or Space also cancels
-planning. These
-Stop events do not themselves request a transport disconnect.
+startable plan. A canceled arm channel can retain arm holding torque. Editing request text suspends manual arm authority. Switching windows also suspends manual arm authority, except for continuation of an executing default-pose move. Numerical planning may finish while suspended. Explicit Stop or Space cancels planning. These Stop events do not themselves request a transport disconnect.
 
 Regression checks cover 1.1 s status/task-pulse replies during movement, replies
 beyond 3 s, ongoing independent heartbeat delivery, and the unchanged 750 ms
@@ -424,7 +419,7 @@ Planning alone does not move or mark the reset as completed.
 
 Typing and window deactivation retain idle previews and numerical planning,
 while clearing movement authority and discarding any pending Start command.
-Active movement still stops. Explicit Stop/Space, disconnect and session loss
+Switching windows during an executing default-pose move (including Table Ready) allows that same trajectory to finish. The controller checks its generation, epoch and plan identity on each authority update. Keyboard driving and manual lift controls still suspend on focus loss. Explicit Stop/Space, disconnect and session loss
 still cancel plans; returning to the app never resumes movement automatically.
 Robot-side freshness, stationary-base exclusion and start-pose comparison are
 unchanged. UI planning buttons use connection/arm phase rather than flickering
@@ -555,6 +550,23 @@ focus revocation, robot-local 50 ms loop / 100 ms feedback checks, tracking,
 contact, collision, observation lifetime and the eight-second / 30 mm task
 limits remain unchanged.
 
+
+### Single-arm joint controls
+
+In **Set pose → Arm torque recovery**, physically support the arm to be
+released, confirm the support, and select **Release left arm** or **Release
+right arm**. The release also applies to that arm’s gripper. Keep the released
+arm secured. The app reconnects telemetry after confirming the release. In the
+same panel, select **Enable left joint controls** or **Enable right joint
+controls** and use the powered arm's joint step buttons. Use **Reconnect arm
+telemetry** to retry a failed read-only connection.
+
+Single-arm mode requires valid readings from both arms so planning can include
+the released arm's actual geometry. Moving that arm or losing its feedback
+stops movement and retains the powered arm's hold. Tasks, poses, wheels, lift and gripper initialization
+are blocked. **Restore both-arm controls** returns to read-only reconnect;
+enable hold explicitly to power both arms. A new robot session starts in
+normal read-only mode. Hardware use requires supervised commissioning.
 
 ### Verified stationary wrist startup reference (SDK 0.2.43)
 

@@ -35,6 +35,53 @@ type private ArmMessage =
         AsyncReplyChannel<(ArmTelemetry * ArmCommand * ArmAuthority * ArmRemoteGrant option) option>
     | CloseArms of AsyncReplyChannel<unit>
 
+module ArmRecovery =
+    let private request kind side (access: ArmAccess) =
+        task {
+            use socket = new Axol.LiveKit.SessionSocket()
+            use budget = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+            let token = budget.Token
+            do! socket.ConnectAsync(access.Endpoint, token)
+
+            let payload =
+                System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                    {| version = 1
+                       kind = kind
+                       side = side
+                       token = access.Token |}
+                )
+
+            do! socket.SendAsync(ReadOnlyMemory payload, WebSocketMessageType.Text, true, token)
+
+            let buffer = Array.zeroCreate<byte> 8192
+            let! reply = socket.ReceiveAsync(buffer.AsMemory(), token)
+
+            if reply.MessageType <> WebSocketMessageType.Text || not reply.EndOfMessage then
+                return Error "Torque release acknowledgment unavailable"
+            else
+                use body =
+                    System.Text.Json.JsonDocument.Parse(ReadOnlyMemory(buffer, 0, reply.Count))
+
+                let result = body.RootElement
+
+                return
+                    if result.GetProperty("ok").GetBoolean() then
+                        Ok()
+                    else
+                        Error(
+                            result.GetProperty("error").GetString()
+                            |> Option.ofObj
+                            |> Option.defaultValue "Robot refused to release torque"
+                        )
+        }
+
+    let releaseTorque access = request "release_torque" "" access
+
+    let releaseSingleArm side access =
+        request "release_single_arm" (if side = LeftArm then "left" else "right") access
+
+    let restorePair access = request "restore_arm_pair" "" access
+
 module private ArmWire =
     let starts =
         function

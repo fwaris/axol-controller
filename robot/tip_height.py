@@ -86,6 +86,31 @@ def lows(model, frames):
     return gripper_lows(model, frames) + elbow_lows(model, frames)
 
 
+@lru_cache(maxsize=4)
+def _arm_readout_references(model_id):
+    data = asset('preparation_geometry.json', model_id)
+    segments = []
+    for side in ('left', 'right'):
+        for suffix in ('s2', 's3', 'e1', 'w0', 'w1', 'w2'):
+            link = f'{side}_{suffix}'
+            bounds = data['links'][link]
+            segments.append((link, link, np.asarray(list(product(*zip(bounds['min'], bounds['max']))))))
+    return (*references(model_id), *elbow_references(model_id), *segments)
+
+
+def lowest_arm_parts(model, measured):
+    """Display-only minima in the robot frame, using full-jaw and link envelopes."""
+    heights = _lows(model.transforms(np.asarray(measured)), _arm_readout_references(model.id))
+    result = {}
+    for side in ('left', 'right'):
+        part, height = min(((part, float(height)) for part, height in heights
+                            if part.startswith(side + '_')), key=lambda item: item[1])
+        if not math.isfinite(height):
+            raise ValueError('Invalid arm height')
+        result[side] = dict(part=part, height_m=height)
+    return result
+
+
 def _check_heights(heights, minimum):
     floor = minimum + MARGIN
     name, low = min(((name, float(np.min(values))) for name, values in heights), key=lambda item: item[1])

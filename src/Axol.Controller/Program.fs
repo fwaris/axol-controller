@@ -224,7 +224,14 @@ type MainWindow
           Minimized = this.WindowState = WindowState.Minimized
           EditingText = editing }
 
+    let executingPose () =
+        OperatorControls.executingDefaultPose taskWorkspace arms.Snapshot
+
+    let mutable backgroundPose = None
+
     let stop cause =
+        backgroundPose <- if cause = WindowDeactivated then executingPose () else None
+
         logs.Write(LogInformation, "operator", "control_stop", box {| cause = string cause |})
         pressed <- Set.empty
 
@@ -238,6 +245,13 @@ type MainWindow
         match cause with
         | WindowDeactivated
         | TextEntryFocused when background -> ()
+        | WindowDeactivated when backgroundPose.IsSome ->
+            logs.Write(
+                LogInformation,
+                "operator",
+                "pose_continued_on_focus_loss",
+                box {| plan_id = backgroundPose |> Option.map (fun (_, _, id) -> id) |}
+            )
         | TextEntryFocused when taskWorkspace.Status = WorkspaceActive -> ()
         | _ ->
             match cause with
@@ -253,6 +267,7 @@ type MainWindow
         arms.CaptureAuthority
             { CanMove =
                 active
+                || (not this.IsActive && backgroundPose.IsSome && backgroundPose = executingPose ())
                 || (operatorState.Supported
                     && operatorState.Token.IsSome
                     && operatorState.Intent.IsSome
@@ -397,6 +412,7 @@ type MainWindow
             RoutingStrategies.Tunnel
         )
 
+        this.Activated.Add(fun _ -> backgroundPose <- None)
         this.Deactivated.Add(fun _ -> stop WindowDeactivated)
 
         this.GotFocus.Add(fun _ ->
@@ -475,7 +491,11 @@ type MainWindow
                 box
                     {| stage = string value.Stage
                        progress = progress
-                       has_error = value.Error.IsSome |}
+                       has_error = value.Error.IsSome
+                       failure =
+                        value.Error
+                        |> Option.bind RobotTransportDiagnostics.sessionFailure
+                        |> Option.toObj |}
             )
 
             Dispatcher.UIThread.Post(

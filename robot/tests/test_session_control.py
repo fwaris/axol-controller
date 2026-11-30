@@ -1,4 +1,5 @@
 import io
+import json
 import sys
 from pathlib import Path
 import unittest
@@ -14,6 +15,20 @@ class SessionControlTests(unittest.TestCase):
             output = io.StringIO()
             self.assertEqual(expected, session.authorize_stdin(io.StringIO(value), output))
             self.assertEqual("SESSION_AUTHENTICATED\n", output.getvalue())
+
+    def test_quic_camera_configuration_reaches_the_peer_bootstrap(self):
+        nonce = "a" * 32
+        values = dict(admissionMs=100, retentionMs=400, partialTimeoutMs=300, keepAliveMs=1000)
+        def bootstrap(suffix):
+            received = {}
+            control = io.StringIO(f"AXOL_QUIC {nonce}{suffix}\nAXOL_START\n")
+            self.assertTrue(session.authorize_stdin(control, io.StringIO(), livekit=received))
+            return received
+        self.assertEqual({"quic_session": nonce}, bootstrap(""))
+        self.assertEqual(values, json.loads(bootstrap(" " + json.dumps(values))["camera_channel"]))
+        for invalid in (dict(values, keepAliveMs=0), dict(values, retentionMs=True), dict(values, unknown=2)):
+            with self.assertRaises(ValueError):
+                bootstrap(" " + json.dumps(invalid))
 
     def test_eof_or_stop_request_ends_session(self):
         for value in ["", "AXOL_STOP\n", "unexpected\n"]:

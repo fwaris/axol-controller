@@ -59,7 +59,13 @@ def validate_reference(record, identity, model_id, now):
         raise ValueError("Unsupported wrist reference policy")
     if record.get("confirmed_no_motor_changes") is not True:
         raise ValueError("Wrist reference requires confirmed unchanged motor zeroing and identity")
-    for key in ("sdk_version", "resolver_sha256", "boot_id", "hub_serial"):
+    installed_sdk = identity.get("sdk_version")
+    if not installed_sdk or record.get("sdk_version") != installed_sdk:
+        raise ValueError(
+            f"Wrist reference identity mismatch: sdk_version "
+            f"(recorded {record.get('sdk_version')!r}, installed {installed_sdk!r})"
+        )
+    for key in ("resolver_sha256", "boot_id", "hub_serial"):
         if not identity.get(key) or record.get(key) != identity[key]:
             raise ValueError("Wrist reference identity mismatch: " + key)
     if identity["sdk_version"] != SDK_VERSION or identity["resolver_sha256"] != RESOLVER_SHA256:
@@ -138,9 +144,12 @@ async def _restore(robot, model, wrist_2, wrist_3, arm_joints, motor_error, heal
     try:
         await robot.right.resolve_joint_offsets({wrist_3})
         return None
-    except motor_error:
-        record = load()
-    reference = validate_reference(record, identity(), model.id, clock())
+    except motor_error as error:
+        try:
+            record = load()
+            reference = validate_reference(record, identity(), model.id, clock())
+        except ValueError as rejection:
+            raise ValueError(f"{rejection}. Native right WRIST_3 startup: {error}") from rejection
     arm = robot.right
     if (arm._unresolved_offsets != {wrist_3} or len(arm._joint_offsets) != 8
             or not math.isnan(arm._joint_offsets[6]) or getattr(robot, "_armed", False)):

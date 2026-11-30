@@ -463,9 +463,13 @@ module StreamClockTests =
                 let before = fst video.Snapshot
                 let deadline = DateTime.UtcNow.AddSeconds 35.
 
-                while (video.PeekFrames() |> Map.forall (fun _ frame -> frame.Sequence < 40L))
-                      && DateTime.UtcNow < deadline
-                      && failures.IsEmpty do
+                let allCamerasRecovered () =
+                    let frames = video.PeekFrames()
+
+                    frames.Count = 3
+                    && (frames |> Map.forall (fun _ frame -> frame.Sequence >= 40L))
+
+                while not (allCamerasRecovered ()) && DateTime.UtcNow < deadline && failures.IsEmpty do
                     do! Task.Delay 50
 
                 Assert.Empty failures
@@ -475,4 +479,64 @@ module StreamClockTests =
                 Assert.Equal(before, fst video.Snapshot)
             finally
                 video.StopAsync().GetAwaiter().GetResult()
+        }
+
+module QuicCameraTests =
+    [<Fact>]
+    let ``partial camera profile retains defaults and rejects invalid values`` () =
+        let settings = QuicCamera.parse """{"retentionMs":650}"""
+
+        Assert.Equal(
+            { QuicCamera.defaults with
+                RetentionMs = 650 },
+            settings
+        )
+
+        for json in
+            [ """{"staleAfterMs":11000}"""
+              """{"retentionMs":0}"""
+              """{"wrong":5}"""
+              """{"admissionMs":1,"admissionMs":2}""" ] do
+            Assert.ThrowsAny<Exception>(fun () -> QuicCamera.parse json |> ignore) |> ignore
+
+    [<Fact>]
+    let ``late camera frame returns on the original read after stale notification`` () =
+        task {
+            let mutable reads = 0
+
+            let frame =
+                TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let receive _ =
+                reads <- reads + 1
+                frame.Task
+
+            let! value =
+                QuicCamera.readFrame
+                    { QuicCamera.defaults with
+                        StaleAfterMs = 10 }
+                    (fun () -> frame.SetResult 42)
+                    receive
+                    System.Threading.CancellationToken.None
+
+            Assert.Equal(42, value)
+            Assert.Equal(1, reads)
+        }
+
+    [<Fact>]
+    let ``a silent camera read is cancelled at its configured reconnect deadline`` () =
+        task {
+            let config =
+                { QuicCamera.defaults with
+                    StaleAfterMs = 5
+                    ReconnectAfterMs = 35 }
+
+            let receive (token: System.Threading.CancellationToken) =
+                task { do! Task.Delay(System.Threading.Timeout.Infinite, token) }
+
+            let! _ =
+                Assert.ThrowsAnyAsync<OperationCanceledException>(fun () ->
+                    QuicCamera.readFrame config ignore receive System.Threading.CancellationToken.None :> Task)
+
+            return ()
         }

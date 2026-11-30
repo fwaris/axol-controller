@@ -13,7 +13,7 @@ from arm_model import Model
 from preparation_kinematics import transforms
 from tip_height import (VERSION, MARGIN, GEOMETRY_ID, height_floor, bind_height,
                         check_rows, check_frames, check_path, require_binding,
-                        references, lows, verify_repair)
+                        references, lows, lowest_arm_parts, verify_repair)
 
 Q = np.array([-.6794567108, -.4794419408, .1808161736, 2.066818714, .04991650581,
               -.3234204054, -.1464158297, .7824311256, .1520181894, -.03717541695,
@@ -32,6 +32,16 @@ class SurfaceClearanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.model = Model()
+
+    def test_lowest_arm_readout_includes_both_grippers_and_elbows(self):
+        parts = lowest_arm_parts(self.model, Q)
+        self.assertEqual({'left', 'right'}, set(parts))
+        checked = lows(self.model, self.model.transforms(Q))
+        for side, part in parts.items():
+            self.assertTrue(part['part'].startswith(side + '_'))
+            self.assertLessEqual(part['height_m'], min(v for name, v in checked if name.startswith(side + '_')))
+        self.assertEqual('left_finger_1', parts['left']['part'])
+        self.assertAlmostEqual(.4449, parts['left']['height_m'], places=4)
 
     def test_surface_crosses_while_tip_center_clears_and_every_jaw_opening_is_bounded(self):
         before = Q.copy()

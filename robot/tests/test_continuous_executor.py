@@ -51,7 +51,7 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.c.state=replace(self.c.state,last_authority=self.now);await self.c.tick()
             await asyncio.sleep(0)
 
-    async def submit_desktop(self, run, obs, change=None, before_upload=None, cartesian=False, recorded_rows=None):
+    async def submit_desktop(self, run, obs, change=None, before_upload=None, cartesian=False, recorded_rows=None, transfer_delay=0):
         from app_planner_fixture import numerical_plan
 
         await self.c.planner_warmup
@@ -79,6 +79,33 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             hello.update(actions=actions,cartesian=binding)
         sent = []
 
+        if self.c.quic_policy:
+            import struct
+            offer = obs['planning_context']
+            request = copy.deepcopy(offer['request'])
+            request['action'].update(actions=hello['actions'],
+                latency_budget=min(12.,hello['latency_budget']+offer['planning_latency']))
+            if cartesian: request['action']['cartesian']=binding
+            text=json.dumps(request,separators=(',',':'),allow_nan=False)
+            plan=await asyncio.to_thread(numerical_plan,request)
+            if change is not None: change(plan)
+            # The fixture and the runtime use the exact serialized request as digest input.
+            header=json.dumps(dict(version=2,token="simulation",generation=self.c.state.generation,
+                run_id=run,observation_id=obs['id'],latency_budget=2.,inference_seconds=.05,request=text)).encode()
+            packed=struct.pack('<I',len(header))+header+gzip.compress(json.dumps(plan,allow_nan=False).encode())
+            class Submission:
+                def __init__(self):self.reads=0
+                async def recv(inner):
+                    inner.reads+=1
+                    self.assertEqual(1,inner.reads,"unexpected planning context round trip")
+                    await asyncio.sleep(transfer_delay)
+                    return packed
+                async def send(inner,value):sent.append(json.loads(value))
+            if before_upload is not None: await before_upload()
+            await self.c.tasks.serve_desktop(Submission(),"simulation",lambda:True)
+            self.assertEqual(1,len(sent))
+            return sent[0]
+
         class Socket:
             async def send(self, value):
                 sent.append(json.loads(value))
@@ -99,6 +126,75 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
         await self.c.tasks.serve_desktop(Socket(), "simulation", lambda: True)
         self.assertGreaterEqual(len(sent), 1)
         return sent[-1]
+
+    def enable_quic_fixture(self):
+        import os,subprocess,tempfile
+        self.c.quic_policy=True
+        if os.environ.get("AXOL_QUIC_GUARD"):return
+        root=Path(__file__).resolve().parents[2]
+        import hashlib
+        source=root/"native/axol-quic/policy_guard.rs"
+        suffix="dll" if os.name=="nt" else "so"
+        folder=root/"artifacts"/"quic-test-guards"/hashlib.sha256(source.read_bytes()).hexdigest()
+        folder.mkdir(parents=True,exist_ok=True)
+        library=folder/("test_guard."+suffix)
+        if not library.exists():
+            subprocess.run(["rustc","--edition=2021","--crate-type=cdylib",str(source),"-o",str(library)],check=True)
+        from unittest.mock import patch
+        env=patch.dict(os.environ,{"AXOL_QUIC_GUARD":str(library)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    async def test_quic_transfer_outlasts_legacy_handshake(self):
+        self.enable_quic_fixture()
+        run = await self.begin(desktop=True, continuous=False)
+        obs = await self.capture(run)
+        reply = await self.submit_desktop(run, obs, transfer_delay=3.25)
+        self.assertTrue(reply["ok"], reply)
+        await self.c.operation
+        self.assertEqual("moving", self.c.state.phase)
+
+    async def test_quic_single_upload_and_replay_rejection(self):
+        self.enable_quic_fixture()
+        run=await self.begin(desktop=True,continuous=False)
+        obs=await self.capture(run)
+        reply=await self.submit_desktop(run,obs)
+        self.assertTrue(reply['ok'],reply)
+        await self.c.operation
+        self.assertEqual('moving',self.c.state.phase,list(self.c.tasks.trace))
+        self.assertFalse((await self.submit_desktop(run,obs))['ok'])
+
+    async def test_quic_rejects_old_observation_and_frozen_run(self):
+        self.enable_quic_fixture()
+        run=await self.begin(desktop=True)
+        old=await self.capture(run)
+        fresh=await self.capture(run)
+        self.assertFalse((await self.submit_desktop(run,old))['ok'])
+        self.c.tasks.cancel()
+        self.assertFalse((await self.submit_desktop(run,fresh))['ok'])
+
+    async def test_quic_continuation_binds_to_measured_parent(self):
+        self.enable_quic_fixture()
+        run=await self.begin(desktop=True)
+        first=await self.capture(run)
+        self.assertTrue((await self.submit_desktop(run,first))['ok'])
+        await self.c.operation
+        initial=self.c.state.plan
+        await self.ticks(60)
+        successor=await self.capture(run)
+        self.assertEqual(initial['id'],successor['planning_context']['request']['action']['splice']['parent_plan_id'])
+        self.assertTrue((await self.submit_desktop(run,successor))['ok'])
+        await self.c.operation
+        self.assertEqual(initial['id'],self.c.tasks.pending['task_trajectory']['parent_plan_id'])
+
+    async def test_quic_cartesian_single_upload(self):
+        self.enable_quic_fixture()
+        run=await self.begin(desktop=True,continuous=False,cartesian=True)
+        obs=await self.capture(run)
+        reply=await self.submit_desktop(run,obs,cartesian=True)
+        self.assertTrue(reply['ok'],reply)
+        await self.c.operation
+        self.assertEqual('moving',self.c.state.phase,list(self.c.tasks.trace))
 
     async def test_desktop_submission_validates_and_hands_off_without_planning_callback(self):
         run = await self.begin(desktop=True)

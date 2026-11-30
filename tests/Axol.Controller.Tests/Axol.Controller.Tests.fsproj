@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+  <PropertyGroup><TargetFramework>net11.0-windows</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
   <ItemGroup><Compile Include="ControllerTests.fs" /><Compile Include="NativeMoveResizeTests.fs" /><Compile Include="TaskTests.fs" /><Compile Include="DesktopLogTests.fs" /><Compile Include="VisualizationTests.fs" /><Compile Include="NotificationTests.fs" /><Compile Include="ObservationTests.fs" /><Compile Include="ReadyPoseTests.fs" /><Compile Include="PreparationTests.fs" /><Compile Include="PosePanelTests.fs" /><Compile Include="PreparationUiTests.fs" /><Compile Include="ViewTests.fs" /><Compile Include="NavigationTests.fs" /></ItemGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia.Headless" />

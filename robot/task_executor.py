@@ -105,7 +105,13 @@ class TaskExecutor:
             self.visualization_job.cancel()
         self.visualization_job=None
 
+    def clear_quic_offer(self):
+        self.quic_offer=None
+        guard=getattr(self,"quic_guard",None)
+        if guard:guard.clear()
+
     def cancel(self):
+        self.clear_quic_offer()
         self.cancel_visualization()
         self.run=None; self.pending=None; self.observation=None; self.review_started=None;self.reviewed=False
         self.braking=False
@@ -306,6 +312,23 @@ class TaskExecutor:
                 self.observation.update(cartesian_execution_version=1,execution_intent=self.run['execution_intent'])
                 if self.continuous():
                     self.observation.update(continuity_version=1,cartesian_continuity_version=self.run['cartesian_continuity_version'])
+            if getattr(c,"quic_policy",False) and self.run.get("desktop_plan_version")==1:
+                import copy
+                template, parent = self.desktop_template(self.observation, now-seen, now,self.run.get("quic_inference_seconds",0.))
+                profile = c.desktop_profile
+                context = dict(version=1,request=template,epoch=c.state.epoch,run_id=self.run['id'],
+                    profile_id=profile['profile_id'],planning_latency=self.planning_latency,
+                    planning_budget_seconds=desktop_upload_budget(now-seen))
+                if self.run.get('quic_cached_profile')!=profile['profile_id']:
+                    context['profile']=profile
+                from quic_policy_guard import PolicyGate
+                if getattr(self,"quic_guard",None) is None:self.quic_guard=PolicyGate()
+                deadline=seen + TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-2.
+                if parent is not None:deadline=min(deadline,template['action']['splice']['start_at'])
+                key=self.quic_guard.offer((self.observation['id'],self.observation['generation'],self.observation['model_id'],
+                    context['run_id'],context['epoch'],context['profile_id']),now,deadline)
+                self.quic_offer=(self.observation,self.run,c.state.epoch,parent,copy.deepcopy(context),key)
+                self.observation['planning_context']=context
             self.diagnostic("observation",observation_id=self.observation["id"],age_ms=(now-seen)*1000)
             self.event("observation",observation=self.observation)
         elif kind=="task_predict":
@@ -516,7 +539,46 @@ class TaskExecutor:
         c.check_policy_cameras(obs["cameras"], compare_sequence=False)
         return obs, age
 
-    def desktop_request(self, message, obs, age, now):
+    def desktop_template(self, obs, age, now, inference_seconds=0.):
+        c = self.owner
+        run = self.run
+        action = dict(
+            kind="task_policy", run_id=run["id"], state=obs["state"],
+            observation_id=obs["id"], workspace=run["workspace"], table_mode=run["table_mode"],
+             operator_direct=True,
+            operator_token=run["operator_token"], task_execution_policy=TASK_EXECUTION_POLICY,
+            joint_target_policy=JOINT_TARGET_POLICY)
+        bind_height(action, run)
+        if self.sequential():
+            action['execution_strategy']=STRATEGY
+            action['reserve_entry_version']=1
+        if run.get("cartesian_execution_version") is not None:
+            action.update(cartesian_execution_version=1)
+            if self.continuous():
+                action['cartesian_continuity_version']=1
+        if self.continuous():
+            action["continuity_version"] = 1
+        parent = c.state.plan if c.state.phase == "moving" else None
+        if parent is not None:
+            if not self.continuous():
+                raise ValueError("Wait for task hold before planning a single chunk")
+            delay = handoff_delay(self.planning_latency) + inference_seconds
+            handoff = now + delay
+            if handoff + STOP_TIME >= c.state.started + parent["duration"]:
+                raise ValueError("Next prediction missed the validated handoff horizon")
+            q, v, a = sample(parent, handoff - c.state.started)
+            action["splice"] = dict(q=q.tolist(), v=v.tolist(), a=a.tolist(), start_at=handoff,
+                                    parent_plan_id=parent["id"], handoff_delay=delay, elapsed=handoff-obs["seen"])
+        else:
+            c.check_policy_pose(native(np.asarray(c.state.measured), c.backend.grippers), obs["state"])
+            # Desktop planning accounts for its own elapsed time; age is actual age.
+        if age >= TASK_OBSERVATION_TIMEOUT - TASK_OBSERVATION_RESERVE - 2.:
+            raise ValueError("Desktop prediction needs a fresh observation")
+        action["observation_budget"] = dict(version=1, age_seconds=age, force_prefix=False,
+            delivery_reserve_seconds=min(3.,max(.75,self.validation_latency*1.5+.25)))
+        return dict(start=list(c.state.measured), action=action), parent
+
+    def bind_prediction(self, message, obs, template):
         c = self.owner
         latency = message.get("latency_budget")
         if type(latency) not in (int, float) or not 0.1 <= latency <= 120.:
@@ -537,41 +599,14 @@ class TaskExecutor:
                 raise ValueError('Cartesian prediction values changed')
         elif run.get('cartesian_execution_version') is not None:
             raise ValueError('Cartesian task cannot submit native predictions')
-        action = dict(
-            kind="task_policy", run_id=run["id"], state=obs["state"], actions=rows,
-            observation_id=obs["id"], workspace=run["workspace"], table_mode=run["table_mode"],
-            latency_budget=min(12., latency + self.planning_latency), operator_direct=True,
-            operator_token=run["operator_token"], task_execution_policy=TASK_EXECUTION_POLICY,
-            joint_target_policy=JOINT_TARGET_POLICY)
-        bind_height(action, run)
-        if self.sequential():
-            action['execution_strategy']=STRATEGY
-            action['reserve_entry_version']=1
+        action = dict(template["action"],actions=rows,latency_budget=min(12.,latency+self.planning_latency))
         if cartesian is not None:
-            action.update(cartesian=cartesian,cartesian_execution_version=1)
-            if self.continuous():
-                action['cartesian_continuity_version']=1
-        if self.continuous():
-            action["continuity_version"] = 1
-        parent = c.state.plan if c.state.phase == "moving" else None
-        if parent is not None:
-            if not self.continuous():
-                raise ValueError("Wait for task hold before planning a single chunk")
-            delay = handoff_delay(self.planning_latency)
-            handoff = now + delay
-            if handoff + STOP_TIME >= c.state.started + parent["duration"]:
-                raise ValueError("Next prediction missed the validated handoff horizon")
-            q, v, a = sample(parent, handoff - c.state.started)
-            action["splice"] = dict(q=q.tolist(), v=v.tolist(), a=a.tolist(), start_at=handoff,
-                                    parent_plan_id=parent["id"], handoff_delay=delay, elapsed=handoff-obs["seen"])
-        else:
-            c.check_policy_pose(native(np.asarray(c.state.measured), c.backend.grippers), obs["state"])
-            # Desktop planning accounts for its own elapsed time; age is actual age.
-        if age >= TASK_OBSERVATION_TIMEOUT - TASK_OBSERVATION_RESERVE - 2.:
-            raise ValueError("Desktop prediction needs a fresh observation")
-        action["observation_budget"] = dict(version=1, age_seconds=age, force_prefix=False,
-            delivery_reserve_seconds=min(3.,max(.75,self.validation_latency*1.5+.25)))
-        return dict(start=list(c.state.measured), action=action), parent
+            action["cartesian"] = cartesian
+        return dict(template,action=action)
+
+    def desktop_request(self, message, obs, age, now):
+        template,parent=self.desktop_template(obs,age,now)
+        return self.bind_prediction(message,obs,template),parent
 
     async def serve_desktop(self, socket, token, is_owner):
         from app_motion_bridge import MAX_TASK_UPLOAD
@@ -582,6 +617,20 @@ class TaskExecutor:
         stage='handshake'
         began=c.clock()
         try:
+            if getattr(c, "quic_policy", False):
+                stage = "upload"
+                # QUIC delivers one complete trajectory as its first message.
+                # Account for time already spent on capture, inference and planning.
+                observation = self.observation
+                if observation is None or not is_owner():
+                    raise ValueError("No active desktop task observation")
+                budget = desktop_upload_budget(c.clock() - observation["seen"])
+                raw = await asyncio.wait_for(socket.recv(), budget)
+                if not isinstance(raw, bytes):
+                    raise ValueError("Expected a binary QUIC trajectory upload")
+                await self.accept_quic_chunk(raw,token,is_owner)
+                await socket.send('{"ok":true}')
+                return
             raw = await asyncio.wait_for(socket.recv(), 3.)
             if not isinstance(raw, str) or len(raw.encode("utf-8")) > 65536:
                 raise ValueError("Invalid desktop task handshake")
@@ -634,24 +683,11 @@ class TaskExecutor:
                     or c.state.epoch != epoch or not is_owner() or self.pending is not None
                     or self.braking or (c.operation is not None and not c.operation.done())):
                 raise ValueError("Desktop task context was superseded")
-            self.require_desktop_parent(parent, requested["action"])
-            obs["consumed"] = True
-            upload = (requested, request_text, payload, parent, now)
-            action = requested["action"]
-            if self.continuous():
-                self.diagnostic("prediction_received", observation_id=obs["id"],
-                                inference_seconds=message.get("inference_seconds"), observation_age_ms=(c.clock()-obs["seen"])*1000)
-                self.event("prediction_received", observation_id=obs["id"])
-                c.operation = self.validation_task = asyncio.create_task(self.plan_continuous(action, obs, upload))
-            else:
-                if self.sequential():
-                    self.event('cycle_receipt',stage='awaiting_acceptance',code='uploaded')
-                c.state = replace(c.state, phase="planning", reason="Validating desktop trajectory")
-                c.operation = asyncio.create_task(self.plan(action, upload))
+            self.schedule_desktop_upload(requested,request_text,payload,parent,now,obs,run,message)
             await socket.send('{"ok":true}')
             self.diagnostic('desktop_exchange',stage='accepted',seconds=c.clock()-began,
                 observation_id=obs['id'],budget_seconds=upload_seconds)
-        except (ValueError, TypeError, OverflowError, asyncio.TimeoutError) as error:
+        except (ValueError, TypeError, KeyError, OverflowError, asyncio.TimeoutError) as error:
             self.diagnostic('desktop_exchange_failed',stage=stage,seconds=c.clock()-began,
                 code='timeout' if isinstance(error,asyncio.TimeoutError) else 'rejected',
                 reason=str(error) or 'Desktop task upload timed out')
@@ -661,6 +697,61 @@ class TaskExecutor:
         finally:
             if self.desktop_offer is offer:
                 self.desktop_offer = None
+
+    async def accept_quic_chunk(self, packet, token, is_owner):
+        from app_motion_bridge import MAX_TASK_UPLOAD
+        import struct
+        c=self.owner
+        if len(packet)<5:raise ValueError('Truncated QUIC submission')
+        size=struct.unpack_from('<I',packet)[0]
+        if not 0<size<=131072 or not 0<len(packet)-4-size<=MAX_TASK_UPLOAD:
+            raise ValueError('Invalid QUIC submission sizes')
+        message=json.loads(packet[4:4+size])
+        if (not isinstance(message,dict) or message.get('version')!=2 or not is_owner()
+            or not isinstance(message.get('token'),str) or not hmac.compare_digest(message['token'],token)):
+            raise ValueError('Invalid QUIC submission identity')
+        obs,_=self.desktop_observation(message)
+        offered=getattr(self,'quic_offer',None)
+        if not offered:raise ValueError('No QUIC planning context')
+        original,run,epoch,parent,context,key=offered
+        if (original is not obs or run is not self.run or epoch!=c.state.epoch
+            or context['profile_id']!=c.desktop_profile['profile_id'] or self.desktop_offer is not None
+            or self.pending is not None or self.braking or (c.operation is not None and not c.operation.done())):
+            raise ValueError('QUIC trajectory context superseded')
+        text=message.get('request')
+        if not isinstance(text,str):raise ValueError('Missing submitted planning request')
+        submitted=json.loads(text)
+        evidence=submitted['action']
+        prediction=dict(message,actions=evidence['actions'],cartesian=evidence.get('cartesian'))
+        requested=self.bind_prediction(prediction,obs,context['request'])
+        # The desktop uses the planning latency captured with the offer.
+        requested['action']['latency_budget']=min(12.,message['latency_budget']+context['planning_latency'])
+        if submitted!=requested:raise ValueError('QUIC trajectory changed issued planning context')
+        seconds=message.get('inference_seconds',0.)
+        if type(seconds) not in (int,float) or not 0<=seconds<=120.:raise ValueError('Invalid inference duration')
+        self.require_desktop_parent(parent,requested["action"])
+        self.quic_guard.consume(key,c.clock())
+        self.schedule_desktop_upload(requested,text,packet[4+size:],parent,c.clock(),obs,run,message)
+        run['quic_inference_seconds']=seconds
+        self.quic_offer=None
+        run['quic_cached_profile']=context['profile_id']
+
+    def schedule_desktop_upload(self,requested,request_text,payload,parent,now,obs,run,message):
+        c=self.owner
+        self.require_desktop_parent(parent, requested["action"])
+        obs["consumed"] = True
+        upload = (requested, request_text, payload, parent, now)
+        action = requested["action"]
+        if self.continuous():
+            self.diagnostic("prediction_received", observation_id=obs["id"],
+                            inference_seconds=message.get("inference_seconds"), observation_age_ms=(c.clock()-obs["seen"])*1000)
+            self.event("prediction_received", observation_id=obs["id"])
+            c.operation = self.validation_task = asyncio.create_task(self.plan_continuous(action, obs, upload))
+        else:
+            if self.sequential():
+                self.event('cycle_receipt',stage='awaiting_acceptance',code='uploaded')
+            c.state = replace(c.state, phase="planning", reason="Validating desktop trajectory")
+            c.operation = asyncio.create_task(self.plan(action, upload))
 
     def require_desktop_parent(self, parent, action):
         c = self.owner
@@ -955,6 +1046,7 @@ class TaskExecutor:
             self.observation=None
 
     def pause(self,reason,failed=False):
+        self.clear_quic_offer()
         c=self.owner
         if not self.run: return
         run_id=self.run["id"]

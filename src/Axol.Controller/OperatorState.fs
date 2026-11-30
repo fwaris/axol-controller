@@ -6,6 +6,18 @@ open System.Text.Json
 open Axol.Client
 
 module OperatorControls =
+    /// Identity of a default-pose trajectory that the robot is already executing.
+    let executingDefaultPose (workspace: TaskWorkspace) (snapshot: ArmSnapshot) =
+        match workspace.Preparation.Plan, snapshot.Telemetry with
+        | Some plan, Some arm when arm.Phase = MovingArms && arm.Enabled && arm.ModeActive && arm.Fault.IsNone ->
+            match plan.Kind, arm.Plan with
+            | MoveToDefault _, Some active when
+                active.Id = plan.Id && arm.Epoch = plan.Epoch && arm.ModelId = plan.ModelId
+                ->
+                Some(arm.Generation, arm.Epoch, active.Id)
+            | _ -> None
+        | _ -> None
+
     let private command kind payload =
         let raw = JsonSerializer.Serialize payload
         use doc = JsonDocument.Parse raw
@@ -176,6 +188,27 @@ module OperatorControls =
                 && arm.Phase <> MovingArms
                 && arm.Phase <> PlanningArms
                 && arm.Phase <> EnablingArms))
+
+    let jointEnableAction (model: Model) : Msg option =
+        if
+            model.Session.Stage <> Ready
+            || model.TorqueReleasePending
+            || not model.ArmScopeVerified
+            || model.Workspace.Run.IsSome
+            || model.Policy.Stage <> PolicyDisconnected
+            || model.JointNudge.IsSome
+            || Preparation.blocksTasks model.Workspace.Preparation
+        then
+            None
+        else
+            match model.Arms with
+            | ArmsOffline _ -> Some ReconnectArmTelemetry
+            | ArmsConnected arm when
+                poseActionsAvailable model
+                && (not arm.Enabled || not (model.ClearWorkspace || OperatorPolicy.armsReady model))
+                ->
+                Some(Operator PrepareJointControls)
+            | _ -> None
 
     let private environment (model: Model) =
         match TaskTableMode.workspace model.Workspace.TableMode model.Policy with
@@ -428,6 +461,16 @@ module OperatorControls =
 
     let rec update message (model: Model) : Model * WorkspaceEffect list =
         match message with
+        | PrepareSingleArmJoints side ->
+            match model.ReleasedArm, jointEnableAction model with
+            | Some released, Some(Operator PrepareJointControls) when released <> side ->
+                update PrepareJointControls model
+            | _ -> fail "The selected arm is unavailable for single-arm joint control." model
+        | RequestOperator _
+        | PrepareJointControls when not model.ArmScopeVerified ->
+            fail "Confirm the arm torque configuration before enabling controls." model
+        | RequestOperator intent when model.ReleasedArm.IsSome && intent <> SelectOperatorMode ArmsMode ->
+            fail "Single-arm mode supports joint nudges only. Restore both-arm controls for this operation." model
         | PrepareJointControls ->
             // Use the existing acknowledged Arms transition without navigating
             // away from the controls that explicitly requested it.

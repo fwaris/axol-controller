@@ -33,9 +33,33 @@ type LoginSecrets(password: string, sudoPassword: string) =
     member _.SudoPassword = sudoPassword
     override _.ToString() = "<credentials>"
 
+[<System.Text.Json.Serialization.JsonConverter(typeof<TransportModeConverter>)>]
+type TransportMode =
+    | SshTunnels
+    | LiveKit
+    | TmoQuic
+
+and TransportModeConverter() =
+    inherit System.Text.Json.Serialization.JsonConverter<TransportMode>()
+
+    override _.Read(reader, _, _) =
+        match reader.GetString() with
+        | "ssh" -> SshTunnels
+        | "livekit" -> LiveKit
+        | "tmo-quic" -> TmoQuic
+        | _ -> raise (JsonException "Unknown controller transport")
+
+    override _.Write(writer, mode, _) =
+        writer.WriteStringValue(
+            match mode with
+            | SshTunnels -> "ssh"
+            | LiveKit -> "livekit"
+            | TmoQuic -> "tmo-quic"
+        )
+
 type ConnectionSettings =
     { Host: string
-      UseLiveKit: bool
+      Transport: TransportMode
       Username: string
       SshPort: int
       LocalPort: int
@@ -51,7 +75,7 @@ type ConnectionSettings =
 module ConnectionSettings =
     let defaults =
         { Host = "axol"
-          UseLiveKit = false
+          Transport = SshTunnels
           Username = ""
           SshPort = 22
           LocalPort = 8766
@@ -229,6 +253,19 @@ type SettingsRepository(path: string, vault: ICredentialStore) =
                     |> Option.defaultWith (fun () -> failwith "Invalid saved settings.")
 
                 use document = JsonDocument.Parse json
+
+                let restored =
+                    match document.RootElement.TryGetProperty "Transport" with
+                    | true, value when value.ValueKind = JsonValueKind.String -> restored
+                    | true, _ -> raise (JsonException "Invalid controller transport")
+                    | _ ->
+                        let legacy =
+                            match document.RootElement.TryGetProperty "UseLiveKit" with
+                            | true, flag -> flag.GetBoolean()
+                            | _ -> false
+
+                        { restored with
+                            Transport = if legacy then LiveKit else SshTunnels }
 
                 let restored =
                     match document.RootElement.TryGetProperty "RemoteTimeoutMilliseconds" with

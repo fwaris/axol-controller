@@ -45,6 +45,7 @@ module TaskFixtures =
               Plan = None
               Fault = None
               Reason = "Holding"
+              LowestParts = None
               MaxErrorRadians = 0. }
 
         { model with

@@ -29,7 +29,19 @@ def authorize_stdin(stream, output, planning=None, livekit=None):
     "No ownership or service changes until the authenticated app says START."
     print("SESSION_AUTHENTICATED", file=output, flush=True)
     line=stream.readline(4096).strip()
-    if line.startswith('AXOL_LIVEKIT '):
+    if line.startswith("AXOL_QUIC "):
+        nonce, _, camera = line[len("AXOL_QUIC "):].partition(" ")
+        if livekit is None or not re.fullmatch("[0-9a-f]{32}",nonce):
+            raise ValueError("Invalid QUIC session binding")
+        if camera:
+            values = json.loads(camera)
+            if (not isinstance(values, dict) or set(values) != {"admissionMs", "retentionMs", "partialTimeoutMs", "keepAliveMs"}
+                    or not all(type(v) is int and 1 <= v <= 60000 for v in values.values()) or not 100 <= values["keepAliveMs"] <= 4000):
+                raise ValueError("Invalid QUIC camera configuration")
+            livekit["camera_channel"] = json.dumps(values)
+        livekit.update(quic_session=nonce)
+        line = stream.readline(4096).strip()
+    elif line.startswith('AXOL_LIVEKIT '):
         data=json.loads(line[len('AXOL_LIVEKIT '):])
         from urllib.parse import urlparse
         import ipaddress
@@ -137,7 +149,7 @@ def session_workers():
     for path in Path("/proc").glob("[0-9]*/cmdline"):
         try:
             args = path.read_bytes().replace(b"\0", b" ").decode(errors="replace")
-            if directory in args and any(name in args for name in ("adapter.py", "arm_server.py", "arm_planner.py", "planning_worker.py", "video_server.py", "livekit_bridge.py")):
+            if directory in args and any(name in args for name in ("adapter.py", "arm_server.py", "arm_planner.py", "planning_worker.py", "video_server.py", "livekit_bridge.py", "quic_bridge.py")):
                 workers.append(int(path.parent.name))
         except (OSError, ValueError):
             pass
@@ -318,7 +330,21 @@ def run_session(args):
             environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1", AXOL_CONTROLLER_INTERLOCK=str(interlock),
                                AXOL_CONTROLLER_REMOTE_TIMEOUT_MS=str(getattr(args,'remote_timeout_ms',DEFAULT_TIMEOUT_MS)),
                                AXOL_CONTROLLER_ENDPOINT_JOINT_DEGREES=str(getattr(args,'endpoint_joint_degrees',DEFAULT_JOINT_DEGREES)))
-            if isinstance(getattr(args,'livekit',None),dict):
+            if isinstance(getattr(args,'livekit',None),dict) and 'quic_session' in args.livekit:
+                import select
+                root=Path(__file__).parent
+                if 'camera_channel' in args.livekit:
+                    environment['AXOL_QUIC_CAMERA_CHANNEL'] = args.livekit['camera_channel']
+                bridge=subprocess.Popen([report['interpreter'],'-u',str(root/'quic_bridge.py'),'--base-port',str(args.port)],
+                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=sys.stderr,env=environment,start_new_session=True)
+                bridges.append(bridge)
+                bridge.stdin.write((args.livekit['quic_session']+'\n').encode());bridge.stdin.flush()
+                if not select.select([bridge.stdout],[],[],25)[0]:raise RuntimeError('QUIC startup timed out')
+                line=bridge.stdout.readline(128).decode().strip()
+                if not re.fullmatch(r'QUIC_READY [0-9]{1,5}',line):raise RuntimeError('QUIC pairing failed')
+                args.app_planning['port']=int(line.split()[1])
+                environment['AXOL_QUIC_POLICY']='1'
+            elif isinstance(getattr(args,'livekit',None),dict):
                 root=Path(__file__).parent
                 interpreter=root/'livekit-venv/bin/python'
                 native=root/'liblivekit_ffi-0.13.4.so'
