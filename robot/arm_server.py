@@ -24,7 +24,7 @@ from arm_authority import clock_lower_bound
 from arm_interlock import Interlock
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS
 from task_executor import TaskExecutor
-from tip_height import height_floor, bind_height, check_rows, require_binding, lowest_arm_parts
+from tip_height import task_surface_lows, lows, height_floor, bind_height, check_rows, require_binding, lowest_arm_parts
 from arm_model import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE
 from sdk_reset import reset_profile, validate_reset_config
 
@@ -649,6 +649,8 @@ class ArmController:
         operation = "initialize_grippers" if policy else "enable_hold"
         began = self.clock()
         try:
+            if "AXOL_JETSON_PREVIEW" in os.environ and (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1" or policy):
+                raise ValueError("Jetson named-pose preview mode does not enable motors")
             deadline = self.clock() + 3
             while not self.interlock.stationary():
                 if self.clock() >= deadline:
@@ -837,13 +839,19 @@ class ArmController:
                         from surface_recovery import complete
                         recovery_ready = complete(self.backend.model,self.state.measured,plan)
                     if error <= math.radians(2) and recovery_ready:
+                        elapsed = max(0., now-self.state.started)
+                        timing = f" · move took {elapsed:.1f} s" if plan.get("operator_request_id") else ""
                         self.state = replace(self.state, phase="holding", plan=None,
                                              baseline=tuple(plan["target"]) if plan.get("baseline") == "vr_settled_rest" else self.state.baseline,
-                                             reason=f"Target reached; holding (max error {math.degrees(error):.2f}°)")
+                                             reason=f"Target reached; holding (max error {math.degrees(error):.2f}°){timing}")
                         if plan.get('preparation_binding',{}).get('operator_token') is not None:
                             self.preparation.stage='idle'
                             self.remote_authority.revoke()
-                            self.operator.event('pose_complete',plan_id=plan['id'])
+                            start=np.asarray(plan['start'])
+                            self.operator.event('pose_complete',plan_id=plan['id'],elapsed_seconds=elapsed,
+                                measured_displacement_deg=math.degrees(float(np.max(np.abs(np.asarray(self.state.measured)-start)))),
+                                requested_displacement_deg=math.degrees(float(np.max(np.abs(np.asarray(plan['target'])-start)))),
+                                endpoint_error_deg=math.degrees(error))
                         elif plan.get("preparation_profile"): self.preparation.completed(plan)
                     elif now-self.state.started > plan["duration"]+5:
                         self.stop("Raised Table ready did not achieve measured clearance; hold retained; inspect locally"
@@ -863,6 +871,7 @@ class ArmController:
         if self.backend.enabled and self.target is not None and not self.command_faulted:
             if self.state.phase == "moving":
                 self.backend.model.validate(self.target)
+                surfaces = task_surface_lows if (self.state.plan or {}).get("task") or (self.state.plan or {}).get("planner") == "axol_jetson" else lows
                 try:
                     if (self.state.plan or {}).get('raised_ready_policy') is not None:
                         from raised_ready import check_live
@@ -873,16 +882,15 @@ class ArmController:
                     elif (self.state.plan or {}).get('pose_retraction') is not None:
                         from pose_retraction import check_live
                         check_live(self,self.state.plan,self.target)
-                    else:check_rows(self.backend.model,[self.state.measured,self.target],height_floor(self.state.plan or {}))
+                    else:check_rows(self.backend.model,[self.state.measured,self.target],height_floor(self.state.plan or {}),surfaces=surfaces)
                 except ValueError as error:
-                    from tip_height import lows
                     measured=np.asarray(self.state.measured)
                     target=np.asarray(self.target).copy()
                     plan_id=(self.state.plan or {}).get("id")
                     feedback_age_ms=(self.clock()-self.state.seen)*1000
                     self.stop(str(error))
-                    measured_heights={name:float(value) for name,value in lows(self.backend.model,self.backend.model.transforms(measured))}
-                    target_heights={name:float(value) for name,value in lows(self.backend.model,self.backend.model.transforms(target))}
+                    measured_heights={name:float(value) for name,value in surfaces(self.backend.model,self.backend.model.transforms(measured))}
+                    target_heights={name:float(value) for name,value in surfaces(self.backend.model,self.backend.model.transforms(target))}
                     measured_part=min(measured_heights,key=measured_heights.get)
                     target_part=min(target_heights,key=target_heights.get)
                     self.tasks.diagnostic('tip_height_violation',reason=str(error),
@@ -948,6 +956,8 @@ class ArmController:
                 self.arm_height_readout = (model.id, now, arm_heights)
         preview = ({key: value for key, value in state.plan.items() if key not in ("path","path16","velocity16","acceleration16","links","preparation_preview","task_trajectory","surface_repair")}
                    if state.plan is not None else None)
+        if preview is not None and state.phase == "moving" and preview.get("operator_request_id"):
+            preview["elapsed_seconds"] = max(0., now-state.started)
         error = (float(np.max(np.abs(np.asarray(state.measured)-self.target)))
                  if state.measured and self.target is not None else 0)
         return {"generation": state.generation, "epoch": state.epoch, "phase": state.phase,
@@ -978,6 +988,13 @@ class ArmController:
             await self.tick()
             valid_session = True
             kind = message.get("kind")
+            if "AXOL_JETSON_PREVIEW" in os.environ:
+                read_only = kind in ("stop", "status", "task_capabilities", "task_operator_table", "task_operator_preview")
+                named_move = (kind in ("pulse", "task_freeze", "task_pause")
+                              or kind == "task_operator_prepare" and message.get("mode") == "arms" and message.get("initialize_grippers") is False
+                              or kind == "task_operator_pose" and message.get("destination") in ("vr_ready", "table_ready", "table_ready_splayed"))
+                if not read_only and not (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") == "1" and named_move):
+                    raise ValueError("Command unavailable in the selected Jetson named-pose mode")
             released = getattr(self.backend, "released_arm", None)
             if released is not None:
                 if kind not in ("stop", "status", "pulse", "plan", "start", "task_capabilities",
@@ -1355,6 +1372,10 @@ async def serve(backend, interlock, port, token, stopped):
             import hmac
             if hello.get("version") != 1 or hello.get("kind") not in ("hello", "release_torque", "release_single_arm", "restore_arm_pair") or not isinstance(hello.get("token"), str) or not hmac.compare_digest(hello["token"], token):
                 raise ValueError("Invalid arm session token")
+            if ("AXOL_JETSON_PREVIEW" in os.environ and os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1"
+                    and hello["kind"] != "hello"):
+                await socket.send(json.dumps(dict(ok=False, error="Torque changes are unavailable in Jetson preview mode")))
+                return
             if owner is not None and owner.state != SocketState.OPEN:
                 await asyncio.wait_for(owner_released.wait(), 3)
             if owner is not None:

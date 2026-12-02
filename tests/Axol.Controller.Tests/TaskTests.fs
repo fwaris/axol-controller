@@ -1311,6 +1311,31 @@ module TaskUiTests =
         )
 
     [<Fact>]
+    let jetsonPreviewOnlyRejectsMoveBeforeParkingAndAllowsPreview () =
+        let initial = TaskFixtures.ready ReviewInference
+
+        let model =
+            { initial with
+                Operator =
+                    { initial.Operator with
+                        NamedPosePreviewOnly = true } }
+
+        let _, move =
+            OperatorControls.update (RequestOperator(MoveOperatorPose Axol.Motion.VrReady)) model
+
+        Assert.Empty move
+
+        let _, preview =
+            OperatorControls.update (RequestOperator(PreviewOperatorPose Axol.Motion.VrReady)) model
+
+        Assert.Contains(
+            preview,
+            function
+            | SendTaskCommand(_, "task_operator_preview", _) -> true
+            | _ -> false
+        )
+
+    [<Fact>]
     let operatorPosePreviewNeverParksEnablesOrExecutes () =
         let initial = TaskFixtures.ready ReviewInference
 

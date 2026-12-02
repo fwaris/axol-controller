@@ -1534,6 +1534,58 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(self.c.state.plan)
         finally:self.backend.simulation=True
 
+    async def test_jetson_named_move_from_hold_to_verified_endpoint(self):
+        from preparation_geometry import DEFAULT_DESTINATIONS, default_pose_target
+        import os
+        limits=json.dumps(dict(elbow=.015,velocity=.05,acceleration=.05,tip=.01))
+        with patch.dict(os.environ,AXOL_JETSON_PREVIEW=limits,AXOL_JETSON_NAMED_EXECUTION='1'):
+            await self.c.release()
+            await self.c.claim()
+            for destination in DEFAULT_DESTINATIONS:
+                goal=default_pose_target(DEFAULT_DESTINATIONS[destination],self.backend.model.id)
+                self.backend.q=goal.copy()
+                self.backend.q[0]+=.005
+                self.c.target=self.backend.q.copy()
+                await self.c.read_state()
+                token=await self.prepare('arms')
+                reply=await self.send('task_operator_pose',operator_token=token,request_id=str(uuid.uuid4()),
+                                      destination=destination,table_mode='model_led',workspace=None)
+                self.assertTrue(reply['ok'],reply['error'])
+                await self.c.operation
+                self.assertEqual('moving',self.c.state.phase,self.c.policy_delivery)
+                self.assertEqual('axol_jetson',self.c.state.plan['planner'])
+                for _ in range(650):
+                    self.c.state=replace(self.c.state,last_authority=self.now)
+                    await self.tick(1/120)
+                    if self.c.state.phase!='moving':break
+                self.assertEqual('pose_complete',self.c.policy_delivery.get('stage'),self.c.state.reason)
+                np.testing.assert_allclose(self.backend.q,goal,atol=1e-8)
+
+    async def test_jetson_named_move_stop_and_preview_only(self):
+        from preparation_geometry import default_pose_target
+        import os
+        limits=json.dumps(dict(elbow=.015,velocity=.05,acceleration=.05,tip=.01))
+        with patch.dict(os.environ,AXOL_JETSON_PREVIEW=limits,AXOL_JETSON_NAMED_EXECUTION='0'):
+            reply=await self.send('task_operator_prepare',mode='arms',token=str(uuid.uuid4()),initialize_grippers=False)
+            self.assertFalse(reply['ok'])
+            self.assertFalse(self.backend.enabled)
+        with patch.dict(os.environ,AXOL_JETSON_PREVIEW=limits,AXOL_JETSON_NAMED_EXECUTION='1'):
+            await self.c.release()
+            await self.c.claim()
+            self.backend.q=default_pose_target('preparation_default_vr',self.backend.model.id)
+            self.backend.q[0]+=.02
+            await self.c.read_state()
+            token=await self.prepare('arms')
+            reply=await self.send('task_operator_pose',operator_token=token,request_id=str(uuid.uuid4()),
+                                  destination='vr_ready',table_mode='model_led',workspace=None)
+            self.assertTrue(reply['ok'],reply['error'])
+            await self.c.operation
+            self.assertEqual('moving',self.c.state.phase,self.c.policy_delivery)
+            self.assertTrue((await self.send('stop'))['ok'])
+            await self.tick()
+            self.assertEqual('holding',self.c.state.phase)
+            self.assertIsNone(self.c.state.plan)
+
     async def test_scene_override_move_keeps_tracking_stop_without_review(self):
         from pose_scene_override import POLICY
         from preparation_geometry import default_pose_target

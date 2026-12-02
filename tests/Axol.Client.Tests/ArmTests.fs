@@ -390,6 +390,45 @@ module ArmTests =
         | Ok _ -> failwith "A refused handshake must not create arm telemetry or authority"
 
     [<Fact>]
+    let ``moving VR ready telemetry recognizes the Jetson planner`` () =
+        let reply =
+            System.Text.Json.Nodes.JsonNode.Parse(ArmFixtures.reply 0.0)
+            |> Option.ofObj
+            |> Option.get
+
+        let status = reply["status"] |> Option.ofObj |> Option.get
+        status["phase"] <- System.Text.Json.Nodes.JsonValue.Create "moving"
+        status["enabled"] <- System.Text.Json.Nodes.JsonValue.Create true
+        let joints = List.replicate 14 0.
+        let tips = List.replicate 2 [ 0.; 0.; 0. ]
+
+        status["plan"] <-
+            JsonSerializer.SerializeToNode
+                {| id = Guid.NewGuid()
+                   epoch = 1
+                   planner = "axol_jetson"
+                   preparation_profile = "preparation_default_vr"
+                   model_id = String.replicate 64 "a"
+                   start = joints
+                   target = joints
+                   duration = 210.
+                   tip_start = tips
+                   tip_target = tips |}
+
+        let decode () =
+            ArmProtocol.decode (Encoding.UTF8.GetBytes(reply.ToJsonString()))
+
+        match decode () with
+        | Ok result ->
+            Assert.Equal(MovingArms, result.Status.Phase)
+            Assert.Equal(AxolJetsonPlanner, result.Status.Plan.Value.Planner)
+        | Error reason -> failwith reason
+
+        let plan = status["plan"] |> Option.ofObj |> Option.get
+        plan["planner"] <- System.Text.Json.Nodes.JsonValue.Create "unrecognized"
+        Assert.True(decode () |> Result.isError)
+
+    [<Fact>]
     let ``protocol checks joint ordering and remote telemetry age`` () =
         let valid = ArmProtocol.decode (ArmFixtures.reply 0.0)
         Assert.True(Result.isOk valid)
@@ -1735,6 +1774,7 @@ module PoseHeartbeatTests =
                       Target = status.Measured
                       Duration = TimeSpan.FromSeconds 5.
                       TipStart = []
+                      ElapsedSeconds = None
                       TipTarget = [] }
 
                 let moving =

@@ -621,6 +621,8 @@ module OperatorControls =
                             |> Set.add "SetupAdvanced"
                             |> Set.add "OperatorDiagnostics" } },
             []
+        | RequestOperator(MoveOperatorPose _) when model.Operator.NamedPosePreviewOnly ->
+            fail "Jetson can preview this pose. For physical motion, reconnect with Workstation planner." model
         | RequestOperator(MoveOperatorPose _ | PreviewOperatorPose _) when
             model.Arms.Telemetry
             |> Option.exists (fun arm -> arm.Phase = FaultedArms || arm.Fault.IsSome)
@@ -911,6 +913,13 @@ module OperatorControls =
                                 let depth = depthOverlay request false root
                                 let review = depth |> Option.bind _.Review
 
+                                let showTarget =
+                                    not moving
+                                    && review.IsNone
+                                    && (match plan.Kind with
+                                        | MoveToDefault _ -> true
+                                        | _ -> false)
+
                                 let adjustment =
                                     match root.GetProperty("preview").TryGetProperty "surface_adjustment" with
                                     | true, value ->
@@ -968,12 +977,13 @@ module OperatorControls =
                                                       IllustratedPose = None
                                                       Depth = depth
                                                       CorrectedLinks = [] }
-                                            PreviewPosition = 0.
+                                            PreviewPosition = if showTarget then 1. else 0.
                                             PreviewPlaying = review.IsSome
                                             PreviewStarted = Stopwatch.GetTimestamp()
                                             PreviewCompleted = false
                                             ShowVisualization =
-                                                plan.Kind = SplayClearance
+                                                showTarget
+                                                || plan.Kind = SplayClearance
                                                 || review.IsSome
                                                 || model.Workspace.ShowVisualization
                                             ShowSimulation = true } },

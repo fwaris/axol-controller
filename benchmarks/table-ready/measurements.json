@@ -1,0 +1,2257 @@
+{
+  "production_baseline": [
+    {
+      "digest": "82707970f7e239ca33e62d17bb2d5c4a5aa1e9c95df3b5e9a933a78f5f944910",
+      "duration": 288.7,
+      "planning_s": 1.303017,
+      "run": 1,
+      "samples": 34645,
+      "speed": 0.015
+    },
+    {
+      "digest": "82707970f7e239ca33e62d17bb2d5c4a5aa1e9c95df3b5e9a933a78f5f944910",
+      "duration": 288.7,
+      "planning_s": 0.73688,
+      "run": 2,
+      "samples": 34645,
+      "speed": 0.015
+    },
+    {
+      "digest": "82707970f7e239ca33e62d17bb2d5c4a5aa1e9c95df3b5e9a933a78f5f944910",
+      "duration": 288.7,
+      "planning_s": 0.5304065,
+      "run": 3,
+      "samples": 34645,
+      "speed": 0.015
+    },
+    {
+      "digest": "0fb28cd380bc1ae5d38abcd47ac71fcbd367535f35bb0d3f2801e80341286a8f",
+      "duration": 216.53333333333333,
+      "planning_s": 0.3944716,
+      "run": 1,
+      "samples": 25985,
+      "speed": 0.02
+    },
+    {
+      "digest": "0fb28cd380bc1ae5d38abcd47ac71fcbd367535f35bb0d3f2801e80341286a8f",
+      "duration": 216.53333333333333,
+      "planning_s": 0.367901,
+      "run": 2,
+      "samples": 25985,
+      "speed": 0.02
+    },
+    {
+      "digest": "0fb28cd380bc1ae5d38abcd47ac71fcbd367535f35bb0d3f2801e80341286a8f",
+      "duration": 216.53333333333333,
+      "planning_s": 0.3647928,
+      "run": 3,
+      "samples": 25985,
+      "speed": 0.02
+    }
+  ],
+  "records": [
+    {
+      "route": "direct",
+      "speed": 0.015,
+      "mode": "quintic",
+      "seconds": 288.7,
+      "holds": 1,
+      "samples": 34645,
+      "plan_p50": 0.15471849999994447,
+      "plan_p95": 0.15559446999886858,
+      "elbow": 0.014999767215932991,
+      "velocity": 0.014999767215932991,
+      "acceleration": 0.00031996748290907817,
+      "jerk": 2.3028874807096145e-05,
+      "tip": 0.006286862258557602,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 1.276974499998687,
+      "packet": "direct-0.015-quintic.json.gz",
+      "label": "direct / quintic",
+      "p50": 0.15471849999994447,
+      "p95": 0.15559446999886858,
+      "sdk": {
+        "packet": "direct-0.015-quintic.json.gz",
+        "accepted": true,
+        "seconds": 7.116671436000615,
+        "trials_s": [
+          7.116671436000615,
+          7.149172222008929,
+          7.112399845966138
+        ],
+        "min_sdk_distance_m": 0.024306118488311768,
+        "min_sdk_margin_m": 0.009251857176423073
+      },
+      "total": 296.17138993600054
+    },
+    {
+      "route": "direct",
+      "speed": 0.015,
+      "mode": "ruckig",
+      "seconds": 156.16666666666666,
+      "holds": 1,
+      "samples": 18741,
+      "plan_p50": 0.01824979999946663,
+      "plan_p95": 0.018896899999162997,
+      "elbow": 0.014999535953776899,
+      "velocity": 0.014999535953776899,
+      "acceleration": 0.027217673139290355,
+      "jerk": 0.0499953629855554,
+      "tip": 0.006534085926170183,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.7514920000012353,
+      "packet": "direct-0.015-ruckig.json.gz",
+      "label": "direct / ruckig",
+      "p50": 0.01824979999946663,
+      "p95": 0.018896899999162997,
+      "sdk": {
+        "packet": "direct-0.015-ruckig.json.gz",
+        "accepted": true,
+        "seconds": 3.9050966509385034,
+        "trials_s": [
+          3.919911595992744,
+          3.9050966509385034,
+          3.8980425850022584
+        ],
+        "min_sdk_distance_m": 0.024306148290634155,
+        "min_sdk_margin_m": 0.00925188697874546
+      },
+      "total": 160.29001311760462
+    },
+    {
+      "route": "direct",
+      "speed": 0.015,
+      "mode": "toppra",
+      "seconds": 154.58333333333334,
+      "holds": 1,
+      "samples": 18551,
+      "plan_p50": 0.0514340000008815,
+      "plan_p95": 0.0638423899998088,
+      "elbow": 0.014998938521166849,
+      "velocity": 0.014998938521166849,
+      "acceleration": 0.04987248130632338,
+      "jerk": 3.4800117246760465,
+      "tip": 0.006534500746165791,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": false,
+      "label": "direct / toppra",
+      "p50": 0.0514340000008815,
+      "p95": 0.0638423899998088
+    },
+    {
+      "route": "direct",
+      "speed": 0.015,
+      "mode": "toppra-smooth",
+      "seconds": 158.61666666666667,
+      "holds": 1,
+      "samples": 19035,
+      "plan_p50": 0.05217129999982717,
+      "plan_p95": 0.053010549999089565,
+      "elbow": 0.014998938521166849,
+      "velocity": 0.014998938521166849,
+      "acceleration": 0.007468351147110752,
+      "jerk": 0.02483277404508044,
+      "tip": 0.0065327280385745045,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.6976205999999365,
+      "packet": "direct-0.015-toppra-smooth.json.gz",
+      "label": "direct / toppra-smooth",
+      "p50": 0.05217129999982717,
+      "p95": 0.053010549999089565,
+      "sdk": {
+        "packet": "direct-0.015-toppra-smooth.json.gz",
+        "accepted": true,
+        "seconds": 3.887397017912008,
+        "trials_s": [
+          3.875932540046051,
+          3.887397017912008,
+          3.9583593979477882
+        ],
+        "min_sdk_distance_m": 0.024306118488311768,
+        "min_sdk_margin_m": 0.009251857176423073
+      },
+      "total": 162.7562349845785
+    },
+    {
+      "route": "direct",
+      "speed": 0.02,
+      "mode": "quintic",
+      "seconds": 216.53333333333333,
+      "holds": 1,
+      "samples": 25985,
+      "plan_p50": 0.1287468999998964,
+      "plan_p95": 0.1425873700003649,
+      "elbow": 0.019998919790555902,
+      "velocity": 0.019998919790555902,
+      "acceleration": 0.0005687872828730178,
+      "jerk": 5.456806206893816e-05,
+      "tip": 0.008382160359440402,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.9293491000007634,
+      "packet": "direct-0.020-quintic.json.gz",
+      "label": "direct / quintic",
+      "p50": 0.1287468999998964,
+      "p95": 0.1425873700003649,
+      "sdk": {
+        "packet": "direct-0.020-quintic.json.gz",
+        "accepted": true,
+        "seconds": 5.383327970979735,
+        "trials_s": [
+          5.38707067607902,
+          5.383327970979735,
+          5.372124420944601
+        ],
+        "min_sdk_distance_m": 0.024306118488311768,
+        "min_sdk_margin_m": 0.009251857176423073
+      },
+      "total": 222.24540820431295
+    },
+    {
+      "route": "direct",
+      "speed": 0.02,
+      "mode": "ruckig",
+      "seconds": 116.75,
+      "holds": 0,
+      "samples": 14011,
+      "plan_p50": 0.008974700000180746,
+      "plan_p95": 0.009125809999932243,
+      "elbow": 0.01999882140706788,
+      "velocity": 0.01999882140706788,
+      "acceleration": 0.03147608964750859,
+      "jerk": 0.04999116384851732,
+      "tip": 0.008711165166973383,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.5336924999992334,
+      "packet": "direct-0.020-ruckig.json.gz",
+      "label": "direct / ruckig",
+      "p50": 0.008974700000180746,
+      "p95": 0.009125809999932243,
+      "sdk": {
+        "packet": "direct-0.020-ruckig.json.gz",
+        "accepted": true,
+        "seconds": 2.939850933966227,
+        "trials_s": [
+          2.9366880180314183,
+          2.939850933966227,
+          2.944837030954659
+        ],
+        "min_sdk_distance_m": 0.024306148290634155,
+        "min_sdk_margin_m": 0.00925188697874546
+      },
+      "total": 119.69882563396641
+    },
+    {
+      "route": "direct",
+      "speed": 0.02,
+      "mode": "toppra",
+      "seconds": 115.94166666666666,
+      "holds": 0,
+      "samples": 13914,
+      "plan_p50": 0.01852130000042962,
+      "plan_p95": 0.020332549999693583,
+      "elbow": 0.01999786599350628,
+      "velocity": 0.01999786599350628,
+      "acceleration": 0.04432790824964172,
+      "jerk": 3.285442357690016,
+      "tip": 0.008712009521789889,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": false,
+      "label": "direct / toppra",
+      "p50": 0.01852130000042962,
+      "p95": 0.020332549999693583
+    },
+    {
+      "route": "direct",
+      "speed": 0.02,
+      "mode": "toppra-smooth",
+      "seconds": 117.95833333333333,
+      "holds": 0,
+      "samples": 14156,
+      "plan_p50": 0.018875499999921885,
+      "plan_p95": 0.018966219999856548,
+      "elbow": 0.01999786599350628,
+      "velocity": 0.01999786599350628,
+      "acceleration": 0.009957443663211052,
+      "jerk": 0.022072977174047992,
+      "tip": 0.008708720174930993,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.5841053999993164,
+      "packet": "direct-0.020-toppra-smooth.json.gz",
+      "label": "direct / toppra-smooth",
+      "p50": 0.018875499999921885,
+      "p95": 0.018966219999856548,
+      "sdk": {
+        "packet": "direct-0.020-toppra-smooth.json.gz",
+        "accepted": true,
+        "seconds": 2.939824596978724,
+        "trials_s": [
+          2.920453482074663,
+          2.939824596978724,
+          2.961653382051736
+        ],
+        "min_sdk_distance_m": 0.024306148290634155,
+        "min_sdk_margin_m": 0.00925188697874546
+      },
+      "total": 120.91703343031197
+    },
+    {
+      "route": "archived",
+      "speed": 0.015,
+      "mode": "quintic",
+      "seconds": 470.5083333333333,
+      "holds": 9,
+      "samples": 56462,
+      "plan_p50": 0.3162873999990552,
+      "plan_p95": 0.3188257599998906,
+      "elbow": 0.014999767215932991,
+      "velocity": 0.04994154372602977,
+      "acceleration": 0.027542491966325855,
+      "jerk": 0.05057883056380774,
+      "tip": 0.00909079814835871,
+      "min_cross_arm_m": 0.21550308502902443,
+      "limits_pass": false,
+      "label": "archived / quintic",
+      "p50": 0.3162873999990552,
+      "p95": 0.3188257599998906
+    },
+    {
+      "route": "archived",
+      "speed": 0.015,
+      "mode": "ruckig",
+      "seconds": 256.51666666666665,
+      "holds": 9,
+      "samples": 30783,
+      "plan_p50": 0.030542700000296463,
+      "plan_p95": 0.03101727000084793,
+      "elbow": 0.014999535953776899,
+      "velocity": 0.04999310603632123,
+      "acceleration": 0.04984726815675522,
+      "jerk": 0.0499953629855554,
+      "tip": 0.00999653746199909,
+      "min_cross_arm_m": 0.21550308502902443,
+      "limits_pass": true,
+      "workstation_adapter_s": 1.1695075999996334,
+      "packet": "archived-0.015-ruckig.json.gz",
+      "label": "archived / ruckig",
+      "p50": 0.030542700000296463,
+      "p95": 0.03101727000084793,
+      "sdk": {
+        "packet": "archived-0.015-ruckig.json.gz",
+        "accepted": true,
+        "seconds": 6.332238927017897,
+        "trials_s": [
+          6.336807646905072,
+          6.330102798994631,
+          6.332238927017897
+        ],
+        "min_sdk_distance_m": 0.02427477389574051,
+        "min_sdk_margin_m": 0.009220512583851814
+      },
+      "total": 264.67944829368486
+    },
+    {
+      "route": "archived",
+      "speed": 0.015,
+      "mode": "toppra",
+      "seconds": 247.94166666666666,
+      "holds": 9,
+      "samples": 29754,
+      "plan_p50": 0.10022759999992559,
+      "plan_p95": 0.10439270999977453,
+      "elbow": 0.014998938521166849,
+      "velocity": 0.04999145648071579,
+      "acceleration": 0.04998291737381422,
+      "jerk": 4.43675326148707,
+      "tip": 0.009997660220831739,
+      "min_cross_arm_m": 0.21550308502902443,
+      "limits_pass": false,
+      "label": "archived / toppra",
+      "p50": 0.10022759999992559,
+      "p95": 0.10439270999977453
+    },
+    {
+      "route": "archived",
+      "speed": 0.015,
+      "mode": "toppra-smooth",
+      "seconds": 268.10833333333335,
+      "holds": 9,
+      "samples": 32174,
+      "plan_p50": 0.10826189999897906,
+      "plan_p95": 0.12901869000015723,
+      "elbow": 0.014998938521166849,
+      "velocity": 0.04998434210580327,
+      "acceleration": 0.024892011527199998,
+      "jerk": 0.04977532996974787,
+      "tip": 0.009997660220825481,
+      "min_cross_arm_m": 0.21550308502902096,
+      "limits_pass": true,
+      "workstation_adapter_s": 1.1170595000003232,
+      "packet": "archived-0.015-toppra-smooth.json.gz",
+      "label": "archived / toppra-smooth",
+      "p50": 0.10826189999897906,
+      "p95": 0.12901869000015723,
+      "sdk": {
+        "packet": "archived-0.015-toppra-smooth.json.gz",
+        "accepted": true,
+        "seconds": 6.611416662926786,
+        "trials_s": [
+          6.599818186019547,
+          6.611416662926786,
+          6.626766702043824
+        ],
+        "min_sdk_distance_m": 0.024274758994579315,
+        "min_sdk_margin_m": 0.00922049768269062
+      },
+      "total": 276.6280118962591
+    },
+    {
+      "route": "archived",
+      "speed": 0.02,
+      "mode": "quintic",
+      "seconds": 398.34166666666664,
+      "holds": 9,
+      "samples": 47802,
+      "plan_p50": 0.23682589999953052,
+      "plan_p95": 0.23966837000116356,
+      "elbow": 0.019998919790555902,
+      "velocity": 0.04994154372602977,
+      "acceleration": 0.027542491966325855,
+      "jerk": 0.05057883056380774,
+      "tip": 0.009854826957278733,
+      "min_cross_arm_m": 0.21550308502902443,
+      "limits_pass": false,
+      "label": "archived / quintic",
+      "p50": 0.23682589999953052,
+      "p95": 0.23966837000116356
+    },
+    {
+      "route": "archived",
+      "speed": 0.02,
+      "mode": "ruckig",
+      "seconds": 218.36666666666667,
+      "holds": 9,
+      "samples": 26205,
+      "plan_p50": 0.029059399999823654,
+      "plan_p95": 0.030521359999693232,
+      "elbow": 0.019998536539098666,
+      "velocity": 0.04999310603632123,
+      "acceleration": 0.04984726815675522,
+      "jerk": 0.04999283574314006,
+      "tip": 0.00999653746199909,
+      "min_cross_arm_m": 0.21550308502902443,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.8587303000003885,
+      "packet": "archived-0.020-ruckig.json.gz",
+      "label": "archived / ruckig",
+      "p50": 0.029059399999823654,
+      "p95": 0.030521359999693232,
+      "sdk": {
+        "packet": "archived-0.020-ruckig.json.gz",
+        "accepted": true,
+        "seconds": 5.398028732975945,
+        "trials_s": [
+          5.398028732975945,
+          5.410821728990413,
+          5.393165057059377
+        ],
+        "min_sdk_distance_m": 0.02427477389574051,
+        "min_sdk_margin_m": 0.009220512583851814
+      },
+      "total": 225.59375479964245
+    },
+    {
+      "route": "archived",
+      "speed": 0.02,
+      "mode": "toppra",
+      "seconds": 209.65833333333333,
+      "holds": 9,
+      "samples": 25160,
+      "plan_p50": 0.10232769999856828,
+      "plan_p95": 0.10308144999999058,
+      "elbow": 0.01999875546840002,
+      "velocity": 0.04999145648071579,
+      "acceleration": 0.04999249158643693,
+      "jerk": 4.43675326148707,
+      "tip": 0.009997660220831739,
+      "min_cross_arm_m": 0.21550308502902443,
+      "limits_pass": false,
+      "label": "archived / toppra",
+      "p50": 0.10232769999856828,
+      "p95": 0.10308144999999058
+    },
+    {
+      "route": "archived",
+      "speed": 0.02,
+      "mode": "toppra-smooth",
+      "seconds": 229.825,
+      "holds": 9,
+      "samples": 27580,
+      "plan_p50": 0.10315319999972417,
+      "plan_p95": 0.13931529000037698,
+      "elbow": 0.01999875546840002,
+      "velocity": 0.04998434210580327,
+      "acceleration": 0.024892011527199998,
+      "jerk": 0.04977532996974787,
+      "tip": 0.009997660220825481,
+      "min_cross_arm_m": 0.21550308502902077,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.9390208999993774,
+      "packet": "archived-0.020-toppra-smooth.json.gz",
+      "label": "archived / toppra-smooth",
+      "p50": 0.10315319999972417,
+      "p95": 0.13931529000037698,
+      "sdk": {
+        "packet": "archived-0.020-toppra-smooth.json.gz",
+        "accepted": true,
+        "seconds": 5.692456754972227,
+        "trials_s": [
+          5.692456754972227,
+          5.68860482389573,
+          5.69576980592683
+        ],
+        "min_sdk_distance_m": 0.024274758994579315,
+        "min_sdk_margin_m": 0.00922049768269062
+      },
+      "total": 237.42060995497195
+    },
+    {
+      "route": "direct",
+      "speed": 0.015,
+      "mode": "toppra-smooth-tuned",
+      "seconds": 156.61666666666667,
+      "holds": 1,
+      "samples": 18795,
+      "plan_p50": 0.05094639999879291,
+      "plan_p95": 0.0513182799999413,
+      "elbow": 0.014998938521166849,
+      "velocity": 0.014998938521166849,
+      "acceleration": 0.014874980364254498,
+      "jerk": 0.04946031526742445,
+      "tip": 0.006533647227219829,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.6674358999989636,
+      "packet": "direct-0.015-toppra-smooth-tuned.json.gz",
+      "label": "direct / toppra-smooth-tuned",
+      "p50": 0.05094639999879291,
+      "p95": 0.0513182799999413,
+      "sdk": {
+        "packet": "direct-0.015-toppra-smooth-tuned.json.gz",
+        "accepted": true,
+        "seconds": 3.8223140339832753,
+        "trials_s": [
+          3.8325633299537003,
+          3.8223140339832753,
+          3.8195094449911267
+        ],
+        "min_sdk_distance_m": 0.02430614084005356,
+        "min_sdk_margin_m": 0.009251879528164864
+      },
+      "total": 160.68992710064873
+    },
+    {
+      "route": "direct",
+      "speed": 0.02,
+      "mode": "toppra-smooth-tuned",
+      "seconds": 116.84166666666667,
+      "holds": 0,
+      "samples": 14022,
+      "plan_p50": 0.01838119999956689,
+      "plan_p95": 0.01856489000019792,
+      "elbow": 0.01999786599350628,
+      "velocity": 0.01999786599350628,
+      "acceleration": 0.022427513273726163,
+      "jerk": 0.04971381591190038,
+      "tip": 0.008710630925037231,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.4827986000000237,
+      "packet": "direct-0.020-toppra-smooth-tuned.json.gz",
+      "label": "direct / toppra-smooth-tuned",
+      "p50": 0.01838119999956689,
+      "p95": 0.01856489000019792,
+      "sdk": {
+        "packet": "direct-0.020-toppra-smooth-tuned.json.gz",
+        "accepted": true,
+        "seconds": 2.9338735319906846,
+        "trials_s": [
+          2.934449748019688,
+          2.9338735319906846,
+          2.924762206035666
+        ],
+        "min_sdk_distance_m": 0.02430614084005356,
+        "min_sdk_margin_m": 0.009251879528164864
+      },
+      "total": 119.79392139865692
+    },
+    {
+      "route": "archived",
+      "speed": 0.015,
+      "mode": "toppra-smooth-tuned",
+      "seconds": 258.10833333333335,
+      "holds": 9,
+      "samples": 30974,
+      "plan_p50": 0.1133098999998765,
+      "plan_p95": 0.11978989999988698,
+      "elbow": 0.014998938521166849,
+      "velocity": 0.04999145648071579,
+      "acceleration": 0.0495718091083841,
+      "jerk": 0.04956983585202579,
+      "tip": 0.009997660220826564,
+      "min_cross_arm_m": 0.21550308502902082,
+      "limits_pass": true,
+      "workstation_adapter_s": 1.0995556999987457,
+      "packet": "archived-0.015-toppra-smooth-tuned.json.gz",
+      "label": "archived / toppra-smooth-tuned",
+      "p50": 0.1133098999998765,
+      "p95": 0.11978989999988698,
+      "sdk": {
+        "packet": "archived-0.015-toppra-smooth-tuned.json.gz",
+        "accepted": true,
+        "seconds": 6.327257037046365,
+        "trials_s": [
+          6.299474530969746,
+          6.327257037046365,
+          6.356074439943768
+        ],
+        "min_sdk_distance_m": 0.024274788796901703,
+        "min_sdk_margin_m": 0.009220527485013008
+      },
+      "total": 266.3489002703796
+    },
+    {
+      "route": "archived",
+      "speed": 0.02,
+      "mode": "toppra-smooth-tuned",
+      "seconds": 219.825,
+      "holds": 9,
+      "samples": 26380,
+      "plan_p50": 0.10279289999925822,
+      "plan_p95": 0.10808175000038318,
+      "elbow": 0.01999875546840002,
+      "velocity": 0.04999145648071579,
+      "acceleration": 0.0495718091083841,
+      "jerk": 0.04957933379046153,
+      "tip": 0.009997660220826564,
+      "min_cross_arm_m": 0.21550308502902227,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.94136890000118,
+      "packet": "archived-0.020-toppra-smooth-tuned.json.gz",
+      "label": "archived / toppra-smooth-tuned",
+      "p50": 0.10279289999925822,
+      "p95": 0.10808175000038318,
+      "sdk": {
+        "packet": "archived-0.020-toppra-smooth-tuned.json.gz",
+        "accepted": true,
+        "seconds": 5.446958150016144,
+        "trials_s": [
+          5.3965872609987855,
+          5.446958150016144,
+          5.461788646993227
+        ],
+        "min_sdk_distance_m": 0.024274788796901703,
+        "min_sdk_margin_m": 0.009220527485013008
+      },
+      "total": 227.1747510500154
+    },
+    {
+      "route": "archived",
+      "mode": "blend-toppra",
+      "speed": 0.015,
+      "seconds": 238.10833333333332,
+      "holds": 1,
+      "plan_p50": 0.09858929999973043,
+      "plan_p95": 0.09989645999958156,
+      "elbow": 0.014994030746393605,
+      "velocity": 0.04997379098167554,
+      "acceleration": 0.02488230166563521,
+      "jerk": 0.024894444074163857,
+      "tip": 0.009997336080250987,
+      "min_cross_arm_m": 0.21796905172194633,
+      "limits_pass": true,
+      "packet": "blended-0.015.json.gz",
+      "label": "archived / blend-toppra",
+      "p50": 0.09858929999973043,
+      "p95": 0.09989645999958156,
+      "sdk": {
+        "packet": "blended-0.015.json.gz",
+        "accepted": true,
+        "seconds": 5.90254816703964,
+        "trials_s": [
+          5.907135928981006,
+          5.882374132052064,
+          5.90254816703964
+        ],
+        "min_sdk_distance_m": 0.024274781346321106,
+        "min_sdk_margin_m": 0.009220520034432411
+      },
+      "total": 244.30947080037268
+    },
+    {
+      "route": "archived",
+      "mode": "blend-toppra",
+      "speed": 0.02,
+      "seconds": 200.34166666666667,
+      "holds": 1,
+      "plan_p50": 0.09263819999978296,
+      "plan_p95": 0.09619536000009248,
+      "elbow": 0.019991188666068638,
+      "velocity": 0.04997606185533798,
+      "acceleration": 0.024883432217887025,
+      "jerk": 0.0248955450814492,
+      "tip": 0.009997790122208578,
+      "min_cross_arm_m": 0.21808055874119017,
+      "limits_pass": true,
+      "packet": "blended-0.020.json.gz",
+      "label": "archived / blend-toppra",
+      "p50": 0.09263819999978296,
+      "p95": 0.09619536000009248,
+      "sdk": {
+        "packet": "blended-0.020.json.gz",
+        "accepted": true,
+        "seconds": 4.963277301983908,
+        "trials_s": [
+          4.968707176973112,
+          4.95896202896256,
+          4.963277301983908
+        ],
+        "min_sdk_distance_m": 0.024274781346321106,
+        "min_sdk_margin_m": 0.009220520034432411
+      },
+      "total": 205.59758216865035
+    },
+    {
+      "name": "gpu-native-34c435ce",
+      "speed": 0.015,
+      "seconds": 168.225,
+      "holds": 0,
+      "elbow": 0.01430511474609375,
+      "velocity": 0.01430511474609375,
+      "acceleration": 0.0240325927734375,
+      "jerk": 4.94384765625,
+      "tip": 0.006472035431490584,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": false,
+      "stages_pass": false,
+      "label": "gpu-native",
+      "p50": 0.5623107190003793,
+      "p95": 0.6027229099992837
+    },
+    {
+      "name": "gpu-polyline-ruckig-34c435ce",
+      "speed": 0.015,
+      "seconds": 188.03333333333333,
+      "holds": 30,
+      "elbow": 0.014999383740388339,
+      "velocity": 0.014999383740388339,
+      "acceleration": 0.027217252602085296,
+      "jerk": 0.049993838956652326,
+      "tip": 0.006796011964263535,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "stages_pass": true,
+      "packet": "gpu-polyline-ruckig-34c435ce-0.015.json.gz",
+      "retime_s": 0.06935710000107065,
+      "waypoints": 32,
+      "label": "gpu-polyline-ruckig",
+      "p50": 0.63166781900145,
+      "p95": 0.6720800100003543,
+      "sdk": {
+        "packet": "gpu-polyline-ruckig-34c435ce-0.015.json.gz",
+        "accepted": true,
+        "seconds": 4.653335793060251,
+        "trials_s": [
+          4.701955651980825,
+          4.653335793060251,
+          4.607482706895098
+        ],
+        "min_sdk_distance_m": 0.024306118488311768,
+        "min_sdk_margin_m": 0.009251857176423073
+      },
+      "total": 199.31833694539503
+    },
+    {
+      "name": "rrt-raw-best-seed-21",
+      "speed": 0.015,
+      "seconds": 174.78333333333333,
+      "holds": 7,
+      "elbow": 0.014996811837910684,
+      "velocity": 0.014996811837910684,
+      "acceleration": 0.02721010598918383,
+      "jerk": 0.0499681269161556,
+      "tip": 0.009996097147681578,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "stages_pass": true,
+      "packet": "rrt-raw-best-seed-21-0.015.json.gz",
+      "label": "rrt-raw-best-seed-21",
+      "p50": 0.07071609299964621,
+      "p95": null,
+      "sdk": {
+        "packet": "rrt-raw-best-seed-21-0.015.json.gz",
+        "accepted": true,
+        "seconds": 4.347020319080912,
+        "trials_s": [
+          4.345705544110388,
+          4.347020319080912,
+          4.365191671065986
+        ],
+        "min_sdk_distance_m": 0.024306148290634155,
+        "min_sdk_margin_m": 0.00925188697874546
+      },
+      "total": 180.6010697454139
+    },
+    {
+      "name": "gpu-native-2e4d6027",
+      "speed": 0.02,
+      "seconds": 125.73333333333333,
+      "holds": 0,
+      "elbow": 0.019054412841796875,
+      "velocity": 0.019054412841796875,
+      "acceleration": 0.0308990478515625,
+      "jerk": 4.119873046875,
+      "tip": 0.008618761003390513,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": false,
+      "stages_pass": true,
+      "label": "gpu-native",
+      "p50": 0.570495498001037,
+      "p95": 0.5889765317995624
+    },
+    {
+      "name": "gpu-polyline-ruckig-2e4d6027",
+      "speed": 0.02,
+      "seconds": 155.0,
+      "holds": 30,
+      "elbow": 0.01999949670864254,
+      "velocity": 0.01999949670864254,
+      "acceleration": 0.031478003570128976,
+      "jerk": 0.04999622782975166,
+      "tip": 0.00905788505512709,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "stages_pass": true,
+      "packet": "gpu-polyline-ruckig-2e4d6027-0.020.json.gz",
+      "retime_s": 0.08472489999985555,
+      "waypoints": 32,
+      "label": "gpu-polyline-ruckig",
+      "p50": 0.6552203980008926,
+      "p95": 0.673701431799418,
+      "sdk": {
+        "packet": "gpu-polyline-ruckig-2e4d6027-0.020.json.gz",
+        "accepted": true,
+        "seconds": 3.877098796889186,
+        "trials_s": [
+          3.874329432961531,
+          3.877098796889186,
+          3.8805749739985913
+        ],
+        "min_sdk_distance_m": 0.024306118488311768,
+        "min_sdk_margin_m": 0.009251857176423073
+      },
+      "total": 165.53231919489008
+    },
+    {
+      "name": "rrt-raw-best-seed-15",
+      "speed": 0.02,
+      "seconds": 140.26666666666668,
+      "holds": 7,
+      "elbow": 0.0199992380199987,
+      "velocity": 0.0199992380199987,
+      "acceleration": 0.03147727099133135,
+      "jerk": 0.04999428787755278,
+      "tip": 0.009989123961329427,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "stages_pass": true,
+      "packet": "rrt-raw-best-seed-15-0.020.json.gz",
+      "label": "rrt-raw-best-seed-15",
+      "p50": 0.07066283999847656,
+      "p95": null,
+      "sdk": {
+        "packet": "rrt-raw-best-seed-15-0.020.json.gz",
+        "accepted": true,
+        "seconds": 3.517548421979882,
+        "trials_s": [
+          3.517548421979882,
+          3.5133286620257422,
+          3.52279977791477
+        ],
+        "min_sdk_distance_m": 0.02430616319179535,
+        "min_sdk_margin_m": 0.009251901879906654
+      },
+      "total": 145.25487792864504
+    },
+    {
+      "route": "direct",
+      "speed": 0.015,
+      "mode": "ruckig",
+      "seconds": 156.16666666666666,
+      "holds": 1,
+      "samples": 18741,
+      "plan_p50": 0.01824979999946663,
+      "plan_p95": 0.018896899999162997,
+      "elbow": 0.014999535953776899,
+      "velocity": 0.014999535953776899,
+      "acceleration": 0.027217673139290355,
+      "jerk": 0.0499953629855554,
+      "tip": 0.006534085926170183,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.7514920000012353,
+      "packet": "direct-0.015-ruckig.json.gz",
+      "label": "RRT + direct shortcut / ruckig",
+      "p50": 0.08504039899889904,
+      "p95": 0.09504945099888572,
+      "sdk": {
+        "packet": "direct-0.015-ruckig.json.gz",
+        "accepted": true,
+        "seconds": 3.9050966509385034,
+        "trials_s": [
+          3.919911595992744,
+          3.9050966509385034,
+          3.8980425850022584
+        ],
+        "min_sdk_distance_m": 0.024306148290634155,
+        "min_sdk_margin_m": 0.00925188697874546
+      },
+      "total": 160.35680371660405
+    },
+    {
+      "route": "direct",
+      "speed": 0.02,
+      "mode": "ruckig",
+      "seconds": 116.75,
+      "holds": 0,
+      "samples": 14011,
+      "plan_p50": 0.008974700000180746,
+      "plan_p95": 0.009125809999932243,
+      "elbow": 0.01999882140706788,
+      "velocity": 0.01999882140706788,
+      "acceleration": 0.03147608964750859,
+      "jerk": 0.04999116384851732,
+      "tip": 0.008711165166973383,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "workstation_adapter_s": 0.5336924999992334,
+      "packet": "direct-0.020-ruckig.json.gz",
+      "label": "RRT + direct shortcut / ruckig",
+      "p50": 0.07576529899961315,
+      "p95": 0.08527836099965497,
+      "sdk": {
+        "packet": "direct-0.020-ruckig.json.gz",
+        "accepted": true,
+        "seconds": 2.939850933966227,
+        "trials_s": [
+          2.9366880180314183,
+          2.939850933966227,
+          2.944837030954659
+        ],
+        "min_sdk_distance_m": 0.024306148290634155,
+        "min_sdk_margin_m": 0.00925188697874546
+      },
+      "total": 119.76561623296584
+    }
+  ],
+  "rrt_search": [
+    {
+      "seed": 1,
+      "exact": true,
+      "search_s": 0.04918194899983064,
+      "raw_waypoints": 9,
+      "raw_length": 3.8576591800022904,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01740653499837208
+    },
+    {
+      "seed": 2,
+      "exact": true,
+      "search_s": 0.05009147000055236,
+      "raw_waypoints": 9,
+      "raw_length": 3.9520581246301036,
+      "shortcut_direct": true,
+      "shortcut_s": 0.017737645999659435
+    },
+    {
+      "seed": 3,
+      "exact": true,
+      "search_s": 0.049956762999499915,
+      "raw_waypoints": 9,
+      "raw_length": 3.919716527594208,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01802248999956646
+    },
+    {
+      "seed": 4,
+      "exact": true,
+      "search_s": 0.05428121099976124,
+      "raw_waypoints": 9,
+      "raw_length": 3.968206782908101,
+      "shortcut_direct": true,
+      "shortcut_s": 0.020064326001374866
+    },
+    {
+      "seed": 5,
+      "exact": true,
+      "search_s": 0.049457966999398195,
+      "raw_waypoints": 9,
+      "raw_length": 3.8581342397447393,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01813655700061645
+    },
+    {
+      "seed": 6,
+      "exact": true,
+      "search_s": 0.049473831999421236,
+      "raw_waypoints": 9,
+      "raw_length": 3.813713119832813,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01710145299875876
+    },
+    {
+      "seed": 7,
+      "exact": true,
+      "search_s": 0.06034654699942621,
+      "raw_waypoints": 9,
+      "raw_length": 3.859446751365118,
+      "shortcut_direct": true,
+      "shortcut_s": 0.017380932999003562
+    },
+    {
+      "seed": 8,
+      "exact": true,
+      "search_s": 0.049959206000494305,
+      "raw_waypoints": 9,
+      "raw_length": 3.879326582724809,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01666482700056804
+    },
+    {
+      "seed": 9,
+      "exact": true,
+      "search_s": 0.047874965999653796,
+      "raw_waypoints": 9,
+      "raw_length": 3.8918691339123397,
+      "shortcut_direct": true,
+      "shortcut_s": 0.017980028000238235
+    },
+    {
+      "seed": 10,
+      "exact": true,
+      "search_s": 0.04799337300028128,
+      "raw_waypoints": 9,
+      "raw_length": 3.796494519147558,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01709157199911715
+    },
+    {
+      "seed": 11,
+      "exact": true,
+      "search_s": 0.04819418199986103,
+      "raw_waypoints": 9,
+      "raw_length": 3.7570471491001594,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01758150699970429
+    },
+    {
+      "seed": 12,
+      "exact": true,
+      "search_s": 0.051588778998848284,
+      "raw_waypoints": 10,
+      "raw_length": 4.011336217806041,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01667887000076007
+    },
+    {
+      "seed": 13,
+      "exact": true,
+      "search_s": 0.04791324899997562,
+      "raw_waypoints": 9,
+      "raw_length": 3.797771797746945,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01710744199954206
+    },
+    {
+      "seed": 14,
+      "exact": true,
+      "search_s": 0.04896858699976292,
+      "raw_waypoints": 9,
+      "raw_length": 3.9142175234027228,
+      "shortcut_direct": true,
+      "shortcut_s": 0.017366645000947756
+    },
+    {
+      "seed": 15,
+      "exact": true,
+      "search_s": 0.049156739998579724,
+      "raw_waypoints": 9,
+      "raw_length": 3.813905527010213,
+      "shortcut_direct": true,
+      "shortcut_s": 0.017207764998602215
+    },
+    {
+      "seed": 16,
+      "exact": true,
+      "search_s": 0.04945304400098394,
+      "raw_waypoints": 9,
+      "raw_length": 3.934776479778076,
+      "shortcut_direct": true,
+      "shortcut_s": 0.016969901998891146
+    },
+    {
+      "seed": 17,
+      "exact": true,
+      "search_s": 0.04787410800054204,
+      "raw_waypoints": 9,
+      "raw_length": 3.811320747040347,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01799581799969019
+    },
+    {
+      "seed": 18,
+      "exact": true,
+      "search_s": 0.05058811099843297,
+      "raw_waypoints": 9,
+      "raw_length": 3.9352273042646617,
+      "shortcut_direct": true,
+      "shortcut_s": 0.02059020600063377
+    },
+    {
+      "seed": 19,
+      "exact": true,
+      "search_s": 0.049786407998908544,
+      "raw_waypoints": 9,
+      "raw_length": 3.845233079461779,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01701243999923463
+    },
+    {
+      "seed": 20,
+      "exact": true,
+      "search_s": 0.048446944001625525,
+      "raw_waypoints": 9,
+      "raw_length": 3.8979693155007955,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01851601799899072
+    },
+    {
+      "seed": 21,
+      "exact": true,
+      "search_s": 0.04857479299971601,
+      "raw_waypoints": 9,
+      "raw_length": 3.7592120135835763,
+      "shortcut_direct": true,
+      "shortcut_s": 0.017185087999678217
+    },
+    {
+      "seed": 22,
+      "exact": true,
+      "search_s": 0.06031703599910543,
+      "raw_waypoints": 9,
+      "raw_length": 3.8136991210678346,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01731398099946091
+    },
+    {
+      "seed": 23,
+      "exact": true,
+      "search_s": 0.04852405999918119,
+      "raw_waypoints": 9,
+      "raw_length": 3.778430368454438,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01745341700006975
+    },
+    {
+      "seed": 24,
+      "exact": true,
+      "search_s": 0.0491622270001244,
+      "raw_waypoints": 9,
+      "raw_length": 3.7433872647254236,
+      "shortcut_direct": true,
+      "shortcut_s": 0.018488776000594953
+    },
+    {
+      "seed": 25,
+      "exact": true,
+      "search_s": 0.05088560399963171,
+      "raw_waypoints": 9,
+      "raw_length": 3.885981811970181,
+      "shortcut_direct": true,
+      "shortcut_s": 0.017090558001655154
+    },
+    {
+      "seed": 26,
+      "exact": true,
+      "search_s": 0.05019228500168538,
+      "raw_waypoints": 9,
+      "raw_length": 3.9067063712417296,
+      "shortcut_direct": true,
+      "shortcut_s": 0.016590064999036258
+    },
+    {
+      "seed": 27,
+      "exact": true,
+      "search_s": 0.05051889099922846,
+      "raw_waypoints": 9,
+      "raw_length": 3.8622112176999575,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01726005199998326
+    },
+    {
+      "seed": 28,
+      "exact": true,
+      "search_s": 0.04807385299864109,
+      "raw_waypoints": 9,
+      "raw_length": 3.7989896209175558,
+      "shortcut_direct": true,
+      "shortcut_s": 0.017213366998475976
+    },
+    {
+      "seed": 29,
+      "exact": true,
+      "search_s": 0.05032583799948043,
+      "raw_waypoints": 9,
+      "raw_length": 3.8690610096258338,
+      "shortcut_direct": true,
+      "shortcut_s": 0.016721674001018982
+    },
+    {
+      "seed": 30,
+      "exact": true,
+      "search_s": 0.0511349890002748,
+      "raw_waypoints": 9,
+      "raw_length": 3.881863272470494,
+      "shortcut_direct": true,
+      "shortcut_s": 0.01788971400128503
+    }
+  ],
+  "gpu_search": [
+    {
+      "seed": 1,
+      "speed": 0.015,
+      "setup_s": 4.403563779000251,
+      "search_s": 35.4526708960002,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 2,
+      "speed": 0.015,
+      "setup_s": 0.22006639999926847,
+      "search_s": 0.598458517999461,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 3,
+      "speed": 0.015,
+      "setup_s": 0.20702737300052831,
+      "search_s": 0.5728256020011031,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 4,
+      "speed": 0.015,
+      "setup_s": 0.20037441000022227,
+      "search_s": 0.5820542929996009,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 5,
+      "speed": 0.015,
+      "setup_s": 0.22141843600002176,
+      "search_s": 0.6089554219997808,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 6,
+      "speed": 0.015,
+      "setup_s": 0.29272527000102855,
+      "search_s": 0.6055658379991655,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 7,
+      "speed": 0.015,
+      "setup_s": 0.24185166999996,
+      "search_s": 0.5818310940012452,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 8,
+      "speed": 0.015,
+      "setup_s": 0.20611726099923544,
+      "search_s": 0.547651331000452,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 9,
+      "speed": 0.015,
+      "setup_s": 0.23173908100034168,
+      "search_s": 0.5503663199997391,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 10,
+      "speed": 0.015,
+      "setup_s": 0.2005922959997406,
+      "search_s": 0.5486219710001023,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 11,
+      "speed": 0.015,
+      "setup_s": 0.22588482500032114,
+      "search_s": 0.5508090280000033,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 12,
+      "speed": 0.015,
+      "setup_s": 0.21171101500112854,
+      "search_s": 0.5760912559999269,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 13,
+      "speed": 0.015,
+      "setup_s": 0.20923486900028365,
+      "search_s": 0.5718092719998822,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 14,
+      "speed": 0.015,
+      "setup_s": 0.20290460500109475,
+      "search_s": 0.5576820219994261,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 15,
+      "speed": 0.015,
+      "setup_s": 0.21827579899945704,
+      "search_s": 0.5409640710004169,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 16,
+      "speed": 0.015,
+      "setup_s": 0.20462081400000898,
+      "search_s": 0.5595031060001929,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 17,
+      "speed": 0.015,
+      "setup_s": 0.20795854800053348,
+      "search_s": 0.5361617489998025,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 18,
+      "speed": 0.015,
+      "setup_s": 0.20259477900071943,
+      "search_s": 0.5467608710005152,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 19,
+      "speed": 0.015,
+      "setup_s": 0.2243306450000091,
+      "search_s": 0.5731851549990097,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 20,
+      "speed": 0.015,
+      "setup_s": 0.21078722799938987,
+      "search_s": 0.5627772600000753,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 21,
+      "speed": 0.015,
+      "setup_s": 0.208427543999278,
+      "search_s": 0.5706910959997913,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 22,
+      "speed": 0.015,
+      "setup_s": 0.25198799099962343,
+      "search_s": 0.5574951259986847,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 23,
+      "speed": 0.015,
+      "setup_s": 0.20620956600032514,
+      "search_s": 0.555360111000482,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 24,
+      "speed": 0.015,
+      "setup_s": 0.2247672240009706,
+      "search_s": 0.5927987709983427,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 25,
+      "speed": 0.015,
+      "setup_s": 0.2393854910005757,
+      "search_s": 0.5623107190003793,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 26,
+      "speed": 0.015,
+      "setup_s": 0.21702467199975217,
+      "search_s": 0.5578953309995995,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 27,
+      "speed": 0.015,
+      "setup_s": 0.21284931899936055,
+      "search_s": 0.5600236280006357,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 28,
+      "speed": 0.015,
+      "setup_s": 0.21397191200048837,
+      "search_s": 0.571232512998904,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 29,
+      "speed": 0.015,
+      "setup_s": 0.26142019299913954,
+      "search_s": 0.5780168869987392,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 30,
+      "speed": 0.015,
+      "setup_s": 0.23682260500027041,
+      "search_s": 0.5441904559993418,
+      "solution": true,
+      "samples": 20188,
+      "native_s": 168.225
+    },
+    {
+      "seed": 1,
+      "speed": 0.02,
+      "setup_s": 0.21618221400058246,
+      "search_s": 0.5669527459995152,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 2,
+      "speed": 0.02,
+      "setup_s": 0.2177750049995666,
+      "search_s": 0.5527152930008015,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 3,
+      "speed": 0.02,
+      "setup_s": 0.25745882600131154,
+      "search_s": 0.5552960889999667,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 4,
+      "speed": 0.02,
+      "setup_s": 0.2019195890006813,
+      "search_s": 0.5613064110002597,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 5,
+      "speed": 0.02,
+      "setup_s": 0.2055948779998289,
+      "search_s": 0.5694474690008064,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 6,
+      "speed": 0.02,
+      "setup_s": 0.2127718020001339,
+      "search_s": 0.5518852759996662,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 7,
+      "speed": 0.02,
+      "setup_s": 0.20452769000075932,
+      "search_s": 0.5743300829999498,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 8,
+      "speed": 0.02,
+      "setup_s": 0.19448508099958417,
+      "search_s": 0.5727860750012042,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 9,
+      "speed": 0.02,
+      "setup_s": 0.20305426899903978,
+      "search_s": 0.5755664230000548,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 10,
+      "speed": 0.02,
+      "setup_s": 0.21028918299998622,
+      "search_s": 0.5834905520005123,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 11,
+      "speed": 0.02,
+      "setup_s": 0.21958714299944404,
+      "search_s": 0.5740579920002347,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 12,
+      "speed": 0.02,
+      "setup_s": 0.1992431709986704,
+      "search_s": 0.5545631870008947,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 13,
+      "speed": 0.02,
+      "setup_s": 0.20136566899964237,
+      "search_s": 0.5563497929997538,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 14,
+      "speed": 0.02,
+      "setup_s": 0.19573680699977558,
+      "search_s": 0.5490726600000926,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 15,
+      "speed": 0.02,
+      "setup_s": 0.19448106900017592,
+      "search_s": 0.5476411090003239,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 16,
+      "speed": 0.02,
+      "setup_s": 0.19978646200070216,
+      "search_s": 0.5727856430003158,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 17,
+      "speed": 0.02,
+      "setup_s": 0.1921879790006642,
+      "search_s": 0.5620041189995391,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 18,
+      "speed": 0.02,
+      "setup_s": 0.19186199300020235,
+      "search_s": 0.5601830859995971,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 19,
+      "speed": 0.02,
+      "setup_s": 0.2005933950003964,
+      "search_s": 0.5914501070001279,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 20,
+      "speed": 0.02,
+      "setup_s": 0.21552535699993314,
+      "search_s": 0.585703922999528,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 21,
+      "speed": 0.02,
+      "setup_s": 0.1968944210002519,
+      "search_s": 0.581021817999499,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 22,
+      "speed": 0.02,
+      "setup_s": 0.2589450619998388,
+      "search_s": 0.5683219489983458,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 23,
+      "speed": 0.02,
+      "setup_s": 0.2624267930004862,
+      "search_s": 0.5780590300000767,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 24,
+      "speed": 0.02,
+      "setup_s": 0.23910096700092254,
+      "search_s": 0.5754919209994114,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 25,
+      "speed": 0.02,
+      "setup_s": 0.20628673500141304,
+      "search_s": 0.5789133759990364,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 26,
+      "speed": 0.02,
+      "setup_s": 0.2010201880002569,
+      "search_s": 0.570495498001037,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 27,
+      "speed": 0.02,
+      "setup_s": 0.23879065999972227,
+      "search_s": 0.5756650069997704,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 28,
+      "speed": 0.02,
+      "setup_s": 0.2351759189987206,
+      "search_s": 0.5911582709995855,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 29,
+      "speed": 0.02,
+      "setup_s": 0.20914759100014635,
+      "search_s": 0.5697039429996948,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    },
+    {
+      "seed": 30,
+      "speed": 0.02,
+      "setup_s": 0.2644095350005955,
+      "search_s": 0.5607462829993892,
+      "solution": true,
+      "samples": 15089,
+      "native_s": 125.73333333333333
+    }
+  ],
+  "raw_search_audit": [
+    {
+      "name": "gpu-native-34c435ce",
+      "speed": 0.015,
+      "seconds": 168.225,
+      "holds": 0,
+      "elbow": 0.01430511474609375,
+      "velocity": 0.01430511474609375,
+      "acceleration": 0.0240325927734375,
+      "jerk": 4.94384765625,
+      "tip": 0.006472035431490584,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": false,
+      "stages_pass": false
+    },
+    {
+      "name": "gpu-polyline-ruckig-34c435ce",
+      "speed": 0.015,
+      "seconds": 188.03333333333333,
+      "holds": 30,
+      "elbow": 0.014999383740388339,
+      "velocity": 0.014999383740388339,
+      "acceleration": 0.027217252602085296,
+      "jerk": 0.049993838956652326,
+      "tip": 0.006796011964263535,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "stages_pass": true,
+      "packet": "gpu-polyline-ruckig-34c435ce-0.015.json.gz",
+      "retime_s": 0.06935710000107065,
+      "waypoints": 32
+    },
+    {
+      "name": "gpu-unique",
+      "speed": 0.015,
+      "frequencies": {
+        "34c435ceb383b5e8877535ed59846e34592c844f6b1661800e951abba94bcfa5": 30
+      }
+    },
+    {
+      "name": "rrt-raw-times",
+      "speed": 0.015,
+      "seeds": [
+        {
+          "seed": 1,
+          "exact": true,
+          "seconds": 184.55,
+          "retime_s": 0.02236340000126802
+        },
+        {
+          "seed": 2,
+          "exact": true,
+          "seconds": 197.15833333333333,
+          "retime_s": 0.022880500000610482
+        },
+        {
+          "seed": 3,
+          "exact": true,
+          "seconds": 201.85833333333332,
+          "retime_s": 0.02301429999897664
+        },
+        {
+          "seed": 4,
+          "exact": true,
+          "seconds": 189.09166666666667,
+          "retime_s": 0.022485299999971176
+        },
+        {
+          "seed": 5,
+          "exact": true,
+          "seconds": 186.50833333333333,
+          "retime_s": 0.0221839000005275
+        },
+        {
+          "seed": 6,
+          "exact": true,
+          "seconds": 181.275,
+          "retime_s": 0.02218160000120406
+        },
+        {
+          "seed": 7,
+          "exact": true,
+          "seconds": 177.65833333333333,
+          "retime_s": 0.02203409999856376
+        },
+        {
+          "seed": 8,
+          "exact": true,
+          "seconds": 201.375,
+          "retime_s": 0.024121099999319995
+        },
+        {
+          "seed": 9,
+          "exact": true,
+          "seconds": 186.875,
+          "retime_s": 0.023322799999732524
+        },
+        {
+          "seed": 10,
+          "exact": true,
+          "seconds": 184.06666666666666,
+          "retime_s": 0.022328799999741022
+        },
+        {
+          "seed": 11,
+          "exact": true,
+          "seconds": 176.53333333333333,
+          "retime_s": 0.021909299999606446
+        },
+        {
+          "seed": 12,
+          "exact": true,
+          "seconds": 192.1,
+          "retime_s": 0.024541400000089197
+        },
+        {
+          "seed": 13,
+          "exact": true,
+          "seconds": 187.79166666666666,
+          "retime_s": 0.026969099999405444
+        },
+        {
+          "seed": 14,
+          "exact": true,
+          "seconds": 186.64166666666668,
+          "retime_s": 0.02467360000082408
+        },
+        {
+          "seed": 15,
+          "exact": true,
+          "seconds": 175.88333333333333,
+          "retime_s": 0.022417199999836157
+        },
+        {
+          "seed": 16,
+          "exact": true,
+          "seconds": 189.55,
+          "retime_s": 0.022393100000044797
+        },
+        {
+          "seed": 17,
+          "exact": true,
+          "seconds": 182.63333333333333,
+          "retime_s": 0.02239740000004531
+        },
+        {
+          "seed": 18,
+          "exact": true,
+          "seconds": 192.60833333333332,
+          "retime_s": 0.023378900001262082
+        },
+        {
+          "seed": 19,
+          "exact": true,
+          "seconds": 191.28333333333333,
+          "retime_s": 0.022961799999393406
+        },
+        {
+          "seed": 20,
+          "exact": true,
+          "seconds": 186.46666666666667,
+          "retime_s": 0.022972300001129042
+        },
+        {
+          "seed": 21,
+          "exact": true,
+          "seconds": 174.78333333333333,
+          "retime_s": 0.022141299999930197
+        },
+        {
+          "seed": 22,
+          "exact": true,
+          "seconds": 182.26666666666668,
+          "retime_s": 0.022807700001067133
+        },
+        {
+          "seed": 23,
+          "exact": true,
+          "seconds": 182.01666666666668,
+          "retime_s": 0.02499100000022736
+        },
+        {
+          "seed": 24,
+          "exact": true,
+          "seconds": 182.16666666666666,
+          "retime_s": 0.02295609999964654
+        },
+        {
+          "seed": 25,
+          "exact": true,
+          "seconds": 186.14166666666668,
+          "retime_s": 0.022466500000518863
+        },
+        {
+          "seed": 26,
+          "exact": true,
+          "seconds": 190.53333333333333,
+          "retime_s": 0.023609800000485848
+        },
+        {
+          "seed": 27,
+          "exact": true,
+          "seconds": 188.725,
+          "retime_s": 0.02294189999884111
+        },
+        {
+          "seed": 28,
+          "exact": true,
+          "seconds": 176.7,
+          "retime_s": 0.02407899999889196
+        },
+        {
+          "seed": 29,
+          "exact": true,
+          "seconds": 189.675,
+          "retime_s": 0.02375209999991057
+        },
+        {
+          "seed": 30,
+          "exact": true,
+          "seconds": 188.75,
+          "retime_s": 0.023657299998376402
+        }
+      ]
+    },
+    {
+      "name": "rrt-raw-best-seed-21",
+      "speed": 0.015,
+      "seconds": 174.78333333333333,
+      "holds": 7,
+      "elbow": 0.014996811837910684,
+      "velocity": 0.014996811837910684,
+      "acceleration": 0.02721010598918383,
+      "jerk": 0.0499681269161556,
+      "tip": 0.009996097147681578,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "stages_pass": true,
+      "packet": "rrt-raw-best-seed-21-0.015.json.gz"
+    },
+    {
+      "name": "gpu-native-2e4d6027",
+      "speed": 0.02,
+      "seconds": 125.73333333333333,
+      "holds": 0,
+      "elbow": 0.019054412841796875,
+      "velocity": 0.019054412841796875,
+      "acceleration": 0.0308990478515625,
+      "jerk": 4.119873046875,
+      "tip": 0.008618761003390513,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": false,
+      "stages_pass": true
+    },
+    {
+      "name": "gpu-polyline-ruckig-2e4d6027",
+      "speed": 0.02,
+      "seconds": 155.0,
+      "holds": 30,
+      "elbow": 0.01999949670864254,
+      "velocity": 0.01999949670864254,
+      "acceleration": 0.031478003570128976,
+      "jerk": 0.04999622782975166,
+      "tip": 0.00905788505512709,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "stages_pass": true,
+      "packet": "gpu-polyline-ruckig-2e4d6027-0.020.json.gz",
+      "retime_s": 0.08472489999985555,
+      "waypoints": 32
+    },
+    {
+      "name": "gpu-unique",
+      "speed": 0.02,
+      "frequencies": {
+        "2e4d6027fd0f6727dd20813b58023831f8f6c57c0b601375f9a0c4188816dd48": 30
+      }
+    },
+    {
+      "name": "rrt-raw-times",
+      "speed": 0.02,
+      "seeds": [
+        {
+          "seed": 1,
+          "exact": true,
+          "seconds": 148.56666666666666,
+          "retime_s": 0.021208599999226863
+        },
+        {
+          "seed": 2,
+          "exact": true,
+          "seconds": 159.78333333333333,
+          "retime_s": 0.02116290000049048
+        },
+        {
+          "seed": 3,
+          "exact": true,
+          "seconds": 164.66666666666666,
+          "retime_s": 0.02160080000066955
+        },
+        {
+          "seed": 4,
+          "exact": true,
+          "seconds": 151.94166666666666,
+          "retime_s": 0.021146999999473337
+        },
+        {
+          "seed": 5,
+          "exact": true,
+          "seconds": 149.16666666666666,
+          "retime_s": 0.021029600000474602
+        },
+        {
+          "seed": 6,
+          "exact": true,
+          "seconds": 144.16666666666666,
+          "retime_s": 0.02075679999870772
+        },
+        {
+          "seed": 7,
+          "exact": true,
+          "seconds": 141.14166666666668,
+          "retime_s": 0.02067220000026282
+        },
+        {
+          "seed": 8,
+          "exact": true,
+          "seconds": 163.84166666666667,
+          "retime_s": 0.021473700000569806
+        },
+        {
+          "seed": 9,
+          "exact": true,
+          "seconds": 151.00833333333333,
+          "retime_s": 0.02236040000025241
+        },
+        {
+          "seed": 10,
+          "exact": true,
+          "seconds": 148.86666666666667,
+          "retime_s": 0.022389100000509643
+        },
+        {
+          "seed": 11,
+          "exact": true,
+          "seconds": 141.65833333333333,
+          "retime_s": 0.02141990000018268
+        },
+        {
+          "seed": 12,
+          "exact": true,
+          "seconds": 154.70833333333334,
+          "retime_s": 0.023704500001258566
+        },
+        {
+          "seed": 13,
+          "exact": true,
+          "seconds": 152.95,
+          "retime_s": 0.021844700000656303
+        },
+        {
+          "seed": 14,
+          "exact": true,
+          "seconds": 149.95833333333334,
+          "retime_s": 0.02133949999915785
+        },
+        {
+          "seed": 15,
+          "exact": true,
+          "seconds": 140.26666666666668,
+          "retime_s": 0.021506099999896833
+        },
+        {
+          "seed": 16,
+          "exact": true,
+          "seconds": 152.94166666666666,
+          "retime_s": 0.021817599999849335
+        },
+        {
+          "seed": 17,
+          "exact": true,
+          "seconds": 146.76666666666668,
+          "retime_s": 0.022546199999851524
+        },
+        {
+          "seed": 18,
+          "exact": true,
+          "seconds": 155.525,
+          "retime_s": 0.021556799998506904
+        },
+        {
+          "seed": 19,
+          "exact": true,
+          "seconds": 154.65,
+          "retime_s": 0.02571669999997539
+        },
+        {
+          "seed": 20,
+          "exact": true,
+          "seconds": 150.36666666666667,
+          "retime_s": 0.02265590000024531
+        },
+        {
+          "seed": 21,
+          "exact": true,
+          "seconds": 140.425,
+          "retime_s": 0.021503199999642675
+        },
+        {
+          "seed": 22,
+          "exact": true,
+          "seconds": 144.5,
+          "retime_s": 0.021134700000402518
+        },
+        {
+          "seed": 23,
+          "exact": true,
+          "seconds": 146.95833333333334,
+          "retime_s": 0.02169770000000426
+        },
+        {
+          "seed": 24,
+          "exact": true,
+          "seconds": 145.6,
+          "retime_s": 0.02179500000056578
+        },
+        {
+          "seed": 25,
+          "exact": true,
+          "seconds": 149.84166666666667,
+          "retime_s": 0.021803499999805354
+        },
+        {
+          "seed": 26,
+          "exact": true,
+          "seconds": 153.20833333333334,
+          "retime_s": 0.02227859999948123
+        },
+        {
+          "seed": 27,
+          "exact": true,
+          "seconds": 153.575,
+          "retime_s": 0.021812499999214197
+        },
+        {
+          "seed": 28,
+          "exact": true,
+          "seconds": 140.7,
+          "retime_s": 0.021435299999211566
+        },
+        {
+          "seed": 29,
+          "exact": true,
+          "seconds": 152.99166666666667,
+          "retime_s": 0.021428599999126163
+        },
+        {
+          "seed": 30,
+          "exact": true,
+          "seconds": 152.1,
+          "retime_s": 0.021709499998905812
+        }
+      ]
+    },
+    {
+      "name": "rrt-raw-best-seed-15",
+      "speed": 0.02,
+      "seconds": 140.26666666666668,
+      "holds": 7,
+      "elbow": 0.0199992380199987,
+      "velocity": 0.0199992380199987,
+      "acceleration": 0.03147727099133135,
+      "jerk": 0.04999428787755278,
+      "tip": 0.009989123961329427,
+      "min_cross_arm_m": 0.26,
+      "limits_pass": true,
+      "stages_pass": true,
+      "packet": "rrt-raw-best-seed-15-0.020.json.gz"
+    }
+  ],
+  "profile": "38cdccbd24bd61b9a638d101bbbdbb2cf071e07aeca655077e78f8b887193731"
+}

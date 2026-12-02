@@ -76,6 +76,7 @@ module PreparationFixtures =
                           { Forward = p[0]
                             Left = p[1]
                             Up = p[2] } ]
+              ElapsedSeconds = None
               TipTarget =
                 [ for index in [ 8; 17 ] do
                       let p = (List.last links)[index] in
@@ -570,6 +571,10 @@ module OperatorPosePreviewTests =
         Assert.True(next.Operator.Request.IsNone)
         Assert.True(next.Operator.Intent.IsNone)
         Assert.Equal((if execute then "Moving…" else "Preview ready"), next.Operator.Notice)
+        Assert.Equal((if execute then 0. else 1.), next.Workspace.PreviewPosition)
+
+        if not execute then
+            Assert.True next.Workspace.ShowVisualization
 
         let feedback =
             { model.Arms.Telemetry.Value with

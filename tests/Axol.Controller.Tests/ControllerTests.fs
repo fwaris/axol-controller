@@ -997,6 +997,7 @@ module ControllerTests =
               Target = target
               Duration = System.TimeSpan.FromSeconds 1.
               TipStart = []
+              ElapsedSeconds = None
               TipTarget = [] }
 
         initial, pending, request, plan, effects
@@ -1279,10 +1280,40 @@ module ControllerTests =
             Assert.True prepared.JointNudge.IsNone
 
     [<Fact>]
-    let ``torque recovery requires confirmation and keeps the robot session`` () =
+    let torqueRecoveryInPreviewKeepsTelemetryAndSession () =
+        let initial = offlineModel ()
+
         let ready =
-            { offlineModel () with
-                Session = Connected None }
+            { initial with
+                Session = Connected None
+                Operator =
+                    { initial.Operator with
+                        NamedPosePreviewOnly = true }
+                TorqueReleaseConfirmed = true }
+
+        for message in
+            [ ConfirmTorqueRelease true
+              ReleaseArmTorque
+              ReleaseSingleArm LeftArm
+              ReleaseSingleArm RightArm
+              RestoreArmPair ] do
+            let result, effects = ControllerState.update message ready
+            Assert.Empty effects
+            Assert.False result.TorqueReleasePending
+            Assert.Equal(Ready, result.Session.Stage)
+
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``torque recovery requires confirmation and keeps the robot session`` jetson =
+        let initial = offlineModel ()
+
+        let ready =
+            { initial with
+                Session = Connected None
+                Operator =
+                    { initial.Operator with
+                        JetsonNamedPoses = jetson } }
 
         let _, denied = ControllerState.update ReleaseArmTorque ready
         Assert.Empty denied

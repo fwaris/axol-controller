@@ -110,11 +110,16 @@ module ArmProtocol =
             | true, item when item.GetString() = "sdk" -> SdkPlanner
             | true, item when item.GetString() = "mathnet" -> MathNetPlanner
             | true, item when item.GetString() = "fsharp" -> AppFSharpPlanner
+            | true, item when item.GetString() = "axol_jetson" -> AxolJetsonPlanner
             | _ -> raise (InvalidDataException "Unknown arm plan solver.")
           Start = pose (value.GetProperty "start")
           Target = pose (value.GetProperty "target")
           Duration = TimeSpan.FromSeconds duration
           TipStart = points (value.GetProperty "tip_start")
+          ElapsedSeconds =
+            match value.TryGetProperty "elapsed_seconds" with
+            | true, item -> Some(number item)
+            | _ -> None
           TipTarget = points (value.GetProperty "tip_target") }
 
     let tryStartupInspection (bytes: byte array) =

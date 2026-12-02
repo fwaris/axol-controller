@@ -342,6 +342,9 @@ type RealtimeSession
     let servePlanner stream =
         task {
             try
+                if planningPort = 0 then
+                    invalidOp "Workstation planning is disabled for this session"
+
                 let channel = create stream "/planner"
                 use tcp = new TcpClient()
                 do! tcp.ConnectAsync("127.0.0.1", planningPort, lifetime.Token)

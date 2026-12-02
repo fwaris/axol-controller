@@ -114,7 +114,10 @@ module ArmView =
                   StackPanel.create
                       [ StackPanel.spacing 8.
                         StackPanel.children
-                            [ if model.Session.Stage = Ready then
+                            [ if model.Session.Stage = Ready && (model.Operator.NamedPosePreviewOnly) then
+                                  label
+                                      "Torque recovery requires physical arm control. Reconnect with Workstation planner to release torque."
+                              elif model.Session.Stage = Ready then
                                   label
                                       "Support every arm you release. For single-arm nudges, keep the released arm secured and still."
 
@@ -268,7 +271,8 @@ module ArmView =
                         jointRow model dispatch side joint (Result.isOk step && not released) ] ]
 
     let cosmosSettings (model: Model) dispatch : IView list =
-        [ label "Server URL"
+        [ button "Save Cosmos settings" true SaveArmSettings dispatch
+          label "Server URL"
           View.createWithKey
               "cosmos-base-url"
               TextBox.create
@@ -281,8 +285,7 @@ module ArmView =
               TextBox.create
               [ TextBox.watermark "Served model name"
                 TextBox.text model.ArmWorkspace.Chat.Model
-                TextBox.onTextChanged (ArmChatModelChanged >> dispatch) ]
-          button "Save Cosmos settings" true SaveArmSettings dispatch ]
+                TextBox.onTextChanged (ArmChatModelChanged >> dispatch) ] ]
 
     let view (model: Model) dispatch : IView =
         let telemetry = model.Arms.Telemetry

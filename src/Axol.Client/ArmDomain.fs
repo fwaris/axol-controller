@@ -143,6 +143,7 @@ type ArmPlanner =
     | SdkPlanner
     | MathNetPlanner
     | AppFSharpPlanner
+    | AxolJetsonPlanner
 
 module ArmPlanner =
     let name =
@@ -150,6 +151,7 @@ module ArmPlanner =
         | SdkPlanner -> "SDK"
         | MathNetPlanner -> "MathNet"
         | AppFSharpPlanner -> "App F#"
+        | AxolJetsonPlanner -> "Axol on Jetson"
 
 type ArmPlanPreview =
     { Id: Guid
@@ -160,6 +162,7 @@ type ArmPlanPreview =
       Target: ArmPose
       Duration: TimeSpan
       TipStart: HandTranslation list
+      ElapsedSeconds: float option
       TipTarget: HandTranslation list }
 
 type ArmPartHeight = { Part: string; HeightMetres: float }

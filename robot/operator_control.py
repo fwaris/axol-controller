@@ -4,6 +4,7 @@ from dataclasses import replace
 import hashlib
 import json
 import math
+import os
 import uuid
 import numpy as np
 from native_actions import workspace
@@ -306,6 +307,11 @@ class OperatorControl:
     def start_pose_plan(self,message,target,table,plan,request):
         c=self.c
         self.require(message)
+        if "AXOL_JETSON_PREVIEW" in os.environ:
+            from preparation_geometry import DEFAULT_DESTINATIONS
+            if (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1" or target not in DEFAULT_DESTINATIONS
+                    or plan.get("planner") != "axol_jetson" or plan.get("preparation_profile") != DEFAULT_DESTINATIONS[target]):
+                raise ValueError("Jetson execution requires a locally validated matching named pose")
         if plan.get('pose_scene_override_policy') != message.get('pose_scene_override_policy'):
             raise ValueError('Set pose scene override changed during planning')
         if plan.get('raised_ready_policy') is not None:

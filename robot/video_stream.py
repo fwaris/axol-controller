@@ -206,7 +206,7 @@ def raw_worker(spec, simulate):
                 last_diagnostics = began
             payload = b"".join(image.tobytes() for image in images)
             header = dict(source_id=source_id, sequence=sequence, seen=min(times),
-                latest_seen=max(times), timestamp_basis="sdk_capture_perf_robot_monotonic",
+                latest_seen=max(times), exposure_times=times, timestamp_basis="sdk_capture_perf_robot_monotonic",
                 stereo_calibration=calibration,length=len(payload))
             output.write(json.dumps(header).encode() + b"\n" + payload)
             output.flush()
@@ -268,6 +268,32 @@ class NativeCapture:
                     self.latest = (header, images)
         except Exception as error:
             self.error = str(error)
+
+    def policy_snapshot(self):
+        """Encode the most recent exposure without opening or waiting on a camera."""
+        import base64
+        import cv2
+
+        with self.gate:
+            snapshot = getattr(self, "published_policy_frame", None)
+        if snapshot is None:
+            raise ValueError("No fresh native camera frame for inference")
+        frame_id, generation, header, views = snapshot
+        if not 0 <= time.monotonic() - header["seen"] <= .5:
+            raise ValueError("Published camera frame is stale")
+        slot = self.spec["slot"]
+        names = {"overhead": NAMES[:2], "left_arm": NAMES[2:3], "right_arm": NAMES[3:]}[slot]
+        if len(views) != len(names):
+            raise ValueError("Inference camera layout changed")
+        images = {}
+        for name, view in zip(names, views):
+            ok, encoded = cv2.imencode(".png", view[:, :, :3], [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            if not ok:
+                raise ValueError("Policy PNG encoding failed")
+            images[name] = base64.b64encode(encoded).decode("ascii")
+        return dict(slot=slot, images=images, source_id=header["source_id"], sequence=frame_id, stream_generation=generation, frame_id=frame_id,
+                    seen=header["seen"], latest_seen=header["latest_seen"],
+                    exposure_times=dict(zip(names, header["exposure_times"])))
 
     def snapshot(self):
         with self.gate:
@@ -450,6 +476,8 @@ async def stream(socket, specs, simulate, lock_fd, existing=None, *, rtp=False):
                     histories[slot].append(dict(sequence=frame_id, seen=camera["seen"],
                         latest_seen=camera["latest_seen"], published=published,
                         stream_generation=generation, frame_id=frame_id))
+                    with capture.gate:
+                        capture.published_policy_frame = (frame_id, generation, header, images)
                     health.publish_snapshot(".camera-" + slot, dict(live=True,
                         source_id=camera["source_id"], seen=camera["seen"],
                         history=list(histories[slot]), policy_history=list(histories[slot])))

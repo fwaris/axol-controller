@@ -90,7 +90,8 @@ module PolicyView =
                     Button.create
                         [ Button.content "Policy backend settings"
                           Button.isEnabled (not moving)
-                          Button.onClick (fun _ -> BackendSettingsWindow.show model.Settings.Transport) ]
+                          Button.onClick (fun _ ->
+                              BackendSettingsWindow.show model.Settings.Transport (model.Session.Stage = Offline)) ]
                     :> IView
                     input "PolicyEndpoint" "Local model gateway" policy.Endpoint PolicyEndpointChanged
                     label

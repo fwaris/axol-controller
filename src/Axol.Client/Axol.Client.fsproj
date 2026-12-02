@@ -69,6 +69,8 @@
     <EmbeddedResource Include="../../robot/task_trajectory.py" LogicalName="Axol.Robot.task_trajectory.py" />
     <EmbeddedResource Include="../../robot/continuous_trajectory.py" LogicalName="Axol.Robot.continuous_trajectory.py" />
     <EmbeddedResource Include="../../robot/planner_wire.py" LogicalName="Axol.Robot.planner_wire.py" />
+    <Content Condition="Exists('../../native/axol-jetson/target/aarch64-unknown-linux-musl/release/axol-jetson')" Include="../../native/axol-jetson/target/aarch64-unknown-linux-musl/release/axol-jetson" Link="jetson/axol-jetson" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <EmbeddedResource Include="../../robot/jetson_pose.py" LogicalName="Axol.Robot.jetson_pose.py" />
     <EmbeddedResource Include="../../robot/planning_worker.py" LogicalName="Axol.Robot.planning_worker.py" />
     <EmbeddedResource Include="../../robot/preparation_kinematics.py" LogicalName="Axol.Robot.preparation_kinematics.py" />
     <EmbeddedResource Include="../../robot/app_motion_model.py" LogicalName="Axol.Robot.app_motion_model.py" />

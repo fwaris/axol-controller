@@ -296,7 +296,14 @@ module NativeJog =
 
 /// SSH and remote process resources live only in this transport boundary.
 type SshRobotSession
-    (settings: ConnectionSettings, secrets: LoginSecrets, progress: string -> unit, ?planningHost: AppPlanningHost) =
+    (
+        settings: ConnectionSettings,
+        secrets: LoginSecrets,
+        progress: string -> unit,
+        ?planningHost: AppPlanningHost,
+        ?backendSettings: BackendSettings,
+        ?readOnlyProbe: bool
+    ) =
     let planner =
         lazy
             (let host =
@@ -306,6 +313,11 @@ type SshRobotSession
              host.ConfigureTableReadyElbowSpeed(settings.TableReadyElbowRadPerSec)
              host)
 
+    let selectedBackend =
+        lazy (backendSettings |> Option.defaultWith BackendSettings.load)
+
+    let probeOnly = defaultArg readOnlyProbe false
+    let mutable jetsonAcknowledged = false
     let ownsPlanner = planningHost.IsNone
     let mutable planningClient: SshClient option = None
     let mutable planningForward: ForwardedPortRemote option = None
@@ -431,8 +443,20 @@ type SshRobotSession
                         for line in lines do
                             if line = "SESSION_AUTHENTICATED" then
                                 authenticated.TrySetResult() |> ignore
+                            elif line = "MOTION_BACKEND axol_jetson_pose_motion_v1" && not probeOnly then
+                                jetsonAcknowledged <- true
+                                progress "Jetson acknowledged local named-pose motion"
+                            elif line = "MOTION_BACKEND axol_jetson_pose_preview_v1" && probeOnly then
+                                jetsonAcknowledged <- true
+                                progress "Jetson acknowledged local named-pose preview"
                             elif line.StartsWith "READY " then
-                                ready.TrySetResult() |> ignore
+                                if selectedBackend.Value.JetsonMotion && not jetsonAcknowledged then
+                                    ready.TrySetException(
+                                        IOException "Jetson did not acknowledge the selected motion backend"
+                                    )
+                                    |> ignore
+                                else
+                                    ready.TrySetResult() |> ignore
                             elif line.StartsWith "SESSION_ENDED " then
                                 ended.TrySetResult() |> ignore
                             elif line.StartsWith "VIDEO_SESSION " then
@@ -538,6 +562,15 @@ type SshRobotSession
                 | Error error -> raise (ArgumentException error)
                 | Ok() -> ()
 
+                if selectedBackend.Value.JetsonMotion && settings.Transport = SshTunnels then
+                    invalidOp "Jetson motion requires TMO-teleop or LiveKit."
+
+                let desktopPlannerPort =
+                    if selectedBackend.Value.JetsonMotion then
+                        0
+                    else
+                        planner.Value.Port
+
                 progress "Signing in to Axol over Tailscale…"
                 let ssh = new SshClient(connectionInfo ())
                 ssh.HostKeyReceived.Add checkHostKey
@@ -600,6 +633,7 @@ type SshRobotSession
                       "task_trajectory.py"
                       "continuous_trajectory.py"
                       "planning_worker.py"
+                      "jetson_pose.py"
                       "planner_wire.py"
                       "preparation_kinematics.py"
                       "preparation.py"
@@ -637,6 +671,19 @@ type SshRobotSession
                             |> Option.ofObj
                             |> Option.defaultWith (fun () -> raise (IOException "Bundled robot adapter is missing."))))
 
+                let artifacts =
+                    if selectedBackend.Value.JetsonMotion then
+                        let path = Path.Combine(AppContext.BaseDirectory, "jetson", "axol-jetson")
+
+                        if not (File.Exists path) then
+                            invalidOp
+                                "Rust Jetson planner missing. Run scripts/Build-JetsonPlanner.ps1 and rebuild the controller."
+
+                        AdapterDeployment.artifact "axol-jetson" true (fun () -> File.OpenRead(path) :> Stream)
+                        :: artifacts
+                    else
+                        artifacts
+
                 sftp.OperationTimeout <- TimeSpan.FromSeconds 15.0
 
                 try
@@ -658,7 +705,7 @@ type SshRobotSession
                 let startupToken = startupBudget.Token
 
                 if settings.Transport = TmoQuic then
-                    let value, start, stop = QuicSession.prepare planner.Value.Port
+                    let value, start, stop = QuicSession.prepare desktopPlannerPort
                     realtime <- Some value
                     startQuic <- Some start
                     stopQuic <- Some stop
@@ -678,7 +725,7 @@ type SshRobotSession
                           MediaUdpPort = profile.LiveKitMediaUdpPort
                           IceTcpPort = profile.LiveKitIceTcpPort }
 
-                    let! value = Axol.LiveKit.LocalServer.prepare options planner.Value.Port startupToken
+                    let! value = Axol.LiveKit.LocalServer.prepare options desktopPlannerPort startupToken
                     realtime <- Some value
 
                     value.Session.Failed.Add(fun reason ->
@@ -686,23 +733,20 @@ type SshRobotSession
                             progress (RobotTransportDiagnostics.transportFailure reason)
                             completion.TrySetException(IOException reason) |> ignore)
 
-                progress "Preparing the separate app-planning tunnel…"
-                let planningSsh = new SshClient(connectionInfo ())
-                planningClient <- Some planningSsh
-                planningSsh.HostKeyReceived.Add checkHostKey
-                planningSsh.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
-
                 if settings.Transport = SshTunnels then
+                    progress "Preparing the separate app-planning tunnel�"
+                    let planningSsh = new SshClient(connectionInfo ())
+                    planningClient <- Some planningSsh
+                    planningSsh.HostKeyReceived.Add checkHostKey
+                    planningSsh.KeepAliveInterval <- TimeSpan.FromSeconds 5.0
                     do! planningSsh.ConnectAsync startupToken
 
-                let planningPort =
-                    new ForwardedPortRemote("127.0.0.1", 0u, "127.0.0.1", uint32 planner.Value.Port)
+                    let planningPort =
+                        new ForwardedPortRemote("127.0.0.1", 0u, "127.0.0.1", uint32 planner.Value.Port)
 
-                if settings.Transport = SshTunnels then
                     planningSsh.AddForwardedPort planningPort
                     planningPort.Start()
-
-                planningForward <- Some planningPort
+                    planningForward <- Some planningPort
 
                 // Complete all SSH handshakes before control sockets start timed requests.
                 if
@@ -790,7 +834,7 @@ type SshRobotSession
                         new ForwardedPortLocal("127.0.0.1", 0u, "127.0.0.1", uint32 (settings.RemotePort + 2))
 
                     taskForward <- Some tasks
-                    planningSsh.AddForwardedPort tasks
+                    planningClient.Value.AddForwardedPort tasks
                     tasks.Start()
 
                 let flags =
@@ -818,19 +862,6 @@ type SshRobotSession
                 progress "Starting the exclusive base session; movement stays disarmed…"
                 startSent.TrySetResult() |> ignore
 
-                let planningPort =
-                    planningForward
-                    |> Option.defaultWith (fun () -> invalidOp "App planning tunnel is unavailable")
-
-                let planningConfig =
-                    JsonSerializer.Serialize
-                        {| port =
-                            if settings.Transport <> SshTunnels then
-                                1
-                            else
-                                int planningPort.BoundPort
-                           token = planner.Value.Token |}
-
                 realtime
                 |> Option.iter (fun value ->
                     writeLine (
@@ -841,7 +872,31 @@ type SshRobotSession
                         + value.RobotConfiguration
                     ))
 
-                writeLine ("AXOL_APP_PLANNER " + planningConfig)
+                if selectedBackend.Value.JetsonMotion then
+                    let configuration =
+                        BackendSettings.jetsonPoseConfiguration selectedBackend.Value settings.TableReadyElbowRadPerSec
+                        |> JsonSerializer.Serialize
+
+                    let command =
+                        if not probeOnly then
+                            "AXOL_JETSON_MOTION "
+                        else
+                            "AXOL_JETSON_PREVIEW "
+
+                    writeLine (command + configuration)
+                else
+                    let port =
+                        planningForward
+                        |> Option.map (fun value -> int value.BoundPort)
+                        |> Option.defaultValue 1
+
+                    let config =
+                        JsonSerializer.Serialize
+                            {| port = port
+                               token = planner.Value.Token |}
+
+                    writeLine ("AXOL_APP_PLANNER " + config)
+
                 writeLine "AXOL_START"
 
                 match startQuic with

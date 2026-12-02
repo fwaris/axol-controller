@@ -648,6 +648,14 @@ module TaskState =
                                     && (match value.TryGetProperty "pose_retraction_version" with
                                         | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
                                         | _ -> false)
+                                JetsonNamedPoses =
+                                    match value.TryGetProperty "named_pose_backend" with
+                                    | true, flag -> flag.ValueKind = JsonValueKind.True
+                                    | _ -> false
+                                NamedPosePreviewOnly =
+                                    match value.TryGetProperty "named_pose_preview_only" with
+                                    | true, flag -> flag.ValueKind = JsonValueKind.True
+                                    | _ -> false
                                 SplayedTableReadySupported =
                                     supported
                                     && (match value.TryGetProperty "splayed_table_ready_version" with

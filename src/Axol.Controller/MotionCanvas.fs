@@ -416,6 +416,23 @@ type MotionCanvas() as this =
                 line "#8FA9CB" 2. (measured |> List.take 9)
                 line "#8FA9CB" 2. (measured |> List.skip 9)
 
+            match scene with
+            | PreparationScene { Kind = MoveToDefault pose
+                                 Links = frames } when Axol.Motion.DefaultPose.isTable pose ->
+                // Each arm has nine displayed points. Its fourth point is the e2 elbow frame.
+                let target = List.last frames
+                let left, right = target[3], target[12]
+                let widthMm = abs (left[1] - right[1]) * 1000.
+                let name = Axol.Motion.DefaultPose.name pose
+                caption $"{name} · target elbow width {widthMm:F0} mm" "#F1F6FC" (Point(8., 25.))
+
+                for label, color, elbow in [ "L elbow", "#60D9C7", left; "R elbow", "#DBB77D", right ] do
+                    let point = project elbow
+                    context.DrawEllipse(null, Pen(brush color, 2.5), point, 7., 7.)
+                    let x = Math.Clamp(point.X - 18., 0., max 0. (this.Bounds.Width - 50.))
+                    caption label color (Point(x, max 0. (point.Y - 24.)))
+            | _ -> ()
+
             for side, color, shoulder in [ "L", "#60D9C7", leftShoulder; "R", "#DBB77D", rightShoulder ] do
                 let point = project shoulder
                 let offset = if point.X <= origin.X then -22. else 10.

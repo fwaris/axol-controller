@@ -8,7 +8,112 @@ open Avalonia.Layout
 open Axol.Client
 
 module BackendSettingsWindow =
-    let show transport =
+    type CloseChoice =
+        | SaveChanges
+        | DiscardChanges
+        | CancelClose
+
+    let confirmChanges (owner: Window) allowDiscard =
+        let dialog =
+            Window(
+                Title = "Unsaved settings",
+                SizeToContent = SizeToContent.WidthAndHeight,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                CanResize = false
+            )
+
+        let body = StackPanel(Margin = Thickness(20.), Spacing = 16.)
+        body.Children.Add(TextBlock(Text = "Save your settings changes before leaving?"))
+        let actions = StackPanel(Orientation = Orientation.Horizontal, Spacing = 8.)
+        let mutable choice = CancelClose
+
+        let add caption result =
+            let button = Button(Content = caption)
+
+            button.Click.Add(fun _ ->
+                choice <- result
+                dialog.Close())
+
+            actions.Children.Add button
+
+        add "Save" SaveChanges
+
+        if allowDiscard then
+            add "Discard" DiscardChanges
+
+        add "Cancel" CancelClose
+        body.Children.Add actions
+        dialog.Content <- body
+
+        task {
+            do! dialog.ShowDialog(owner)
+            return choice
+        }
+
+    let private showForm (window: Window) (fields: StackPanel) (status: TextBlock) caption persist =
+        let rec values (panel: Panel) =
+            [ for child in panel.Children do
+                  match child with
+                  | :? Panel as nested -> yield! values nested
+                  | :? TextBox as box -> yield box.Text
+                  | :? ComboBox as box -> yield string box.SelectedIndex
+                  | :? CheckBox as box -> yield string box.IsChecked
+                  | _ -> () ]
+
+        let initial = values fields
+        let mutable closing = false
+        let mutable prompting = false
+
+        let close () =
+            closing <- true
+            window.Close()
+
+        let save () =
+            try
+                persist ()
+                close ()
+            with error ->
+                status.Text <- error.Message
+
+        let button =
+            Button(Content = caption, HorizontalAlignment = HorizontalAlignment.Left)
+
+        button.Click.Add(fun _ -> save ())
+        let header = StackPanel(Margin = Thickness(16., 12., 16., 0.), Spacing = 4.)
+        header.Children.Add button
+        header.Children.Add status
+        let layout = DockPanel()
+        DockPanel.SetDock(header, Dock.Top)
+        layout.Children.Add header
+        layout.Children.Add(ScrollViewer(Content = fields))
+        window.Content <- layout
+
+        window.Closing.Add(fun args ->
+            if not closing && values fields <> initial then
+                args.Cancel <- true
+
+                if not prompting then
+                    prompting <- true
+
+                    Avalonia.Threading.Dispatcher.UIThread.Post(
+                        Action(fun () ->
+                            task {
+                                try
+                                    let! choice = confirmChanges window true
+
+                                    match choice with
+                                    | SaveChanges -> save ()
+                                    | DiscardChanges -> close ()
+                                    | CancelClose -> ()
+                                finally
+                                    prompting <- false
+                            }
+                            |> ignore)
+                    ))
+
+        window.Show()
+
+    let show transport offline =
         let window =
             Window(Title = "Controller backend settings", Width = 570., Height = 630.)
 
@@ -22,11 +127,13 @@ module BackendSettingsWindow =
                 status.Text <- error.Message
                 BackendSettings.defaults
 
-        let field label (value: string) =
-            fields.Children.Add(TextBlock(Text = label))
+        let fieldAt (panel: StackPanel) label (value: string) =
+            panel.Children.Add(TextBlock(Text = label))
             let editor = TextBox(Text = value)
-            fields.Children.Add editor
+            panel.Children.Add editor
             fun () -> editor.Text |> Option.ofObj |> Option.defaultValue ""
+
+        let field = fieldAt fields
 
         let culture = CultureInfo.InvariantCulture
 
@@ -34,9 +141,22 @@ module BackendSettingsWindow =
             let read = field label (value.ToString(culture))
             fun () -> Int32.Parse(read (), culture)
 
-        let number label (value: float) =
-            let read = field label (value.ToString("R", culture))
+        let numberAt panel label (value: float) =
+            let read = fieldAt panel label (value.ToString("R", culture))
             fun () -> Double.Parse(read (), culture)
+
+        let number = numberAt fields
+
+        fields.Children.Add(TextBlock(Text = "Motion backend (disconnect to change)"))
+
+        let backend =
+            ComboBox(
+                IsEnabled = offline,
+                ItemsSource = [| "Workstation planner"; "Axol on Jetson" |],
+                SelectedIndex = (if settings.JetsonMotion then 1 else 0)
+            )
+
+        fields.Children.Add backend
 
         let readTransportSettings =
             if transport = LiveKit then
@@ -56,10 +176,30 @@ module BackendSettingsWindow =
             else
                 fun () -> settings
 
+        let jetsonLimits = StackPanel(Spacing = fields.Spacing)
+        fields.Children.Add jetsonLimits
+        let jetsonNumber = numberAt jetsonLimits
+
+        let poseVelocity =
+            jetsonNumber "Jetson pose joint speed (rad/s)" settings.PoseVelocity
+
+        let poseAcceleration =
+            jetsonNumber "Jetson pose acceleration (rad/s²)" settings.PoseAcceleration
+
+        let poseTip = jetsonNumber "Jetson pose hand speed (m/s)" settings.PoseTipSpeed
+
         let rust =
             CheckBox(Content = "Use Rust motion numerics (restart controller)", IsChecked = Nullable settings.UseRustIk)
 
         fields.Children.Add rust
+
+        let updateAvailability () =
+            let jetson = backend.SelectedIndex > 0
+            jetsonLimits.IsEnabled <- jetson
+            rust.IsEnabled <- not jetson
+
+        backend.SelectionChanged.Add(fun _ -> updateAvailability ())
+        updateAvailability ()
         let timeout = integer "Inference timeout (ms)" settings.InferenceTimeoutMs
         let poll = integer "Inference job polling interval (ms)" settings.PollIntervalMs
         let steps = integer "Inference steps" settings.InferenceSteps
@@ -75,37 +215,46 @@ module BackendSettingsWindow =
         let radius = number "Replay continuity radius (rad)" settings.ContinuityRadius
         let depth = integer "Replay subdivision depth" settings.SubdivisionDepth
         let points = integer "Maximum replay waypoints" settings.MaxWaypoints
-        let save = Button(Content = "Save", HorizontalAlignment = HorizontalAlignment.Left)
 
-        save.Click.Add(fun _ ->
-            try
-                BackendSettings.save
-                    { readTransportSettings () with
-                        UseRustIk = rust.IsChecked.GetValueOrDefault()
-                        InferenceTimeoutMs = timeout ()
-                        PollIntervalMs = poll ()
-                        InferenceSteps = steps ()
-                        GuidanceScale = guidance ()
-                        FlowShift = shift ()
-                        Seed = seed ()
-                        ReplayModelPath = model ()
-                        SampleRateHz = rate ()
-                        JointVelocity = velocity ()
-                        JointAcceleration = accel ()
-                        TipSpeed = tip ()
-                        MaxDurationSeconds = duration ()
-                        ContinuityRadius = radius ()
-                        SubdivisionDepth = depth ()
-                        MaxWaypoints = points () }
-
-                window.Close()
-            with error ->
-                status.Text <- error.Message)
-
-        fields.Children.Add status
-        fields.Children.Add save
-        window.Content <- ScrollViewer(Content = fields)
-        window.Show()
+        showForm window fields status "Save" (fun () ->
+            BackendSettings.save
+                { readTransportSettings () with
+                    JetsonMotion = backend.SelectedIndex > 0
+                    PoseVelocity =
+                        if jetsonLimits.IsEnabled then
+                            poseVelocity ()
+                        else
+                            settings.PoseVelocity
+                    PoseAcceleration =
+                        if jetsonLimits.IsEnabled then
+                            poseAcceleration ()
+                        else
+                            settings.PoseAcceleration
+                    PoseTipSpeed =
+                        if jetsonLimits.IsEnabled then
+                            poseTip ()
+                        else
+                            settings.PoseTipSpeed
+                    UseRustIk =
+                        if rust.IsEnabled then
+                            rust.IsChecked.GetValueOrDefault()
+                        else
+                            settings.UseRustIk
+                    InferenceTimeoutMs = timeout ()
+                    PollIntervalMs = poll ()
+                    InferenceSteps = steps ()
+                    GuidanceScale = guidance ()
+                    FlowShift = shift ()
+                    Seed = seed ()
+                    ReplayModelPath = model ()
+                    SampleRateHz = rate ()
+                    JointVelocity = velocity ()
+                    JointAcceleration = accel ()
+                    TipSpeed = tip ()
+                    MaxDurationSeconds = duration ()
+                    ContinuityRadius = radius ()
+                    SubdivisionDepth = depth ()
+                    MaxWaypoints = points () })
 
     let showQuic () =
         let window = Window(Title = "QUIC transport settings", Width = 470., Height = 530.)
@@ -131,24 +280,13 @@ module BackendSettingsWindow =
         let keepAlive = field "Peer keepalive (ms)" current.KeepAliveMs
         let stale = field "Mark stream stale after (ms)" current.StaleAfterMs
         let reconnect = field "Reconnect stream after (ms)" current.ReconnectAfterMs
-        let save = Button(Content = "Save for next connection")
 
-        save.Click.Add(fun _ ->
-            try
-                QuicCamera.save
-                    QuicCamera.directory
-                    { AdmissionMs = admission ()
-                      RetentionMs = retention ()
-                      PartialTimeoutMs = partial ()
-                      KeepAliveMs = keepAlive ()
-                      StaleAfterMs = stale ()
-                      ReconnectAfterMs = reconnect () }
-
-                window.Close()
-            with error ->
-                status.Text <- error.Message)
-
-        fields.Children.Add status
-        fields.Children.Add save
-        window.Content <- ScrollViewer(Content = fields)
-        window.Show()
+        showForm window fields status "Save for next connection" (fun () ->
+            QuicCamera.save
+                QuicCamera.directory
+                { AdmissionMs = admission ()
+                  RetentionMs = retention ()
+                  PartialTimeoutMs = partial ()
+                  KeepAliveMs = keepAlive ()
+                  StaleAfterMs = stale ()
+                  ReconnectAfterMs = reconnect () })

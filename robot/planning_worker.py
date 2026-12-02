@@ -8,6 +8,9 @@ from planner_wire import encode_response
 from app_motion_bridge import plan_on_app, accept_desktop_task, MAX_TASK_UPLOAD
 
 def plan(request, simulate=False):
+    if "AXOL_JETSON_PREVIEW" in os.environ:
+        from jetson_pose import named_pose
+        return named_pose(request, simulate, json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
     return plan_on_app(request, simulate)
 
 def main():
@@ -43,6 +46,8 @@ def main():
                     if size is None:
                         accepted = plan(request, simulate)
                     else:
+                        if "AXOL_JETSON_PREVIEW" in os.environ:
+                            raise ValueError("Workstation plan upload is disabled in Jetson preview mode")
                         if type(size) is not int or not 0 < size <= MAX_TASK_UPLOAD:
                             raise ValueError("Invalid desktop task upload length")
                         payload = source.read(size)

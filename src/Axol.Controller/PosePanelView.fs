@@ -690,6 +690,26 @@ module PosePanelView =
         stack
             [ button "BackFromPoses" "← Back" true (PoseControls ClosePosePanel) dispatch
               text "Set pose" 20.
+              match model.Arms.Telemetry with
+              | Some arm when arm.Phase = MovingArms && arm.Plan.IsSome ->
+                  let plan = arm.Plan.Value
+
+                  let difference a b =
+                      List.map2 (fun x y -> abs (x - y)) (ArmPose.values a) (ArmPose.values b)
+                      |> List.max
+                      |> fun radians -> radians * 180. / System.Math.PI
+
+                  match plan.ElapsedSeconds with
+                  | Some elapsed -> text $"Move elapsed {elapsed:F1} s" 14.
+                  | None -> ()
+
+                  let measured = difference plan.Start arm.Measured
+                  let remaining = difference arm.Measured plan.Target
+                  text $"From start {measured:F2}° · remaining {remaining:F2}° (largest joint difference)" 14.
+              | Some arm when arm.Phase = HoldingArms && arm.Reason.StartsWith("Target reached") -> text arm.Reason 14.
+              | _ -> ()
+              if model.Operator.NamedPosePreviewOnly then
+                  text "Jetson can preview these poses. For physical motion, reconnect with Workstation planner." 12.
               CheckBox.create
                   [ CheckBox.name "OverridePoseScene"
                     CheckBox.content "Override table/depth checks"
@@ -716,7 +736,7 @@ module PosePanelView =
                       12.
               CheckBox.create
                   [ CheckBox.name "SplayTableReady"
-                    CheckBox.content "Splay elbows"
+                    CheckBox.content "Splay elbows for Table ready"
                     CheckBox.isChecked model.PosePanel.SplayTableReady
                     CheckBox.isEnabled (available && model.Operator.Intent.IsNone)
                     CheckBox.onClick (fun event ->
@@ -732,14 +752,17 @@ module PosePanelView =
               row
                   [ button
                         "PreviewOperatorPose"
-                        "Preview Table ready"
+                        (if target = TableReadySplayed then
+                             "Preview Table ready (splayed)"
+                         else
+                             "Preview Table ready")
                         canMoveTable
                         (Operator(RequestOperator(PreviewOperatorPose target)))
                         dispatch
                     button
                         "MoveOperatorPose"
                         "Move to Table ready"
-                        canMoveTable
+                        (canMoveTable && not model.Operator.NamedPosePreviewOnly)
                         (Operator(RequestOperator(MoveOperatorPose target)))
                         dispatch ]
 
@@ -753,7 +776,7 @@ module PosePanelView =
                     button
                         "MoveVrReady"
                         "Move to VR ready"
-                        canAct
+                        (canAct && not model.Operator.NamedPosePreviewOnly)
                         (Operator(RequestOperator(MoveOperatorPose VrReady)))
                         dispatch ]
 

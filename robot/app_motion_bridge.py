@@ -128,7 +128,7 @@ def _task_prefix(model,source,predictions,plan,native):
     return expected[0][-1]
 
 
-def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=None):
+def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=None,expected_planner="fsharp"):
     last = time.perf_counter()
     def mark(name):
         nonlocal last
@@ -170,7 +170,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
             expected.append([frames[n][:3,3].tolist() for n in LINKS[:8]]+[tips[0].tolist()]+[frames[n][:3,3].tolist() for n in LINKS[8:]]+[tips[1].tolist()])
         if not np.allclose(links,expected,atol=1e-6,rtol=0.):raise ValueError('App display geometry does not match the original actions')
         return plan
-    if plan.get('planner')!='fsharp' or plan.get('collision_profile')!=profile:
+    if plan.get('planner')!=expected_planner or plan.get('collision_profile')!=profile:
         raise ValueError('App collision profile mismatch')
     if plan.get('digest')!=digest(request_text,profile,plan):raise ValueError('App plan/request integrity mismatch')
     cartesian=action.get('cartesian')
@@ -210,6 +210,9 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
         from task_surface_retarget import check_task_path
         check_task_path(model,path,height_floor(action),action,plan)
     else:check_path(model, path, height_floor(action))
+    if expected_planner == 'axol_jetson' and height_floor(action) is not None:
+        from tip_height import check_arm_surface_path
+        check_arm_surface_path(model, path, height_floor(action))
     mark('surface_seconds')
     if plan.get('rate')!=RATE or abs(float(plan.get('duration',-1))-(len(path)-1)/RATE)>1e-9:
         raise ValueError('App trajectory timing mismatch')

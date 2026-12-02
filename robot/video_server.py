@@ -358,7 +358,7 @@ async def serve(args):
             if delivery not in ('ordered','rtp','quic') or (delivery in ('rtp','quic') and socket.request.path!='/stream') or hello != {"version": 1, "kind": "hello", "token": token}:
                 await socket.close(1008, "Invalid camera session")
                 return
-            if not args.simulate and socket.request.path != "/stream":
+            if not args.simulate and socket.request.path not in ("/stream", "/policy"):
                 await socket.close(1008, "This adapter requires the H.265 streaming app")
                 return
             if socket.request.path == "/stream":
@@ -379,13 +379,16 @@ async def serve(args):
                     owner = None
                 return
             if socket.request.path == "/policy":
-                if not captures:
-                    raise ValueError("Connect the normal camera previews first")
+                sources = captures if args.simulate else native_captures
+                if {source.spec["slot"] for source in sources} != set(SLOTS):
+                    raise ValueError("Inference requires head and both wrist camera sources")
                 if json.loads(await asyncio.wait_for(socket.recv(),5)) != {"kind":"capture_policy"}:
                     raise ValueError("Expected policy snapshot request")
+                if policy_gate.locked():
+                    raise ValueError("A policy camera request is already in flight")
                 try:
                     async with policy_gate:
-                        captured=await asyncio.wait_for(capture_policy_batch(captures),3.)
+                        captured=await asyncio.wait_for(capture_policy_batch(sources),3.)
                 except (ValueError,asyncio.TimeoutError) as error:
                     reason=str(error) or "Native camera capture timed out; capture fresh views"
                     await socket.send(json.dumps(dict(version=1,kind="policy_capture_failed",error=reason[:200],simulation=args.simulate)))

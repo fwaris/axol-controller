@@ -168,6 +168,82 @@ type MainWindow
     let mutable dispatch: (Msg -> unit) option = None
     let mutable closing = false
     let mutable closeApproved = false
+    let mutable settingsPage: Model option = None
+    let mutable connectionEdited = false
+    let mutable cosmosEdited = false
+    let mutable settingsPromptOpen = false
+
+    let connectionValues (settings: ConnectionSettings) (secrets: LoginSecrets) =
+        if settings.RememberPassword && settings.Username <> "" then
+            settings, secrets.Password, secrets.SudoPassword
+        else
+            settings, "", ""
+
+    let trackSettings (model: Model) =
+        match settingsPage with
+        | Some previous when model.Workspace.Page = SetupPage ->
+            connectionEdited <-
+                connectionEdited
+                || connectionValues previous.Settings previous.Secrets
+                   <> connectionValues model.Settings model.Secrets
+
+            cosmosEdited <- cosmosEdited || previous.ArmWorkspace.Chat <> model.ArmWorkspace.Chat
+        | _ ->
+            connectionEdited <- false
+            cosmosEdited <- false
+
+        settingsPage <-
+            if model.Workspace.Page = SetupPage then
+                Some model
+            else
+                None
+
+    let unsavedSettings () =
+        settingsPage
+        |> Option.bind (fun model ->
+            let connectionDirty =
+                connectionEdited
+                && (let settings, secrets = repository.Load()
+
+                    connectionValues settings secrets
+                    <> connectionValues model.Settings model.Secrets)
+
+            let cosmosDirty = cosmosEdited && (workspace.Load()).Chat <> model.ArmWorkspace.Chat
+
+            if connectionDirty || cosmosDirty then
+                Some(fun () ->
+                    if connectionDirty then
+                        repository.Save(model.Settings, model.Secrets)
+
+                    if cosmosDirty then
+                        workspace.Save
+                            { workspace.Load() with
+                                Chat = model.ArmWorkspace.Chat })
+            else
+                None)
+
+    let confirmLeavingSettings save proceed =
+        if not settingsPromptOpen then
+            settingsPromptOpen <- true
+
+            Dispatcher.UIThread.Post(
+                Action(fun () ->
+                    task {
+                        try
+                            try
+                                let! choice = BackendSettingsWindow.confirmChanges this false
+
+                                if choice = BackendSettingsWindow.SaveChanges then
+                                    save ()
+                                    proceed ()
+                            with error ->
+                                dispatch |> Option.iter (fun send -> send (InputRejected error.Message))
+                        finally
+                            settingsPromptOpen <- false
+                    }
+                    |> ignore)
+            )
+
     let mutable controlUiAt = 0L
     let mutable publishedControls: (RuntimeSnapshot * ArmSnapshot) option = None
 
@@ -453,7 +529,11 @@ type MainWindow
             if not closeApproved then
                 args.Cancel <- true
 
-                if not closing then
+                match if closing then None else unsavedSettings () with
+                | Some save ->
+                    stop WindowClosing
+                    confirmLeavingSettings save (fun () -> this.Close())
+                | None when not closing ->
                     closing <- true
                     nativeMove.End()
                     timer.Stop()
@@ -477,7 +557,8 @@ type MainWindow
                                 this.Close())
                         )
                     }
-                    |> Async.StartImmediate)
+                    |> Async.StartImmediate
+                | None -> ())
 
         this.Closed.Add(fun _ ->
             PolicyPreview.close ()
@@ -567,8 +648,14 @@ type MainWindow
             ))
 
         let view (model: Model) send =
+            trackSettings model
+
             let handle message =
                 match message with
+                | Work(SelectWorkspacePage page) when model.Workspace.Page = SetupPage && page <> SetupPage ->
+                    match unsavedSettings () with
+                    | Some save -> confirmLeavingSettings save (fun () -> send message)
+                    | None -> send message
                 | Work FreezeRobot ->
                     pressed <- Set.empty
                     runtime.Stop()

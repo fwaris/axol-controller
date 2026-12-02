@@ -267,7 +267,13 @@ module WorkspaceView =
 
         scroll (
             stack
-                [ details
+                [ Button.create
+                      [ Button.name "MotionBackendSettings"
+                        Button.content "Motion backend"
+                        Button.onClick (fun _ ->
+                            BackendSettingsWindow.show model.Settings.Transport (model.Session.Stage = Offline)) ]
+                  :> IView
+                  details
                       "SetupConnectionSettings"
                       "Connection"
                       [ ControllerView.connectionSettings model dispatch ]
@@ -469,7 +475,10 @@ module WorkspaceView =
                               Button.create
                                   [ Button.content "Policy backend settings"
                                     Button.isEnabled editable
-                                    Button.onClick (fun _ -> BackendSettingsWindow.show model.Settings.Transport) ]
+                                    Button.onClick (fun _ ->
+                                        BackendSettingsWindow.show
+                                            model.Settings.Transport
+                                            (model.Session.Stage = Offline)) ]
                               :> IView
                               if work.CompletionMode = DetectCompletion then
                                   field

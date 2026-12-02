@@ -1,6 +1,7 @@
 """Independent SDK surface clearance and task correction acceptance. No motor authority."""
 from functools import lru_cache
 import math
+import os
 from itertools import product
 import numpy as np
 from preparation_geometry import asset
@@ -87,7 +88,7 @@ def lows(model, frames):
 
 
 @lru_cache(maxsize=4)
-def _arm_readout_references(model_id):
+def _arm_surface_references(model_id):
     data = asset('preparation_geometry.json', model_id)
     segments = []
     for side in ('left', 'right'):
@@ -98,9 +99,19 @@ def _arm_readout_references(model_id):
     return (*references(model_id), *elbow_references(model_id), *segments)
 
 
+def arm_surface_lows(model, frames):
+    return _lows(frames, _arm_surface_references(model.id))
+
+
+def task_surface_lows(model, frames):
+    if "AXOL_JETSON_PREVIEW" in os.environ:
+        return arm_surface_lows(model, frames)
+    return lows(model, frames)
+
+
 def lowest_arm_parts(model, measured):
     """Display-only minima in the robot frame, using full-jaw and link envelopes."""
-    heights = _lows(model.transforms(np.asarray(measured)), _arm_readout_references(model.id))
+    heights = arm_surface_lows(model, model.transforms(np.asarray(measured)))
     result = {}
     for side in ('left', 'right'):
         part, height = min(((part, float(height)) for part, height in heights
@@ -128,7 +139,7 @@ def check_elbows(model, frames, minimum):
         _check_heights(elbow_lows(model, frames), minimum)
 
 
-def check_rows(model, rows, minimum):
+def check_rows(model, rows, minimum, *, surfaces=lows):
     if minimum is None:
         return
     from preparation_kinematics import transforms
@@ -136,7 +147,7 @@ def check_rows(model, rows, minimum):
     if rows.ndim != 2 or rows.shape[1] != 14 or not len(rows) or not np.isfinite(rows).all():
         raise ValueError('Invalid joint rows for gripper surface check')
     for index in range(0, len(rows), 512):
-        check_frames(model, transforms(model, rows[index:index + 512]), minimum)
+        _check_heights(surfaces(model, transforms(model, rows[index:index + 512])), minimum)
 
 
 def _check_path(model, rows, minimum, part_lows):
@@ -175,6 +186,10 @@ def _check_path(model, rows, minimum, part_lows):
 
 def check_path(model, rows, minimum):
     _check_path(model, rows, minimum, lows)
+
+
+def check_arm_surface_path(model, rows, minimum):
+    _check_path(model, rows, minimum, arm_surface_lows)
 
 
 def check_elbow_path(model, rows, minimum):

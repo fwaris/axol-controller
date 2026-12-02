@@ -5,7 +5,11 @@ open System.IO
 open System.Text.Json
 
 type BackendSettings =
-    { UseRustIk: bool
+    { JetsonMotion: bool
+      PoseVelocity: float
+      PoseAcceleration: float
+      PoseTipSpeed: float
+      UseRustIk: bool
       InferenceTimeoutMs: int
       PollIntervalMs: int
       InferenceSteps: int
@@ -29,7 +33,11 @@ type BackendSettings =
 
 module BackendSettings =
     let defaults =
-        { UseRustIk = false
+        { JetsonMotion = false
+          PoseVelocity = 0.05
+          PoseAcceleration = 0.05
+          PoseTipSpeed = 0.01
+          UseRustIk = false
           InferenceTimeoutMs = 55000
           PollIntervalMs = 50
           InferenceSteps = 16
@@ -51,7 +59,25 @@ module BackendSettings =
           LiveKitIceTcpPort = 7881
           ReplayModelPath = Path.Combine(AppContext.BaseDirectory, "policy", "axol-runtime-sdk-0.2.37.urdf") }
 
+    let jetsonPoseConfiguration settings elbow =
+        {| version = 1
+           elbow = elbow
+           velocity = settings.PoseVelocity
+           acceleration = settings.PoseAcceleration
+           tip = settings.PoseTipSpeed |}
+
     let validate value =
+        let poseLimits =
+            [ value.PoseVelocity, 0.05
+              value.PoseAcceleration, 0.05
+              value.PoseTipSpeed, 0.01 ]
+
+        if
+            poseLimits
+            |> List.exists (fun (v, ceiling) -> not (Double.IsFinite v) || v <= 0. || v > ceiling)
+        then
+            invalidArg "poseLimits" "Jetson pose limits exceed the validated joint, acceleration or tip speed range."
+
         if
             value.InferenceTimeoutMs <= 0
             || value.PollIntervalMs <= 0

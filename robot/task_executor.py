@@ -3,6 +3,7 @@
 Inference stays on the workstation; trajectory validation stays in the existing
 isolated planner process. Stop invalidates run identity and cancels planning.
 """
+import os
 import asyncio
 from collections import deque
 from dataclasses import replace
@@ -14,7 +15,7 @@ import uuid
 import numpy as np
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace, TASK_EXECUTION_POLICY, JOINT_TARGET_POLICY, TASK_OBSERVATION_TIMEOUT, TASK_OBSERVATION_RESERVE
 from task_trajectory import sample, braking_samples, STOP_TIME
-from tip_height import height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
+from tip_height import task_surface_lows, height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
 from pose_history import at_exposure, PoseHistoryUnavailable
 from sequential_cycle import (STRATEGY, strategy, describe, progress_outcome, progress_guards,
                               endpoint_hold, endpoint_response, endpoint_failure_summary, BUDGET_VERSION, MAX_SECONDS, MAX_TRAVEL, ENDPOINT_HOLD_VERSION, SETTLED_SECONDS, SETTLED_POSITION_MM, EndpointSettling, advance_settling)
@@ -165,7 +166,7 @@ class TaskExecutor:
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,progress_guards_version=2,sequential_cycle_version=BUDGET_VERSION,sequential_max_seconds=MAX_SECONDS,sequential_max_travel_m=MAX_TRAVEL,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,endpoint_position_tolerance_mm=SETTLED_POSITION_MM,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,progress_guards_version=2,sequential_cycle_version=BUDGET_VERSION,sequential_max_seconds=MAX_SECONDS,sequential_max_travel_m=MAX_TRAVEL,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,endpoint_position_tolerance_mm=SETTLED_POSITION_MM,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,named_pose_preview_only="AXOL_JETSON_PREVIEW" in os.environ and os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1",named_pose_backend="AXOL_JETSON_PREVIEW" in os.environ,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -219,7 +220,7 @@ class TaskExecutor:
             elif message.get('cartesian_continuity_version') is not None:
                 raise ValueError('Unexpected Cartesian continuity support')
             floor=height_floor(message)
-            check_rows(c.backend.model,[c.state.measured],floor)
+            check_rows(c.backend.model,[c.state.measured],floor,surfaces=task_surface_lows)
             run_id=str(uuid.UUID(message["run_id"]))
             limit=message.get("max_seconds",120)
             if type(limit) not in (float,int) or not math.isfinite(limit) or not 1<=limit<=600:
@@ -979,7 +980,7 @@ class TaskExecutor:
         self.require_ready()
         if c.clock()>self.run["deadline"]: raise ValueError("Task time limit reached")
         require_binding(plan,self.run)
-        check_rows(c.backend.model,[c.state.measured],height_floor(plan))
+        check_rows(c.backend.model,[c.state.measured],height_floor(plan),surfaces=task_surface_lows)
         if plan.get("table_mode","measured")!=self.run["table_mode"] or plan.get("workspace")!=self.run["workspace"]:
             raise ValueError("Task plan environment changed; start a new task")
         # Authority is separate from model output; continuous/return was granted by task_begin.
@@ -1095,7 +1096,7 @@ class TaskExecutor:
             candidate=self.pending;self.pending=None
             try:
                 require_binding(candidate,self.run)
-                check_rows(c.backend.model,[c.state.measured],height_floor(candidate))
+                check_rows(c.backend.model,[c.state.measured],height_floor(candidate),surfaces=task_surface_lows)
             except ValueError as error:
                 c.stop(str(error));return
             if self.continuous():

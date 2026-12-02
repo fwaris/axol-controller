@@ -158,8 +158,11 @@ class Bridge:
                 async for payload in socket:
                     await self.forward_payload(stream,path,payload,first)
                     first=False
-        except ConnectionClosed:
-            if path != '/task-plan':
+        except ConnectionClosed as error:
+            if path == '/stream':
+                received = getattr(error, 'rcvd', None)
+                self.status('viewer_closed', getattr(received, 'code', None))
+            elif path != '/task-plan':
                 raise
         finally:
             self.streams.pop(stream,None)
@@ -213,7 +216,7 @@ class Bridge:
                     await asyncio.sleep(.001)
                     current=self.streams.get(stream)
                     if current is None:
-                        if path == '/task-plan' and stream in self.closed:
+                        if path in ('/task-plan','/stream') and stream in self.closed:
                             break
                         raise ValueError('LiveKit stream closed while opening')
                     path,socket=current
@@ -234,7 +237,7 @@ class Bridge:
                     except ConnectionClosed:
                         # A rejected upload may close locally while its final data
                         # is in flight. The websocket worker owns stream teardown.
-                        if path != '/task-plan':
+                        if path not in ('/task-plan','/stream'):
                             raise
             elif kind==3:
                 current=self.streams.pop(stream,None)

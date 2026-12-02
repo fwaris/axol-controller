@@ -58,7 +58,23 @@ def authorize_stdin(stream, output, planning=None, livekit=None):
             raise ValueError('Invalid LiveKit session bootstrap')
         if livekit is not None:livekit.update(data)
         line=stream.readline(4096).strip()
-    if line.startswith("AXOL_APP_PLANNER "):
+    if line.startswith(("AXOL_JETSON_PREVIEW ", "AXOL_JETSON_MOTION ")):
+        from math import isfinite
+        command, configuration = line.split(" ", 1)
+        limits = json.loads(configuration)
+        ceilings = dict(elbow=.05, velocity=.05, acceleration=.05, tip=.01)
+        if (not livekit or not isinstance(limits, dict) or set(limits) != set(ceilings) | {"version"}
+                or type(limits["version"]) is not int or limits["version"] != 1
+                or any(type(limits[k]) not in (int,float) or not isfinite(limits[k])
+                       or not 0 < limits[k] <= ceiling for k,ceiling in ceilings.items())):
+            raise ValueError("Unsupported Jetson preview configuration or motion limits")
+        if planning is None:
+            raise ValueError("Missing Jetson motion session")
+        if command == "AXOL_JETSON_MOTION":
+            planning["named_execution"] = True
+        planning["jetson_limits"] = {k:limits[k] for k in ceilings}
+        line = stream.readline(4096).strip()
+    elif line.startswith("AXOL_APP_PLANNER "):
         data=json.loads(line[len("AXOL_APP_PLANNER "):])
         if (not isinstance(data,dict) or set(data)!={"port","token"}
             or type(data["port"]) is not int or not 1<=data["port"]<=65535
@@ -289,6 +305,15 @@ def stop_arm_group(arms, already_signalled=False):
 def run_session(args):
     if type(args.tracking_tenths) is not int or not 10 <= args.tracking_tenths <= 30:
         raise ValueError("App-supplied live tracking tolerance required before starting hardware")
+    limits = (getattr(args, "app_planning", None) or {}).get("jetson_limits")
+    if limits is not None:
+        handshake = dict(limits, mode="named_pose", version=1, rate=120, stage_ticks=18000, total_ticks=72000)
+        probe = subprocess.run([str(Path(__file__).with_name("axol-jetson")), "--probe"],
+                               input=json.dumps(handshake)+"\n", capture_output=True, text=True, timeout=5, check=True)
+        if json.loads(probe.stdout) != {"version":1, "ready":"named_pose"}:
+            raise ValueError("Incompatible Rust Jetson planner")
+        print("MOTION_BACKEND axol_jetson_pose_motion_v1" if args.app_planning.get("named_execution") else
+              "MOTION_BACKEND axol_jetson_pose_preview_v1", flush=True)
     with ownership() as descriptor:
         if STATE.exists():
             raise RuntimeError("Interrupted session state exists. Inspect the robot and use -RestoreAfterCrash first.")
@@ -371,7 +396,7 @@ def run_session(args):
             if args.port <= 65533:
                 arm_token = secrets.token_hex(32)
                 arms = subprocess.Popen([report["interpreter"], "-u", str(Path(__file__).with_name("arm_server.py")), "--port", str(args.port + 2)],
-                    env=dict(environment, AXOL_CONTROLLER_ARM_TOKEN=arm_token, **({'AXOL_APP_PLANNER_PORT':str(args.app_planning['port']),'AXOL_APP_PLANNER_TOKEN':args.app_planning['token']} if getattr(args,'app_planning',None) else {})), stdout=subprocess.PIPE, stderr=sys.stderr,
+                    env=dict(environment, AXOL_CONTROLLER_ARM_TOKEN=arm_token, AXOL_JETSON_NAMED_EXECUTION="1" if (getattr(args, "app_planning", None) or {}).get("named_execution") else "0", **({'AXOL_JETSON_PREVIEW':json.dumps(args.app_planning['jetson_limits'])} if 'jetson_limits' in (getattr(args,'app_planning',None) or {}) else {'AXOL_APP_PLANNER_PORT':str(args.app_planning['port']),'AXOL_APP_PLANNER_TOKEN':args.app_planning['token']} if getattr(args,'app_planning',None) else {})), stdout=subprocess.PIPE, stderr=sys.stderr,
                     start_new_session=True, pass_fds=(descriptor,))
                 import select
                 if not select.select([arms.stdout], [], [], 8)[0] or not arms.stdout.readline(256).startswith(b"ARM_READY "):

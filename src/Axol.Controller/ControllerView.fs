@@ -94,8 +94,7 @@ module ControllerView =
         let settings = model.Settings
         let offline = model.Session.Stage = Offline
 
-        [
-
+        [ button "Save settings" offline SaveSettings dispatch
           if settings.Transport = TmoQuic then
               Button.create
                   [ Button.content "QUIC transport settings"
@@ -105,7 +104,7 @@ module ControllerView =
           Button.create
               [ Button.content "Controller backend settings"
                 Button.isEnabled offline
-                Button.onClick (fun _ -> BackendSettingsWindow.show settings.Transport) ]
+                Button.onClick (fun _ -> BackendSettingsWindow.show settings.Transport offline) ]
           :> IView
           label "Live transport" muted 12.0
           ComboBox.create
@@ -172,8 +171,7 @@ module ControllerView =
                   12.0
 
               button "Trust this SSH host" offline TrustHostKey dispatch
-          | None -> ()
-          button "Save settings" offline SaveSettings dispatch ]
+          | None -> () ]
 
 
     let view model dispatch (cameras: Control) =

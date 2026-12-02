@@ -181,6 +181,8 @@ type OperatorStage =
 type OperatorState =
     { Supported: bool
       RecoverySupported: bool
+      NamedPosePreviewOnly: bool
+      JetsonNamedPoses: bool
       ElbowSplaySupported: bool
       SplayedTableReadySupported: bool
       SceneOverrideSupported: bool
@@ -201,6 +203,8 @@ module OperatorStateDefaults =
     let empty =
         { Supported = false
           RecoverySupported = false
+          NamedPosePreviewOnly = false
+          JetsonNamedPoses = false
           ElbowSplaySupported = false
           SplayedTableReadySupported = false
           SceneOverrideSupported = false
@@ -1793,6 +1797,10 @@ module ControllerState =
                     ArmHistory = model.ArmHistory @ [ "assistant", text ] },
                 []
             | _ -> model, []
+        | (ConfirmTorqueRelease _ | ReleaseArmTorque | ReleaseSingleArm _ | RestoreArmPair) when
+            model.Operator.NamedPosePreviewOnly
+            ->
+            model, []
         | ConfirmTorqueRelease value when model.Session.Stage = Ready && not model.TorqueReleasePending ->
             { model with
                 TorqueReleaseConfirmed = value },

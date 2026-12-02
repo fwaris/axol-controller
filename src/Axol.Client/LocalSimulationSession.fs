@@ -121,8 +121,19 @@ type LocalSimulationSession
                 EndpointJointTolerance.format endpointTolerance
 
             if file = "arm_server.py" then
-                info.Environment["AXOL_APP_PLANNER_PORT"] <- string planner.Value.Port
-                info.Environment["AXOL_APP_PLANNER_TOKEN"] <- planner.Value.Token
+                let settings = BackendSettings.load ()
+
+                if settings.JetsonMotion then
+                    let elbow = defaultArg tableReadyElbowRadPerSec TableReadyElbowSpeed.defaults
+
+                    info.Environment["AXOL_JETSON_NAMED_EXECUTION"] <- "1"
+
+                    info.Environment["AXOL_JETSON_PREVIEW"] <-
+                        BackendSettings.jetsonPoseConfiguration settings elbow
+                        |> System.Text.Json.JsonSerializer.Serialize
+                else
+                    info.Environment["AXOL_APP_PLANNER_PORT"] <- string planner.Value.Port
+                    info.Environment["AXOL_APP_PLANNER_TOKEN"] <- planner.Value.Token
             // One-way visualization only; unavailable viewers never affect control.
             info.Environment["AXOL_SIMULATION_VIEWER_PORT"] <- "8003"
 
