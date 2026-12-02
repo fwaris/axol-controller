@@ -141,7 +141,7 @@ module VisualizationTests =
         Assert.Empty effects
 
         let completed, effects =
-            TaskState.update (TaskClock(Stopwatch.GetTimestamp() + 5L * Stopwatch.Frequency)) playing
+            TaskState.update (WorkspaceDisplayClock(Stopwatch.GetTimestamp() + 5L * Stopwatch.Frequency)) playing
 
         Assert.Empty effects
         Assert.Equal(1., completed.Workspace.PreviewPosition)
@@ -174,6 +174,17 @@ module VisualizationTests =
         Assert.Equal(NoVisualization, disconnected.Workspace.Visualization)
 
     [<Fact>]
+    let ``service deadline expires only the matching visualization without a display tick`` () =
+        let request, model = start ()
+        let due = TaskDeadlines.visualizationExpiry request
+        let _, early = TaskState.update (ScheduledTaskWake(request.Id, due - 1L)) model
+        let _, stale = TaskState.update (ScheduledTaskWake(Guid.NewGuid(), due)) model
+        Assert.Empty early
+        Assert.Empty stale
+        let _, expired = TaskState.update (ScheduledTaskWake(request.Id, due)) model
+        Assert.Contains(CancelTaskRequests, expired)
+
+    [<Fact>]
     let ``changed robot state expires a pending visualization`` () =
         let request, model = start ()
 
@@ -185,7 +196,7 @@ module VisualizationTests =
                             Epoch = request.Epoch + 1L } }
 
         let expired, effects =
-            TaskState.update (TaskClock(Stopwatch.GetTimestamp())) changed
+            TaskState.update (WorkspaceDisplayClock(Stopwatch.GetTimestamp())) changed
 
         Assert.True(
             match expired.Workspace.Visualization with

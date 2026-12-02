@@ -104,7 +104,7 @@ module SurfaceRecovery =
 
                     let chain = if offset = 0 then model.Left else model.Right
 
-                    match Solver.solveNear options 0.5 chain goal (q |> List.skip offset |> List.take 7) with
+                    match NativeIk.solveNear options 0.5 chain goal (q |> List.skip offset |> List.take 7) with
                     | Failed _ -> invalidOp "No bounded upward recovery found"
                     | Solved result ->
                         if offset = 0 then

@@ -33,11 +33,15 @@ module BasicPlanner =
         timingAtScale 0.5 (List.replicate 14 0.05) model points maximum cancellation
 
     /// Preparation routes can subdivide long stages while preserving their limits.
-    let tableReadyTrackingTiming (model: MotionModel) (points: float list list) maximum cancellation =
+    let tableReadyTrackingTiming elbowRadPerSec (model: MotionModel) (points: float list list) maximum cancellation =
         // The live right elbow accumulated two degrees of lag during the
         // previous 0.05 rad/s route. Retime both elbows more slowly; retain
         // the same path, hard tracking stop and all other motion ceilings.
-        let velocities = List.init 14 (fun index -> if index % 7 = 3 then 0.015 else 0.05)
+        let elbowLimit = TableReadyElbowSpeed.require elbowRadPerSec
+
+        let velocities =
+            List.init 14 (fun index -> if index % 7 = 3 then elbowLimit else 0.05)
+
         timingAtScale 0.5 velocities model points maximum cancellation
 
     let private allowedTarget (model: MotionModel) (target: float list) =
@@ -63,31 +67,32 @@ module BasicPlanner =
 
             result
 
-        try
-            direct ()
-        with :? MotionGeometryRejected ->
+        let search () =
             let options =
                 { Planner.defaults with
                     Margin = 0.
                     MaxSeconds = 20.
                     MaxNodes = 8000 }
 
-            let path =
-                Planner.plan
-                    options
-                    model.Robot
-                    model.ProfileId
-                    model.Collision
-                    model.NativeJoints
-                    (MotionModel.configuration model start)
-                    (MotionModel.configuration model goal)
-                    cancellation
-                |> Result.mapError (fun error -> $"Collision-aware route rejected: {error}")
-                |> require
-
             let points =
-                path.Configurations
-                |> List.map (fun q -> model.NativeJoints |> List.map (fun name -> q[name]))
+                if model.RustNumerics then
+                    NativeRoute.plan model options start goal cancellation
+                else
+                    let path =
+                        Planner.plan
+                            options
+                            model.Robot
+                            model.ProfileId
+                            model.Collision
+                            model.NativeJoints
+                            (MotionModel.configuration model start)
+                            (MotionModel.configuration model goal)
+                            cancellation
+                        |> Result.mapError (fun error -> $"Collision-aware route rejected: {error}")
+                        |> require
+
+                    path.Configurations
+                    |> List.map (fun q -> model.NativeJoints |> List.map (fun name -> q[name]))
 
             let result = timing model points 150. cancellation
 
@@ -95,6 +100,17 @@ module BasicPlanner =
             |> ignore
 
             result
+
+        if
+            model.RustNumerics
+            && (not model.PairRules.IsEmpty || not model.BoxRules.IsEmpty)
+        then
+            search ()
+        else
+            try
+                direct ()
+            with :? MotionGeometryRejected ->
+                search ()
 
     let plan
         (model: MotionModel)

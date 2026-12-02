@@ -35,6 +35,9 @@ def require_hevc_publication(mime_type):
 TOPOLOGY='single_room_separate_links_v1'
 
 def validate_bootstrap(config):
+    port = config.get('ice_udp_port')
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('Invalid controller ICE port')
     # Reject old multi-room launchers before joining or taking loopback ownership.
     if (config.get('version')!=2 or config.get('topology')!=TOPOLOGY
         or not isinstance(config.get('room'),str) or not config['room']
@@ -246,7 +249,9 @@ class Bridge:
         # Keep discovery on the existing private SFU listener. No public STUN
         # defaults or separate TURN/STUN deployment are needed for host ICE.
         host=urlparse(self.config['server']).hostname
-        rtc_config=self.rtc.RtcConfiguration(ice_servers=[self.rtc.IceServer(urls=[f'stun:{host}:7882'])])
+        port=self.config['ice_udp_port']
+
+        rtc_config=self.rtc.RtcConfiguration(ice_servers=[self.rtc.IceServer(urls=[f'stun:{host}:{port}'])])
         await self.room.connect(self.config['server'],self.config['robot_tokens'][self.purpose],self.rtc.RoomOptions(auto_subscribe=False,rtc_config=rtc_config))
         if self.room.local_participant.identity!=identity or self.room.name!=self.config['room']:
             raise ValueError('LiveKit room or participant identity changed')
@@ -272,7 +277,7 @@ class Bridge:
             await self.room.disconnect()
 
 async def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--purpose',choices=['control','media','bulk'],required=True);parser.add_argument('--base-port',type=int,default=8766)
+    parser=argparse.ArgumentParser();parser.add_argument('--purpose',choices=['control','media','bulk'],required=True);parser.add_argument('--base-port',type=int,required=True)
     args=parser.parse_args();line=sys.stdin.readline(32768)
     config=json.loads(line)
     if len(line)>32767:raise ValueError('Invalid LiveKit bootstrap')

@@ -832,18 +832,6 @@ module ArmTests =
         }
 
 
-    [<Fact>]
-    let ``SDK reset is a typed plan request and never a start command`` () =
-        let telemetry = ArmFixtures.telemetry ()
-
-        use document =
-            JsonDocument.Parse(ArmProtocol.encode telemetry 1L ArmAuthority.empty (PlanArmAction ReturnToSdkRest))
-
-        Assert.Equal("plan", document.RootElement.GetProperty("kind").GetString())
-        Assert.Equal("rest", document.RootElement.GetProperty("action").GetProperty("kind").GetString())
-        Assert.Equal(Ok(), ArmAction.validate "axol" telemetry.ModelId ReturnToSdkRest)
-
-
     [<Theory>]
     [<InlineData(0.35, 0.0, false)>]
     [<InlineData(0.35, 0.14, false)>]
@@ -1223,14 +1211,14 @@ async def peer(socket):
         await socket.send(json.dumps(dict(common,kind='authority_hello',budget_ms=500,server_time=time.monotonic())))
         async for raw in socket:
             request=json.loads(raw)
-            authority_packets+=1
+            authority_packets+=int(request.get('can_move') is True and 'authority_id' in request)
             await socket.send(json.dumps(dict(common,kind='authority_ack',sequence=request['sequence'],server_time=time.monotonic())))
         return
     await socket.recv()
     await socket.send(json.dumps(template))
     async for raw in socket:
         request=json.loads(raw)
-        if request['kind']=='enable':template['status']['phase']='moving'
+        if request['kind']=='start':template['status']['phase']='moving'
         if template['status']['phase']=='moving' and request['kind']==os.environ['AXOL_TEST_KIND']:
             before=authority_packets
             await asyncio.sleep(float(os.environ['AXOL_TEST_DELAY']))
@@ -1286,7 +1274,7 @@ asyncio.run(main())
 
                 do! waitFor (fun () -> runtime.Snapshot.Telemetry.IsSome)
                 let generation = runtime.Snapshot.Telemetry.Value.Generation
-                runtime.Submit EnableArmJoints
+                runtime.Submit(StartArmPlan(Guid.NewGuid()))
                 do! waitFor (fun () -> runtime.Snapshot.Telemetry |> Option.exists (fun s -> s.Phase = MovingArms))
 
                 let command =
@@ -1454,6 +1442,23 @@ asyncio.run(main())
                 do! Task.Delay 200
                 do! waitFor phase
                 Assert.DoesNotContain("stop", readLog ())
+
+                runtime.CaptureAuthority
+                    { CanMove = true
+                      CapturedAt = Stopwatch.GetTimestamp() }
+
+                runtime.Submit(
+                    TaskCommand(
+                        "task_begin",
+                        JsonSerializer.Serialize
+                            {| run_id = Guid.NewGuid()
+                               max_seconds = 5 |}
+                    )
+                )
+
+                do! Task.Delay 400
+                Assert.Contains("task_begin", readLog ())
+                Assert.DoesNotContain("task_pulse", readLog ())
                 runtime.Stop()
                 runtime.SuspendMovement()
                 let stopDeadline = DateTime.UtcNow.AddSeconds 5.
@@ -1522,6 +1527,7 @@ module PolicyProtocolTests =
 
 
     [<Theory>]
+    [<InlineData("lease_renewal")>]
     [<InlineData("authority_id")>]
     [<InlineData("authority_epoch")>]
     [<InlineData("authority_deadline")>]
@@ -1559,3 +1565,253 @@ module FingertipFloorProtocolTests =
         Assert.Equal("model_led", wire.GetProperty("table_mode").GetString())
         Assert.Equal(string token, wire.GetProperty("operator_token").GetString())
         Assert.False(fst (wire.TryGetProperty "can_move"))
+
+module PoseHeartbeatTests =
+    open Axol.LiveKit
+
+    [<Theory>]
+    [<InlineData("tmows")>]
+    [<InlineData("lkws")>]
+    let ``native heartbeat covers UI stalls only for the accepted pose`` scheme =
+        task {
+            let generation = Guid.NewGuid()
+            let messages = Event<Guid * StreamMessage>()
+            let failures = Event<string>()
+            let packets = Collections.Concurrent.ConcurrentQueue<int64 * JsonElement>()
+
+            let now () =
+                float (Stopwatch.GetTimestamp()) / float Stopwatch.Frequency
+
+            let send path stream _ message lossy (_: CancellationToken) =
+                Assert.Equal("/authority", path)
+
+                let reply data =
+                    messages.Trigger(stream, StreamData(JsonSerializer.SerializeToUtf8Bytes data, false))
+
+                match message with
+                | StreamData(bytes, false) ->
+                    use doc = JsonDocument.Parse(ReadOnlyMemory<byte>(bytes))
+                    let root = doc.RootElement
+
+                    if root.GetProperty("kind").GetString() = "authority_hello" then
+                        Assert.False(lossy)
+
+                        reply
+                            {| kind = "authority_hello"
+                               version = 1
+                               generation = generation
+                               budget_ms = 500
+                               server_time = now () |}
+                    else
+                        Assert.True(lossy)
+                        packets.Enqueue(Stopwatch.GetTimestamp(), root.Clone())
+
+                        reply
+                            {| kind = "authority_ack"
+                               version = 1
+                               generation = generation
+                               outcome =
+                                match root.TryGetProperty "can_move" with
+                                | true, v when v.GetBoolean() -> "renewed"
+                                | true, _ -> "revoked"
+                                | _ -> "clock"
+                               sequence = root.GetProperty("sequence").GetInt64()
+                               server_time = now () |}
+                | _ -> ()
+
+                Task.CompletedTask
+
+            let link =
+                { Messages = messages.Publish
+                  Failed = failures.Publish
+                  StartAsync = fun _ -> Task.CompletedTask
+                  StopAsync = fun () -> Task.CompletedTask
+                  Send = send }
+
+            let binding =
+                { Session = Guid.NewGuid()
+                  RobotIdentity = "robot"
+                  DesktopIdentity = "desktop"
+                  Server = Uri "http://localhost"
+                  RoomPrefix = "offline" }
+
+            let session =
+                RealtimeSession(binding, Map.ofList [ Control, link ], None, 0, scheme = scheme)
+
+            do! session.StartAsync(CancellationToken.None)
+
+            let access =
+                { Endpoint = session.Endpoint "/arms"
+                  TaskEndpoint = session.Endpoint "/task-plan"
+                  Token = "test" }
+
+            let remote = ArmRemoteAuthority(access)
+
+            let input () =
+                { CanMove = true
+                  CapturedAt = Stopwatch.GetTimestamp() }
+
+            let beginGrant request =
+                let current = input ()
+                remote.Capture current
+
+                remote.TryBegin(1L, current, ?poseRequest = request)
+                |> Result.defaultWith failwith
+
+            let waitPacket id predicate =
+                task {
+                    let limit = Stopwatch.StartNew()
+                    let mutable result = None
+
+                    while result.IsNone && limit.Elapsed < TimeSpan.FromSeconds 3. do
+                        match packets.TryDequeue() with
+                        | true, (at, p) when
+                            (p.TryGetProperty "authority_id" |> fst)
+                            && p.GetProperty("authority_id").GetGuid() = id
+                            && predicate at p
+                            ->
+                            result <- Some p
+                        | true, _ -> ()
+                        | _ -> do! Task.Delay 5
+
+                    return result |> Option.defaultWith (fun () -> failwith "Expected authority packet")
+                }
+
+            try
+                do! remote.StartAsync(generation, CancellationToken.None)
+                let request = Guid.NewGuid()
+                let pose = beginGrant (Some request)
+                let start = Stopwatch.GetTimestamp()
+                do! Task.Delay 2100 // No UI capture for over four negotiated timeout windows.
+
+                let standalone =
+                    packets.ToArray()
+                    |> Array.filter (fun (_, p) -> p.TryGetProperty("authority_id") |> fst)
+
+                Assert.InRange(standalone.Length, 2, 30)
+
+                let! fresh =
+                    waitPacket pose.Id (fun at p ->
+                        Stopwatch.GetElapsedTime(start, at).TotalSeconds >= 2.
+                        && p.GetProperty("can_move").GetBoolean())
+
+                Assert.True(fresh.GetProperty("authority_deadline").GetDouble() > now ())
+                let plan = Guid.NewGuid()
+
+                let receipt =
+                    JsonSerializer.Serialize
+                        {| kind = "task_operator"
+                           stage = "pose_preview"
+                           request_id = request
+                           execute = true
+                           preview = {| id = plan |} |}
+
+                let status =
+                    { ArmFixtures.telemetry () with
+                        Generation = generation
+                        Phase = PlanningArms
+                        Enabled = true }
+
+                let obs raw =
+                    { Kind = "ack"
+                      Sequence = 1L
+                      Accepted = true
+                      Error = None
+                      Status = status
+                      Policy = Some raw
+                      ControlClock = None
+                      RenewedControl = false
+                      RemoteAuthorityVersion = None }
+
+                remote.Observe(obs receipt)
+                Assert.True(remote.HasPoseGrant(generation, 1L))
+
+                let preview =
+                    { Id = plan
+                      Epoch = 1L
+                      ModelId = status.ModelId
+                      Planner = AppFSharpPlanner
+                      Start = status.Measured
+                      Target = status.Measured
+                      Duration = TimeSpan.FromSeconds 5.
+                      TipStart = []
+                      TipTarget = [] }
+
+                let moving =
+                    { (obs receipt) with
+                        Policy = None
+                        Status =
+                            { status with
+                                Phase = MovingArms
+                                Plan = Some preview } }
+
+                let feedback =
+                    { moving with
+                        ControlClock = Some(now ())
+                        RenewedControl = true }
+
+                remote.ControlFeedback(feedback, None)
+                let renewal = remote.ControlRenewal()
+                Assert.True(renewal.IsSome)
+                remote.ControlFeedback(feedback, renewal)
+                let confirmedAt = Stopwatch.GetTimestamp()
+                Assert.True(remote.ControlRenewal().IsNone)
+                do! Task.Delay 85
+
+                Assert.DoesNotContain(
+                    packets.ToArray(),
+                    fun (at, packet) ->
+                        at > confirmedAt
+                        && (packet.TryGetProperty("authority_id") |> fst)
+                        && packet.GetProperty("can_move").GetBoolean()
+                )
+
+                let! _ = waitPacket pose.Id (fun at p -> at > confirmedAt && p.GetProperty("can_move").GetBoolean())
+                remote.Observe moving
+                Assert.True(remote.HasPoseGrant(generation, 1L))
+
+
+                remote.Observe(
+                    obs (
+                        JsonSerializer.Serialize
+                            {| kind = "task_operator"
+                               stage = "pose_complete"
+                               plan_id = plan |}
+                    )
+                )
+
+                let denied _ (p: JsonElement) =
+                    not (p.GetProperty("can_move").GetBoolean())
+
+                let! _ = waitPacket pose.Id denied
+                let changed = beginGrant (Some(Guid.NewGuid()))
+                remote.Observe moving
+                let! _ = waitPacket changed.Id denied
+                let returned = beginGrant (Some(Guid.NewGuid()))
+                remote.Observe { moving with Status = status }
+
+                remote.Observe
+                    { moving with
+                        Status = { status with Phase = HoldingArms } }
+
+                let! _ = waitPacket returned.Id denied
+                let manual = beginGrant None
+                let! _ = waitPacket manual.Id denied
+                let another = beginGrant (Some(Guid.NewGuid()))
+                remote.Revoke()
+                let! _ = waitPacket another.Id denied
+                Assert.False(remote.HasPoseGrant(generation, 1L))
+
+                let lost =
+                    TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                use sub = remote.Failed.Subscribe(fun reason -> lost.TrySetResult(reason) |> ignore)
+                let _ = beginGrant (Some(Guid.NewGuid()))
+                failures.Trigger("offline link disconnected")
+                let! reason = lost.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                Assert.Contains("channel ended", reason)
+                Assert.False(remote.HasPoseGrant(generation, 1L))
+            finally
+                remote.StopAsync().GetAwaiter().GetResult()
+                session.StopAsync().GetAwaiter().GetResult()
+        }

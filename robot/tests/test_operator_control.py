@@ -8,6 +8,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from adapter import Controller,Simulator,Motion
 from arm_interlock import Interlock
 from arm_server import ArmController,HardwareArms,SimulatedArms
+from preparation_geometry import ReleasedWristClearance
 from app_planner_fixture import plan
 
 class OperatorTests(unittest.IsolatedAsyncioTestCase):
@@ -45,6 +46,94 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
     async def lift_sample(self,binding,held):
         return await self.base_send('lift_sample',**binding,held=held,input_deadline=self.now+.20)
 
+    def test_released_wrist_clearance_bounds_full_rotation_on_both_sides(self):
+        model = self.backend.model
+        for active in ("left", "right"):
+            guard = ReleasedWristClearance(model, active)
+            start = np.zeros(7)
+            upstream = np.zeros(6)
+            lower, upper = guard._passive_bounds(guard._frames(start, upstream))[0]
+            for angle in np.linspace(-np.pi, np.pi, 73):
+                q = np.zeros(14)
+                q[guard.passive_offset + 6] = angle
+                actual = model.transforms(q)
+                for part in guard.distal:
+                    lo, hi = guard._bounds(actual[part], guard.boxes[part])
+                    self.assertTrue(np.all(lo >= lower - 1e-9))
+                    self.assertTrue(np.all(hi <= upper + 1e-9))
+            target = start.copy()
+            target[4] = .01
+            guard.verify([start, target], upstream, [0., .001])
+            guard.verify([target], upstream, [0.])
+            with self.assertRaisesRegex(ValueError, "stopping sweep"):
+                guard.verify([start, target], upstream, [0., .05])
+            target[4] = .06
+            guard.verify([start], upstream, [0.])
+            guard.verify([target], upstream, [0.])
+            with self.assertRaisesRegex(ValueError, "trajectory or stopping sweep"):
+                guard.verify([start, target], upstream, [0., 0.])
+            with self.assertRaisesRegex(ValueError, "Invalid independent-arm"):
+                guard.verify([start, target], np.full(6, np.nan), [0., .001])
+
+    def test_uncertain_wrist_covers_sdk_finger_edges_at_every_sampled_roll(self):
+        from tip_height import references
+        model = self.backend.model
+        for side in ("left", "right"):
+            guard = ReleasedWristClearance(model, side)
+            active = np.zeros(7)
+            upstream = np.array([0., 0., .1, 0., -.1, .2])
+            lower, upper = guard._passive_bounds(guard._frames(active, upstream))[0]
+            for angle in np.linspace(-np.pi, np.pi, 73):
+                q = np.zeros(14)
+                q[guard.passive_offset:guard.passive_offset + 7] = [*upstream, angle]
+                frames = model.transforms(q)
+                for _, link, points in references(model.id):
+                    if link.startswith(guard.passive):
+                        lo, hi = guard._bounds(frames[link], points)
+                        self.assertTrue(np.all(lo >= lower - 1e-9))
+                        self.assertTrue(np.all(hi <= upper + 1e-9))
+                    else:
+                        lo, hi = guard._bounds(frames[link], points)
+                        a, b = guard._bounds(frames[link], guard.boxes[link])
+                        self.assertTrue(np.all(lo >= a - 1e-9))
+                        self.assertTrue(np.all(hi <= b + 1e-9))
+
+    async def test_wrist_diagnostic_accepts_disabled_position_feedback_and_names_faults(self):
+        from enum import Enum
+        from types import SimpleNamespace, ModuleType
+        joint = Enum("Joint", "SHOULDER_1 SHOULDER_2 SHOULDER_3 ELBOW WRIST_1 WRIST_2 WRIST_3")
+        status = Enum("MotorStatus", "OK DISABLED SENSOR_ERROR")
+        constants = ModuleType("almond_axol.constants")
+        constants.ARM_JOINTS, constants.Joint = set(joint), joint
+        motor_api = ModuleType("almond_axol.motor")
+        motor_api.MotorStatus = status
+        motors = {j: SimpleNamespace(get_position=AsyncMock(return_value=0.),
+                                     get_error_code=AsyncMock(return_value=status.DISABLED)) for j in joint}
+        passive = SimpleNamespace(_unresolved_offsets={joint.WRIST_3}, _joint_offsets=np.zeros(8),
+                                  resolve_joint_offsets=AsyncMock(), motors=motors)
+        active = SimpleNamespace(get_positions=AsyncMock(return_value=np.zeros(7)))
+        with patch.dict(sys.modules, {"almond_axol.constants": constants, "almond_axol.motor": motor_api}), \
+                patch("importlib.metadata.version", return_value="0.2.48"):
+            for bad in (False, True):
+                if bad:
+                    motors[joint.ELBOW].get_error_code.return_value = status.SENSOR_ERROR
+                message = await HardwareArms.released_wrist_diagnostics(self.backend, passive, "left", active)
+                self.assertIn("ELBOW feedback reports MotorStatus.SENSOR_ERROR" if bad
+                              else "clear for the full wrist range", message)
+        motors[joint.WRIST_3].get_position.assert_not_awaited()
+
+    def test_wrist_step_checks_enabled_scene_through_the_stop(self):
+        guard = ReleasedWristClearance(self.backend.model, "left")
+        start = np.zeros(7)
+        upstream = np.zeros(6)
+        end = start.copy()
+        end[4] = .01
+        with self.assertRaisesRegex(ValueError, "Scene height"):
+            guard.verify([start, end], upstream, [0., .001], minimum_height=1.9)
+        with self.assertRaisesRegex(ValueError, "Measured table blocks"):
+            guard.verify([start, end], upstream, [0., .001],
+                         table=dict(near=-.5, far=2., right=-2., left=2., height=1.9))
+
     async def test_single_arm_mode_blocks_other_controls_and_retains_wheel_interlock(self):
         self.backend.released_arm = "right"
         self.interlock.enter()
@@ -65,19 +154,96 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("ready", self.c.state.phase, self.c.state.reason)
         route = np.asarray(self.c.state.plan["path"])
         np.testing.assert_array_equal(route[:, 7:], np.tile(self.backend.q[7:], (len(route), 1)))
+        initial = self.backend.q.copy()
+        planned = self.c.state.plan
+        reply = await self.send("start", plan_id=planned["id"])
+        self.assertTrue(reply["ok"], reply["error"])
+        for _ in range(int(planned["duration"] * 100) + 10):
+            await self.send("pulse")
+            await self.tick()
+            np.testing.assert_array_equal(self.backend.q[7:], initial[7:])
+        self.assertEqual("holding", self.c.state.phase, self.c.state.reason)
+        self.assertAlmostEqual(self.backend.q[4], initial[4] + .01)
         await self.c.release()
         self.assertTrue(self.interlock.locked)
+
+    def test_single_arm_requires_exclusive_sdk_channel(self):
+        from types import SimpleNamespace
+        for side, other in (("left", "right"), ("right", "left")):
+            channel = object()
+            robot = SimpleNamespace(**{side: channel, other: None})
+            self.assertIs(channel, HardwareArms.isolated_channel(robot, side))
+            setattr(robot, other, object())
+            with self.assertRaisesRegex(RuntimeError, "did not isolate"):
+                HardwareArms.isolated_channel(robot, side)
+            setattr(robot, side, None)
+            with self.assertRaisesRegex(RuntimeError, "did not isolate"):
+                HardwareArms.isolated_channel(robot, side)
+
+    async def test_single_arm_release_never_disables_an_unexpected_channel(self):
+        from types import ModuleType
+        for released in ("left", "right"):
+            backend = HardwareArms.__new__(HardwareArms)
+            backend.gate = asyncio.Lock()
+            backend.released_arm = None
+            backend.feedback_seen = {}
+            owner = AsyncMock()
+            module = ModuleType("almond_axol.robot")
+            module.Axol = lambda **channels: owner
+            with patch.dict(sys.modules, {"almond_axol.robot": module}):
+                with self.assertRaisesRegex(RuntimeError, "did not isolate"):
+                    await backend.release_torque(released)
+            owner.disable.assert_not_awaited()
+            owner.disconnect.assert_awaited_once()
+            self.assertFalse(backend.release_confirmed)
 
     async def test_single_arm_command_omits_released_side(self):
         for released in ("left", "right"):
             backend = HardwareArms.__new__(HardwareArms)
             backend.released_arm = released
+            backend.model = self.backend.model
+            backend.enabled = backend.release_confirmed = True
             backend.policy_enabled = False
             backend.robot = AsyncMock()
-            await backend.command(np.zeros(14))
+            setattr(backend.robot, released, None)
+            side = "right" if released == "left" else "left"
+            q = np.arange(14) / 100.
+            await backend.command(q)
             sent = backend.robot.motion_control.await_args.kwargs
             self.assertIsNone(sent[released])
-            self.assertEqual((8,), sent["right" if released == "left" else "left"].shape)
+            np.testing.assert_allclose(sent[side], np.r_[q[:7] if side == "left" else q[7:], 0.])
+            backend.robot.motion_control.reset_mock()
+            for wrong in (np.zeros(14), np.full(7, np.nan)):
+                with self.assertRaises(ValueError):
+                    await backend.command_selected_arm(side, wrong)
+            with self.assertRaises(RuntimeError):
+                await backend.command_selected_arm(released, np.zeros(7))
+            backend.robot.motion_control.assert_not_awaited()
+
+    async def test_single_arm_reports_healthy_snapshot_when_released_wrist_is_unresolved(self):
+        for released in ("left", "right"):
+            powered = "right" if released == "left" else "left"
+            backend = HardwareArms.__new__(HardwareArms)
+            backend.released_arm = released
+            backend.release_confirmed = True
+            backend.robot = AsyncMock()
+            active = AsyncMock()
+            active.get_positions.return_value = np.zeros(8)
+            setattr(backend.robot, powered, active)
+            setattr(backend.robot, released, None)
+            passive_robot = AsyncMock()
+            passive = AsyncMock()
+            passive.resolve_joint_offsets.side_effect = ValueError("WRIST_3 angle unresolved")
+            setattr(passive_robot, released, passive)
+            setattr(passive_robot, powered, None)
+            backend.pose_robot = lambda side: passive_robot
+
+            with self.assertRaisesRegex(RuntimeError, powered.capitalize() + " arm read-only snapshot"):
+                await backend.open()
+
+            active.get_positions.assert_awaited_once()
+            backend.robot.enable.assert_not_called()
+            backend.robot.motion_control.assert_not_called()
 
     async def test_single_arm_read_rejects_movement_or_loss_of_the_released_arm(self):
         backend = HardwareArms.__new__(HardwareArms)
@@ -326,7 +492,7 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
             if self.c.state.phase!='moving':break
         self.assertEqual('holding',self.c.state.phase)
         self.assertIn('right_wrist_3',self.c.state.reason)
-        self.assertIn('two degrees',self.c.state.reason)
+        self.assertIn('exceeds 2 degrees',self.c.state.reason)
         self.assertIsNone(self.c.state.plan)
         np.testing.assert_array_equal(self.backend.q,self.c.target)
         event=self.c.policy_delivery
@@ -495,6 +661,14 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure, self.c.state.fault)
         self.assertFalse(self.c.policy_initialized)
         self.assertIsNone(self.c.tasks.run)
+
+    async def test_removed_standalone_fold_is_not_an_operator_pose(self):
+        self.c.planning_session.request=AsyncMock()
+        reply=await self.send('task_operator_preview',request_id=str(uuid.uuid4()),destination='fold',
+                              table_mode='model_led',workspace=None)
+        self.assertFalse(reply['ok'])
+        self.assertIn('Unknown pose destination',reply['error'])
+        self.c.planning_session.request.assert_not_awaited()
 
     async def test_preview_does_not_enable_or_initialize_and_failure_is_reported(self):
         self.c.planning_session.request=AsyncMock(return_value=dict(ok=False,error='Fixture geometry rejection'))

@@ -160,15 +160,15 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 class SingleRoomBootstrapTests(unittest.TestCase):
     def test_all_participants_require_the_matching_single_room_contract(self):
         from livekit_bridge import validate_bootstrap
-        valid=dict(version=2,topology='single_room_separate_links_v1',room='axol-scoped',room_prefix='axol-scoped')
+        valid=dict(version=2,ice_udp_port=17882,topology='single_room_separate_links_v1',room='axol-scoped',room_prefix='axol-scoped')
         validate_bootstrap(valid)
-        for changes in (dict(version=1),dict(topology='multi_room'),dict(room='other'),dict(room=''),dict(room_prefix='other')):
+        for changes in (dict(ice_udp_port=None),dict(ice_udp_port=True),dict(ice_udp_port=65536),dict(version=1),dict(topology='multi_room'),dict(room='other'),dict(room=''),dict(room_prefix='other')):
             with self.subTest(changes=changes),self.assertRaises(ValueError):validate_bootstrap(dict(valid,**changes))
 
     def test_supervisor_binds_the_room_to_the_session_before_claiming_hardware(self):
         import io,session
         identity=uuid.uuid4().hex
-        valid=dict(version=2,topology='single_room_separate_links_v1',room='axol-'+identity,room_prefix='axol-'+identity,
+        valid=dict(version=2,ice_udp_port=17882,topology='single_room_separate_links_v1',room='axol-'+identity,room_prefix='axol-'+identity,
             session=identity,server='ws://100.64.0.1:7880',robot_tokens=dict(control='c',media='m',bulk='b'))
         def authorize(config,tail='AXOL_START\n'):
             target={}

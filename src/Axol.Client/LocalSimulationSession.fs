@@ -60,7 +60,13 @@ module private LocalSimulation =
 
 /// Owns only local simulator processes; it never opens SSH or imports the hardware SDK.
 type LocalSimulationSession
-    (?planningHost: AppPlanningHost, ?remoteTimeoutMilliseconds: int, ?endpointJointToleranceDegrees: float) =
+    (
+        ?planningHost: AppPlanningHost,
+        ?remoteTimeoutMilliseconds: int,
+        ?endpointJointToleranceDegrees: float,
+        ?tableReadyElbowRadPerSec: float,
+        ?liveTrackingTenths: int
+    ) =
     let endpointTolerance =
         EndpointJointTolerance.require (defaultArg endpointJointToleranceDegrees 0.60)
 
@@ -68,7 +74,13 @@ type LocalSimulationSession
         RemoteLinkTimeout.require (defaultArg remoteTimeoutMilliseconds 500)
 
     let planner =
-        lazy (planningHost |> Option.defaultWith (fun () -> new AppPlanningHost()))
+        lazy
+            (let host =
+                planningHost
+                |> Option.defaultWith (fun () -> new AppPlanningHost(useRustIk = (BackendSettings.load ()).UseRustIk))
+
+             host.ConfigureTableReadyElbowSpeed(defaultArg tableReadyElbowRadPerSec TableReadyElbowSpeed.defaults)
+             host)
 
     let ownsPlanner = planningHost.IsNone
     let children = ResizeArray<Process>()
@@ -101,6 +113,9 @@ type LocalSimulationSession
 
             info.Environment["AXOL_CONTROLLER_REMOTE_TIMEOUT_MS"] <-
                 string (RemoteLinkTimeout.milliseconds remoteTimeout)
+
+            info.Environment["AXOL_TRACKING_TENTHS"] <-
+                string (defaultArg liveTrackingTenths ConnectionSettings.defaults.LiveTrackingTenths)
 
             info.Environment["AXOL_CONTROLLER_ENDPOINT_JOINT_DEGREES"] <-
                 EndpointJointTolerance.format endpointTolerance

@@ -240,7 +240,7 @@ module PreparationPlanner =
                         |> List.take 7
                         |> List.mapi (fun index q -> if index = 3 && abs q < 0.001 then sign * 0.001 else q)
 
-                    match Solver.solveNear options 0.35 chain target seed with
+                    match NativeIk.solveNear options 0.35 chain target seed with
                     | Solved solution ->
                         current <-
                             if offset = 0 then
@@ -509,7 +509,7 @@ module PreparationPlanner =
                                 try
                                     let retime =
                                         if destination |> Option.exists DefaultPose.isTable then
-                                            BasicPlanner.tableReadyTrackingTiming
+                                            BasicPlanner.tableReadyTrackingTiming options.TableReadyElbowRadPerSec
                                         else
                                             BasicPlanner.timing
 
@@ -536,7 +536,8 @@ module PreparationPlanner =
                                         TableReadyLift.checkPath model trajectory.Positions liftEnd token
 
                                     let bounds =
-                                        MotionGeometry.checkPath
+                                        MotionGeometry.checkTimedPath
+                                            workers
                                             model
                                             trajectory.Positions
                                             (Some reference)
@@ -651,8 +652,25 @@ module PreparationPlanner =
                                 |> List.concat
                     }
 
-                // Reserve part of the full-path validation budget for retargeting.
-                let! _ = evaluateUpTo (if liftFirst then 4 else 8) selectedRoutes
+                // A clear-scene coordinated move lets the elbows travel alongside the shoulders.
+                let preferred, remaining =
+                    if
+                        sceneOverride
+                        && not liftFirst
+                        && destination = Some TableReadySplayed
+                        && table.IsNone
+                    then
+                        let directPoints = [ start; List.exactlyOne goals ]
+                        selectedRoutes |> List.partition (fun (points, _) -> points = directPoints)
+                    else
+                        [], selectedRoutes
+
+                let! directAccepted = evaluateUpTo 1 (List.truncate 1 preferred)
+
+                if not directAccepted then
+                    // Reserve part of the full-path validation budget for lift retargeting.
+                    let! _ = evaluateUpTo (if liftFirst then 4 else 8) remaining
+                    ()
 
                 if liftFirst && accepted.IsEmpty && fullyChecked < 8 then
                     emit "Checking retargeted elbow lifts" 0 1
@@ -876,8 +894,7 @@ module PreparationPlanner =
                             trajectory.Duration))
                 |> List.head
 
-            // An explicit scene override keeps compactness as a ranking preference,
-            // not an inferred endpoint-based obstruction. Publish finite actual bounds.
+            // An explicit scene override publishes the validated forward sweep in the preview.
             let limits =
                 if sceneOverride then
                     { limits with

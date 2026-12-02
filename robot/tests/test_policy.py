@@ -191,6 +191,7 @@ class PolicyControllerTests(unittest.IsolatedAsyncioTestCase):
 class PolicyHardwareBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_policy_handoff_connects_before_explicit_enable(self):
         backend=HardwareArms.__new__(HardwareArms)
+        backend.released_arm=None
         backend.gate=asyncio.Lock();backend.enabled=True;backend.feedback_seen={}
         backend.reset_config=types.SimpleNamespace(teleop_max_vel=.1,teleop_max_accel=.2)
         backend.model=types.SimpleNamespace(id="test-model")
@@ -222,6 +223,7 @@ class PolicyHardwareBoundaryTests(unittest.IsolatedAsyncioTestCase):
         backend.read.assert_not_awaited()
     async def test_native_grippers_map_to_both_sdk_channels(self):
         backend=HardwareArms.__new__(HardwareArms)
+        backend.released_arm=None
         backend.robot=types.SimpleNamespace(motion_control=AsyncMock())
         backend.policy_enabled=True;backend.gripper_target=np.array([.2,.7])
         q=np.arange(14)/10

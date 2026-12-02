@@ -20,6 +20,24 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual('Robot did not follow the target', progress_outcome([stalled]*3))
         self.assertIn('No feasible movement', progress_outcome([self.outcome([0.], [0.])]*3))
 
+    def test_progress_settings_apply_independently_and_keep_tracking(self):
+        from sequential_cycle import progress_guards
+        defaults = progress_guards(None)
+        for key, value in (('version', True), ('reversing', 0), ('extra', True)):
+            with self.assertRaises(ValueError):
+                progress_guards(dict(defaults, **{key: value}))
+        negligible = [self.outcome([0.], [0.])] * 3
+        reversing = [self.outcome([d], [d]) for d in (3., -6., 3.)]
+        stalled = [self.outcome([2.], [0.])] * 3
+        self.assertIsNone(progress_outcome(stalled, measured_response=False))
+        self.assertTrue(progress_outcome(reversing, measured_response=False))
+        self.assertIsNone(progress_outcome(negligible, negligible=False))
+        self.assertIsNone(progress_outcome(reversing, reversing=False))
+        self.assertTrue(progress_outcome(negligible, reversing=False))
+        self.assertTrue(progress_outcome(reversing, negligible=False))
+        self.assertEqual("Robot did not follow the target",
+                         progress_outcome(stalled, negligible=False, reversing=False))
+
     def test_jaw_and_orientation_only_progress_are_not_rejected(self):
         for slot in (3, 6, 10, 13):
             delta=np.zeros(14);delta[slot]=2.
@@ -501,7 +519,16 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.backend.q[6]+=math.radians(2.1)
         await self.c.read_state()
         await self.c.tick()
-        self.assertIn('tracking error exceeds two degrees',self.c.state.reason)
+        self.assertIn('tracking error exceeds 2 degrees',self.c.state.reason)
+        self.assertIsNone(self.c.tasks.run)
+
+    async def test_task_tracks_with_selected_limit(self):
+        await self.settling_cycle()
+        self.c.live_tracking_degrees = 2.5
+        self.backend.q[6] += math.radians(2.6)
+        await self.c.read_state()
+        await self.c.tick()
+        self.assertIn("tracking error exceeds 2.5 degrees", self.c.state.reason)
         self.assertIsNone(self.c.tasks.run)
 
     async def test_old_desktop_cannot_start_unbounded_settling(self):

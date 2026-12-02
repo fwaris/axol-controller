@@ -42,11 +42,15 @@ module internal SdkBodyCollision =
 
         min (sdf ((lo + hi) / 2.)) (min (sdf 0.) (sdf 1.)) - radius
 
-    let distance (capsule: Capsule) boxPose half =
+    let distance useRust (capsule: Capsule) boxPose half =
         let struct (a, b) = boxLocalAxis capsule boxPose
-        localDistance a b capsule.Radius half
 
-    let distanceIfNear (capsule: Capsule) boxPose half minimum =
+        (if useRust then
+             NativeCollision.box a b capsule.Radius half golden steps
+         else
+             localDistance a b capsule.Radius half)
+
+    let distanceIfNear useRust (capsule: Capsule) boxPose half minimum =
         let struct (a, b) = boxLocalAxis capsule boxPose
 
         if
@@ -58,7 +62,12 @@ module internal SdkBodyCollision =
         then
             ValueNone
         else
-            ValueSome(localDistance a b capsule.Radius half)
+            ValueSome(
+                (if useRust then
+                     NativeCollision.box a b capsule.Radius half golden steps
+                 else
+                     localDistance a b capsule.Radius half)
+            )
 
     let searchError (capsule: Capsule) =
         Geometry.norm (Geometry.subtract capsule.A capsule.B) * (golden ** float steps)

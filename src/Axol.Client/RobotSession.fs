@@ -298,7 +298,13 @@ module NativeJog =
 type SshRobotSession
     (settings: ConnectionSettings, secrets: LoginSecrets, progress: string -> unit, ?planningHost: AppPlanningHost) =
     let planner =
-        lazy (planningHost |> Option.defaultWith (fun () -> new AppPlanningHost()))
+        lazy
+            (let host =
+                planningHost
+                |> Option.defaultWith (fun () -> new AppPlanningHost(useRustIk = (BackendSettings.load ()).UseRustIk))
+
+             host.ConfigureTableReadyElbowSpeed(settings.TableReadyElbowRadPerSec)
+             host)
 
     let ownsPlanner = planningHost.IsNone
     let mutable planningClient: SshClient option = None
@@ -663,7 +669,16 @@ type SshRobotSession
 
                 if settings.Transport = LiveKit then
                     progress "Preparing local LiveKit rooms; movement stays disarmed…"
-                    let! value = Axol.LiveKit.LocalServer.prepare planner.Value.Port startupToken
+                    let profile = BackendSettings.load ()
+
+                    let options: Axol.LiveKit.LocalServer.Settings =
+                        { RuntimeDirectory = profile.LiveKitDirectory
+                          ServerVersion = profile.LiveKitVersion
+                          SignalPort = profile.LiveKitSignalPort
+                          MediaUdpPort = profile.LiveKitMediaUdpPort
+                          IceTcpPort = profile.LiveKitIceTcpPort }
+
+                    let! value = Axol.LiveKit.LocalServer.prepare options planner.Value.Port startupToken
                     realtime <- Some value
 
                     value.Session.Failed.Add(fun reason ->
@@ -785,7 +800,7 @@ type SshRobotSession
 
                 let remote =
                     ssh.CreateCommand(
-                        $"sudo -S -p '__AXOL_SUDO_PASSWORD__' -- python3 -u '{directory}/session.py' run --stdin-control --port {settings.RemotePort} --remote-timeout-ms {settings.RemoteTimeoutMilliseconds} --endpoint-joint-degrees {EndpointJointTolerance.format (EndpointJointTolerance.require settings.EndpointJointToleranceDegrees)}{flags}"
+                        $"sudo -S -p '__AXOL_SUDO_PASSWORD__' -- python3 -u '{directory}/session.py' run --stdin-control --port {settings.RemotePort} --remote-timeout-ms {settings.RemoteTimeoutMilliseconds} --tracking-tenths {settings.LiveTrackingTenths} --endpoint-joint-degrees {EndpointJointTolerance.format (EndpointJointTolerance.require settings.EndpointJointToleranceDegrees)}{flags}"
                     )
 
                 command <- Some remote

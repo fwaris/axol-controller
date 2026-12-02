@@ -20,6 +20,7 @@ import uuid
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
+from arm_authority import clock_lower_bound
 from arm_interlock import Interlock
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS
 from task_executor import TaskExecutor
@@ -107,6 +108,7 @@ class HardwareArms:
         self.passive_robot = None
         self.passive_origin = None
         self.release_confirmed = False
+        self.startup_inspection = None
 
     def pose_robot(self, side=None):
         from almond_axol.robot import Axol
@@ -115,6 +117,16 @@ class HardwareArms:
         return Axol(left_joints=ARM_JOINTS, right_joints=ARM_JOINTS,
                     max_vel=self.reset_config.teleop_max_vel,
                     max_accel=self.reset_config.teleop_max_accel, watchdog_ms=150.0, **channels)
+
+    @staticmethod
+    def isolated_channel(robot, side):
+        if side not in ("left", "right"):
+            raise ValueError("Unknown isolated arm")
+        other = "right" if side == "left" else "left"
+        arm = getattr(robot, side)
+        if arm is None or getattr(robot, other) is not None:
+            raise RuntimeError(f"SDK did not isolate the {side} arm; verify channel configuration")
+        return arm
 
     async def release_torque(self, side=None):
         from almond_axol.robot import Axol
@@ -137,8 +149,9 @@ class HardwareArms:
             maintenance = Axol(**channels)
             try:
                 await maintenance.connect()
-                if (side in (None, "left") and maintenance.left is None
-                        or side in (None, "right") and maintenance.right is None):
+                if side is not None:
+                    self.isolated_channel(maintenance, side)
+                elif maintenance.left is None or maintenance.right is None:
                     raise RuntimeError("The requested arm channels are required to release torque")
                 await maintenance.disable()
             finally:
@@ -151,32 +164,87 @@ class HardwareArms:
             self.policy_enabled = False
 
     async def open(self):
+        self.startup_inspection = None
         if self.released_arm is not None:
             if not self.release_confirmed:
                 raise RuntimeError("Torque release was not confirmed; retry recovery before using joint controls")
             self.passive_origin = None
+            await self.robot.connect()
+            active_side = "right" if self.released_arm == "left" else "left"
+            active = self.isolated_channel(self.robot, active_side)
+            await active.resolve_joint_offsets()
             self.passive_robot = self.pose_robot(self.released_arm)
             await self.passive_robot.connect()
-            passive = self.passive_robot.left if self.released_arm == "left" else self.passive_robot.right
-            if passive is None:
-                raise RuntimeError("Released arm telemetry is required for collision checks")
+            passive = self.isolated_channel(self.passive_robot, self.released_arm)
             try:
                 await passive.resolve_joint_offsets()
             except Exception as error:
+                try:
+                    sample = np.asarray((await active.get_positions())[:7], dtype=float)
+                    if sample.shape != (7,) or not np.isfinite(sample).all():
+                        raise ValueError("Invalid joint feedback")
+                    angles = ", ".join(f"{angle:+.1f}°" for angle in np.rad2deg(sample))
+                    diagnostic = f" {active_side.capitalize()} arm read-only snapshot: {angles}."
+                    if "Cannot tell which end stop WRIST_3 was zeroed at" in str(error):
+                        diagnostic += await self.released_wrist_diagnostics(passive, active_side, active)
+                except Exception:
+                    diagnostic = ""
                 raise RuntimeError(
-                    f"{self.released_arm.capitalize()} arm torque is off, but its joint angles are unavailable for collision checks: {error}"
+                    f"{self.released_arm.capitalize()} arm angle unresolved; movement is blocked until its clearance can be verified: {error}.{diagnostic}"
                 ) from error
-            await self.robot.connect()
-            active = self.robot.right if self.released_arm == "left" else self.robot.left
-            if active is None:
-                raise RuntimeError("The other arm is unavailable")
-            await active.resolve_joint_offsets()
             return
         await self.robot.connect()
         if self.robot.left is None or self.robot.right is None:
             raise RuntimeError("Both arm channels must be configured for this release")
         from wrist_reference import restore
-        self.wrist_reference = await restore(self.robot, self.model)
+        try:
+            self.wrist_reference = await restore(self.robot, self.model)
+        except ValueError as error:
+            if "Cannot tell which end stop WRIST_3 was zeroed at" not in str(error):
+                raise
+            # Both channels remain read-only. A default-session startup error
+            # should show the same occupancy evidence as an explicit release.
+            details = await self.released_wrist_diagnostics(self.robot.right, "left", self.robot.left)
+            raise ValueError(f"{str(error).rstrip('.')}. {details.strip()}") from error
+
+    async def released_wrist_diagnostics(self, passive, active_side, active):
+        # Diagnostic only. A clear stationary snapshot does not authorize hold,
+        # movement or a future route.
+        from importlib.metadata import version
+        from almond_axol.constants import ARM_JOINTS, Joint
+        from almond_axol.motor import MotorStatus
+        from preparation_geometry import ReleasedWristClearance
+        try:
+            if version("almond-axol") != "0.2.48":
+                return " Released-wrist geometry diagnostics require the qualified SDK version."
+            unknown = {Joint.WRIST_3}
+            await passive.resolve_joint_offsets(set(ARM_JOINTS) - unknown)
+            if passive._unresolved_offsets != unknown:
+                return " Unable to verify the other six released-arm joint references."
+            joints = (Joint.SHOULDER_1, Joint.SHOULDER_2, Joint.SHOULDER_3,
+                      Joint.ELBOW, Joint.WRIST_1, Joint.WRIST_2)
+            motors = [passive.motors[joint] for joint in joints]
+            async def sample_joint(joint, motor):
+                position = await motor.get_position()
+                status = await motor.get_error_code()
+                if status not in (MotorStatus.OK, MotorStatus.DISABLED):
+                    raise RuntimeError(f"{joint.name} feedback reports {status!s}")
+                return position
+
+            samples = await asyncio.wait_for(asyncio.gather(
+                active.get_positions(), *(sample_joint(joint, motor) for joint, motor in zip(joints, motors))),
+                timeout=.100)
+            active_pose, raw = np.asarray(samples[0][:7], dtype=float), samples[1:]
+            upstream = np.asarray(raw, dtype=float) + passive._joint_offsets[:6]
+            if (active_pose.shape != (7,) or upstream.shape != (6,)
+                    or not np.isfinite(active_pose).all() or not np.isfinite(upstream).all()):
+                raise ValueError("Invalid partial arm feedback")
+            self.startup_inspection = dict(version=1, active_side=active_side, active=active_pose.tolist(),
+                                           passive_proximal=upstream.tolist(), missing_joint="wrist_3")
+            ReleasedWristClearance(self.model, active_side).verify(active_pose[None, :], upstream, [0.])
+        except Exception as error:
+            return f" Stationary cross-arm diagnostic blocked: {error}."
+        return " Stationary cross-arm diagnostic clear for the full wrist range. Movement authorization is separate."
 
     async def enable(self):
         async with self.gate:
@@ -217,10 +285,15 @@ class HardwareArms:
 
     async def read(self):
         async with self.gate:
-            left, right = await self.robot.get_positions()
-            if self.released_arm is not None:
+            if self.released_arm is None:
+                left, right = await self.robot.get_positions()
+            else:
                 began = time.monotonic()
-                passive_left, passive_right = await self.passive_robot.get_positions()
+                try:
+                    (left, right), (passive_left, passive_right) = await asyncio.wait_for(
+                        asyncio.gather(self.robot.get_positions(), self.passive_robot.get_positions()), .100)
+                except asyncio.TimeoutError as error:
+                    raise RuntimeError("Fresh feedback from both isolated channels is required") from error
                 if self.released_arm == "left":
                     left, passive = passive_left, passive_left
                 else:
@@ -246,10 +319,28 @@ class HardwareArms:
                        for side in active_sides for slot in range(8 if self.policy_enabled else 7)) if self.enabled else 0.0)
             return q, age
 
+    async def command_selected_arm(self, side, joints):
+        if (self.released_arm != ("right" if side == "left" else "left")
+                or not self.release_confirmed or self.policy_enabled or not self.enabled):
+            raise RuntimeError("Single-arm hold and confirmed opposite torque release required")
+        self.isolated_channel(self.robot, side)
+        joints = np.asarray(joints, dtype=float)
+        if joints.shape != (7,) or not np.isfinite(joints).all():
+            raise ValueError("Seven finite active-arm targets required")
+        # This SDK owner was created with ARM_JOINTS only. Its unused jaw
+        # slot is required by the SDK motion_control packet format.
+        target = np.append(joints, 0.).astype(np.float32)
+        await self.robot.motion_control(left=target if side == "left" else None,
+                                        right=target if side == "right" else None)
+
     async def command(self, q):
-        # The inactive gripper slots are ignored by the restricted SDK instance.
-        left = None if self.released_arm == "left" else np.r_[q[:7], self.gripper_target[0] if self.policy_enabled else 0].astype(np.float32)
-        right = None if self.released_arm == "right" else np.r_[q[7:], self.gripper_target[1] if self.policy_enabled else 0].astype(np.float32)
+        if self.released_arm is not None:
+            self.model.validate_vector(np.asarray(q))
+            side = "right" if self.released_arm == "left" else "left"
+            await self.command_selected_arm(side, q[7:] if side == "right" else q[:7])
+            return
+        left = np.r_[q[:7], self.gripper_target[0] if self.policy_enabled else 0].astype(np.float32)
+        right = np.r_[q[7:], self.gripper_target[1] if self.policy_enabled else 0].astype(np.float32)
         await self.robot.motion_control(left=left, right=right)
 
     def commanded_target(self):
@@ -420,6 +511,11 @@ class ArmController:
         from arm_authority import RemoteAuthority
         self.remote_authority=RemoteAuthority(clock,remote_authority_required,remote_timeout_ms)
         self.state = State()
+        # Hardware receives its operating threshold from the managing desktop.
+        configured = os.environ.get("AXOL_TRACKING_TENTHS", "20" if backend.simulation else "")
+        if not configured.isascii() or not configured.isdigit() or not 10 <= int(configured) <= 30:
+            raise ValueError("App must supply a live tracking tolerance of 10 to 30 tenths of a degree")
+        self.live_tracking_degrees = int(configured) / 10
         self.arm_height_readout = (None, -math.inf, None)
         self.operation = None  # at most one enabling/planning resource
         self.navigation_pose = None
@@ -660,7 +756,7 @@ class ArmController:
                         plan_id=self.state.plan["id"], budget_ms=self.remote_authority.timeout_ms,
                         last_renewal_age_ms=(now-self.state.last_authority)*1000,
                         feedback_age_ms=(now-self.state.seen)*1000, loop_gap_ms=gap*1000,
-                        channel_connected=self.remote_authority.connected)
+                        channel_connected=self.remote_authority.connected, **self.remote_authority.last_received)
                 self.stop("Motion paused: " + paused)
             else:
                 plan = self.state.plan
@@ -703,18 +799,18 @@ class ArmController:
                                 target_deg=np.rad2deg(self.target).tolist(),
                                 sdk_target_deg=np.rad2deg(sdk_target).tolist() if sdk_target is not None else None,
                                 feedback_age_ms=(now-self.state.seen)*1000)
-                    if (plan.get("policy") or plan.get("preparation_profile") or plan.get("single_arm")) and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(2):
+                    if (plan.get("policy") or plan.get("preparation_profile") or plan.get("single_arm")) and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(self.live_tracking_degrees):
                         joint = int(np.argmax(np.abs(np.asarray(self.state.measured)-self.target)))
                         measured = math.degrees(self.state.measured[joint])
                         target = math.degrees(self.target[joint])
                         name = self.backend.model.names[joint]
                         self.tasks.diagnostic("joint_tracking_failure",plan_id=plan["id"],joint=name,joint_index=joint,
-                            measured_deg=measured,target_deg=target,error_deg=abs(measured-target),
+                            measured_deg=measured,target_deg=target,error_deg=abs(measured-target),tracking_limit_deg=self.live_tracking_degrees,
                             command_step_deg=math.degrees(float(np.max(np.abs(self.target-previous_target)))) if previous_target is not None else None,
                             path_index=index,elapsed_s=now-self.state.started,
                             feedback_age_ms=(now-self.state.seen)*1000,loop_gap_ms=gap*1000)
                         kind = "Single-arm" if plan.get("single_arm") else "Preparation" if plan.get("preparation_profile") else "Policy"
-                        self.stop(f"{kind} joint tracking error exceeds two degrees: {name} {abs(measured-target):.2f} deg "
+                        self.stop(f"{kind} joint tracking error exceeds {self.live_tracking_degrees:g} degrees: {name} {abs(measured-target):.2f} deg "
                                   f"(measured {measured:.2f}, target {target:.2f}; feedback {(now-self.state.seen)*1000:.1f} ms)")
                         return
                     if plan.get("policy"):
@@ -746,6 +842,7 @@ class ArmController:
                                              reason=f"Target reached; holding (max error {math.degrees(error):.2f}°)")
                         if plan.get('preparation_binding',{}).get('operator_token') is not None:
                             self.preparation.stage='idle'
+                            self.remote_authority.revoke()
                             self.operator.event('pose_complete',plan_id=plan['id'])
                         elif plan.get("preparation_profile"): self.preparation.completed(plan)
                     elif now-self.state.started > plan["duration"]+5:
@@ -898,7 +995,15 @@ class ArmController:
             if kind == "stop":
                 self.stop("Stopped; arm torque retained")
             elif kind == "status":
-                pass
+                # Status also retrieves task receipts. Preserve the former task-pulse
+                # checks while an accepted run is waiting in hold or planning.
+                if self.tasks.run is not None and self.remote_authority.required and self.state.phase != "moving":
+                    try:
+                        self.tasks.check_identity({"run_id":self.tasks.run["id"]})
+                        if self.remote_authority.expired(self.state.last_authority):
+                            raise ValueError(self.remote_authority.failure_reason())
+                    except ValueError as failure:
+                        self.stop(str(failure))
             elif message.get("epoch") != self.state.epoch or type(message.get("epoch")) is not int:
                 raise ValueError(f"Expired motion epoch (received {message.get('epoch')!r}, current {self.state.epoch}); {self.state.reason}. Review and start a new plan")
             elif isinstance(kind,str) and kind.startswith("task_operator_"):
@@ -1119,7 +1224,22 @@ class ArmController:
         if plan and plan.get("policy") and self.state.phase=="ready" and plan["id"]!=self.policy_sent_plan:
             self.policy_sent_plan=plan["id"]
             payload={"kind":"plan","plan":{k:v for k,v in plan.items() if k!="path"}}
+        renewed=False
+        if (error is None and kind in ('status','task_predict','task_observe')
+                and message.get('generation')==self.state.generation and type(message.get('epoch')) is int
+                and message['epoch']==self.state.epoch and self.remote_authority.required
+                and self.remote_authority.connected and self.remote_authority.lease is not None):
+            renewal=message.get('lease_renewal')
+            if isinstance(renewal,dict) and renewal.get('can_move') is True:
+                try:
+                    self.remote_authority.deadline(renewal)
+                    outcome=self.remote_authority.renew(renewal)
+                    renewed=outcome in ('renewed','superseded')
+                    if outcome=='renewed':self.state=replace(self.state,last_authority=self.clock())
+                except (ValueError,TypeError):
+                    pass
         return {"version": 1, "kind": "ack", "sequence": sequence, "ok": error is None,
+                "server_time":clock_lower_bound(self.clock),"renewed_control":renewed,
                 "error": error, "status": self.status(), "policy":payload}
 
     def check_policy_cameras(self,cameras,compare_sequence=True):
@@ -1275,7 +1395,9 @@ async def serve(backend, interlock, port, token, stopped):
             claimed = True
             await controller.claim()
             await socket.send(json.dumps({"version": 1, "kind": "hello", "sequence": 0, "ok": controller.state.fault is None,
-                                          "error": controller.state.fault, "status": controller.status(), "remote_authority":{"version":1,"budget_ms":controller.remote_authority.timeout_ms}}, allow_nan=False))
+                                          "error": controller.state.fault, "status": controller.status(),
+                                          "startup_inspection": getattr(backend, "startup_inspection", None) if controller.state.fault else None,
+                                          "remote_authority":{"version":1,"budget_ms":controller.remote_authority.timeout_ms}}, allow_nan=False))
             async for raw in socket:
                 if not isinstance(raw, str) or len(raw.encode('utf-8')) > 65536:
                     raise ValueError("Bounded text JSON required")

@@ -47,6 +47,8 @@ def authorize_stdin(stream, output, planning=None, livekit=None):
         import ipaddress
         endpoint=urlparse(data.get('server',''))
         address=ipaddress.ip_address(endpoint.hostname or '')
+        port=data.get('ice_udp_port')
+        if type(port) is not int or not 1 <= port <= 65535: raise ValueError('Invalid controller ICE port')
         if (data.get('version')!=2 or data.get('topology')!='single_room_separate_links_v1'
             or data.get('room')!='axol-'+data.get('session','') or data.get('room_prefix')!=data.get('room')
             or endpoint.scheme!='ws' or endpoint.username or endpoint.password
@@ -285,6 +287,8 @@ def stop_arm_group(arms, already_signalled=False):
 
 
 def run_session(args):
+    if type(args.tracking_tenths) is not int or not 10 <= args.tracking_tenths <= 30:
+        raise ValueError("App-supplied live tracking tolerance required before starting hardware")
     with ownership() as descriptor:
         if STATE.exists():
             raise RuntimeError("Interrupted session state exists. Inspect the robot and use -RestoreAfterCrash first.")
@@ -329,6 +333,7 @@ def run_session(args):
                 raise RuntimeError("A Rust controller remained after service stop")
             environment = dict(os.environ, ALMOND_HOME=report["almond_home"], AXOL_CONTROLLER_MANAGED_SESSION="1", AXOL_CONTROLLER_INTERLOCK=str(interlock),
                                AXOL_CONTROLLER_REMOTE_TIMEOUT_MS=str(getattr(args,'remote_timeout_ms',DEFAULT_TIMEOUT_MS)),
+                               AXOL_TRACKING_TENTHS=str(args.tracking_tenths),
                                AXOL_CONTROLLER_ENDPOINT_JOINT_DEGREES=str(getattr(args,'endpoint_joint_degrees',DEFAULT_JOINT_DEGREES)))
             if isinstance(getattr(args,'livekit',None),dict) and 'quic_session' in args.livekit:
                 import select
@@ -393,11 +398,20 @@ def run_session(args):
                                      env=environment, start_new_session=True, pass_fds=(descriptor,))
             if interrupted:
                 request_stop(child)
+            reported_media_failure = False
+            for_quic = isinstance(getattr(args, 'livekit', None), dict) and 'quic_session' in args.livekit
+            purposes = ('quic',) if for_quic else ('bulk', 'control', 'media')
             while child.poll() is None and not interrupted:
-                for purpose,bridge in zip(('bulk','control','media'),bridges):
-                    code=bridge.poll()
-                    if code is not None:
-                        raise RuntimeError(f'LiveKit {purpose} transport ended (exit {code}); reconnect explicitly')
+                for purpose, bridge in zip(purposes, bridges):
+                    code = bridge.poll()
+                    if code is None:
+                        continue
+                    if purpose == 'media':
+                        if not reported_media_failure:
+                            print(f'Camera transport ended (exit {code}); control session retained', file=sys.stderr, flush=True)
+                            reported_media_failure = True
+                    else:
+                        raise RuntimeError(f'{purpose} transport ended (exit {code}); reconnect explicitly')
                 time.sleep(.05)
             result = child.wait()
             if result and not interrupted:
@@ -434,6 +448,7 @@ def main():
     parser.add_argument("--almond-home")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--remote-timeout-ms",type=parse_timeout_ms,default=DEFAULT_TIMEOUT_MS)
+    parser.add_argument("--tracking-tenths", type=int, choices=range(10,31))
     parser.add_argument("--endpoint-joint-degrees",type=parse_joint_degrees,default=DEFAULT_JOINT_DEGREES)
     parser.add_argument("--stdin-control", action="store_true")
     args = parser.parse_args()

@@ -11,6 +11,89 @@ open System.Text.Json
 open System.Threading
 open Axol.Motion
 
+type TaskDeadline =
+    | TaskLimit
+    | ObservationRetry
+    | CompletionCheck
+    | VisualizationTimeout
+
+module TaskDeadlines =
+    let visualizationExpiry (request: VisualizationRequest) =
+        request.Started + 70L * Stopwatch.Frequency
+
+    // Priority order matters when the workstation wakes after several deadlines.
+    let pending (workspace: TaskWorkspace) =
+        match workspace.Status, workspace.Run with
+        | WorkspaceActive, Some run ->
+            [ if not run.Returning then
+                  for card in
+                      workspace.Cards
+                      |> List.tryFind (fun card -> card.Id = run.TaskId)
+                      |> Option.toList do
+                      yield run.Started + int64 card.LimitSeconds * Stopwatch.Frequency, TaskLimit
+
+              if run.Verification <> WaitingForCompletionHold then
+                  match run.Pipeline with
+                  | RetryTaskObservationAt(at, _) -> yield at, ObservationRetry
+                  | RetryPredictionAt at when run.Stitching -> yield at, ObservationRetry
+                  | _ -> ()
+
+              if
+                  not run.Returning
+                  && run.Accepted
+                  && run.Verification = NotChecking
+                  && TaskWorkspace.requiresVerifier run.Mode run.CompletionMode
+              then
+                  yield run.NextCheck, CompletionCheck ]
+        | _ -> []
+
+/// One outstanding notification per deadline, even when its consumer stalls.
+type TaskDeadlineTimer(wake: Guid -> TaskDeadline -> int64 -> unit) =
+    let mutable scheduled: ((Guid * int64 * TaskDeadline) * Timer) option = None
+
+    member _.Update(workspace: TaskWorkspace) =
+        let next =
+            match workspace.Status, workspace.Run with
+            | WorkspaceActive, Some run ->
+                TaskDeadlines.pending workspace
+                |> List.sortBy fst
+                |> List.tryHead
+                |> Option.map (fun (at, kind) -> run.Id, at, kind)
+            | _ ->
+                TaskWorkspace.visualizationRequest workspace.Visualization
+                |> Option.map (fun request ->
+                    request.Id, TaskDeadlines.visualizationExpiry request, VisualizationTimeout)
+
+        if next <> (scheduled |> Option.map fst) then
+            scheduled |> Option.iter (fun (_, timer) -> timer.Dispose())
+
+            scheduled <-
+                next
+                |> Option.map (fun (id, at, kind) ->
+                    let delay =
+                        max 0. (Math.Ceiling(Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), at).TotalMilliseconds))
+
+                    (id, at, kind),
+                    new Timer(
+                        (fun _ -> wake id kind at),
+                        null,
+                        TimeSpan.FromMilliseconds delay,
+                        Timeout.InfiniteTimeSpan
+                    ))
+
+    // Called by the same owner as Update. Re-evaluate the absolute deadline if a platform timer woke early.
+    member _.Consumed(id) =
+        match scheduled with
+        | Some((current, _, _), timer) when current = id ->
+            timer.Dispose()
+            scheduled <- None
+        | _ -> ()
+
+    interface IDisposable with
+        member _.Dispose() =
+            scheduled |> Option.iter (fun (_, timer) -> timer.Dispose())
+            scheduled <- None
+
 module TaskVision =
     let private localEndpoint endpoint =
         let uri = Uri(endpoint: string)
@@ -235,7 +318,7 @@ module TaskPlanningBudget =
 type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
     let gate = obj ()
     let mutable current: (Guid * CancellationTokenSource) option = None
-    let mutable taskModel: MotionModel option = None
+    let mutable taskModel: (MotionModel * JsonElement) option = None
     let mutable offeredContext: (Guid * Guid * JsonElement) option = None
 
     let currentToken run =
@@ -281,6 +364,12 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                 source.Dispose())
 
             current <- None)
+
+    member _.ExpireVisualization(request: Guid) =
+        lock gate (fun () ->
+            match current with
+            | Some(id, source) when id = request -> source.Cancel()
+            | _ -> ())
 
     member _.Capture(run, access, simulation) = capture access simulation (token run)
 
@@ -395,7 +484,7 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                        cartesian = cartesian
                                        latency_budget = latency
                                        inference_seconds = inferenceSeconds
-                                       profile_id = cached |> Option.map _.ProfileId |}
+                                       profile_id = cached |> Option.map (fst >> _.ProfileId) |}
 
                             let! response =
                                 task {
@@ -431,9 +520,9 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                             planningBudget.CancelAfter(TimeSpan.FromSeconds planningSeconds)
                             let fingerprint = MotionJson.text (root.GetProperty "profile_id")
 
-                            let model =
+                            let model, profileEvidence =
                                 match cached with
-                                | Some model when model.ProfileId = fingerprint -> model
+                                | Some(model, evidence) when model.ProfileId = fingerprint -> model, evidence
                                 | _ ->
                                     let profile = root.GetProperty "profile"
 
@@ -447,9 +536,18 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                             "desktop-task-models"
                                         )
 
-                                    let model = MotionModel.load cacheRoot profile
-                                    lock gate (fun () -> taskModel <- Some model)
-                                    model
+                                    let model =
+                                        MotionModel.loadWithIk (BackendSettings.load ()).UseRustIk cacheRoot profile
+
+                                    // Preserve only the validated scene, independent of the session envelope.
+                                    let evidence =
+                                        JsonSerializer.SerializeToElement
+                                            {| version = 1
+                                               profile_id = model.ProfileId
+                                               definition = MotionJson.text (profile.GetProperty "definition") |}
+
+                                    lock gate (fun () -> taskModel <- Some(model, evidence))
+                                    model, evidence
 
                             if model.ProfileId <> fingerprint || model.Simulation <> simulation then
                                 invalidOp "Desktop task profile or mode changed"
@@ -480,6 +578,7 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                             do!
                                 System.Threading.Tasks.Task.Run(fun () ->
                                     use recorded = JsonDocument.Parse request
+                                    CycleRecording.json observation "planning-profile.json" profileEvidence
                                     CycleRecording.json observation "planning-request.json" recorded.RootElement)
 
                             let context = JsonSerializer.SerializeToElement {| |}

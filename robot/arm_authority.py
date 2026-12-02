@@ -30,6 +30,7 @@ class RemoteAuthority:
         self.connected=False
         self.revoked=()
         self.loss_reason=None
+        self.last_received={}
 
     def remember_revocation(self,identity):
         if identity not in self.revoked:self.revoked=(*self.revoked,identity)[-128:]
@@ -70,6 +71,7 @@ class RemoteAuthority:
         if type(age) not in (int,float) or not math.isfinite(age) or not 0<=age<=UI_SNAPSHOT_MS or message.get('can_move') is not True:
             raise ValueError('Fresh focused UI snapshot required for remote authority')
         self.lease=Lease(identifier,epoch,self.deadline(message))
+        self.last_received={}
         self.loss_reason=None
 
     def expired(self,last_authority):
@@ -134,6 +136,12 @@ async def serve_authority(socket,controller,token,is_owner,report=None):
             outcome='clock'
             if message.get('authority_id') is not None:
                 outcome=controller.remote_authority.renew(message)
+                if outcome not in ('stale','inactive'):
+                    trace=dict(sequence=sequence,outcome=outcome,receive_gap_ms=receive_gap_ms)
+                    for key,source in [('ui_age_ms','age_ms'),('sender_gap_ms','sender_gap_ms')]:
+                        number=message.get(source)
+                        if type(number) in (int,float) and math.isfinite(number):trace[key]=number
+                    controller.remote_authority.last_received=trace
                 if outcome in ('expired','revoked','expired_packet'):
                     if report is not None:report('authority_packet',outcome=outcome,ui_age_ms=message.get('age_ms'),sequence=sequence,
                         receive_gap_ms=receive_gap_ms,

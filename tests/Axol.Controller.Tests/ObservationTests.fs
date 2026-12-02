@@ -92,7 +92,7 @@ module ObservationTests =
         Assert.Equal(0.4, hidden.Workspace.PreviewPosition)
 
         let elapsed, effects =
-            TaskState.update (TaskClock(Stopwatch.GetTimestamp() + 20L * Stopwatch.Frequency)) hidden
+            TaskState.update (WorkspaceDisplayClock(Stopwatch.GetTimestamp() + 20L * Stopwatch.Frequency)) hidden
 
         Assert.False elapsed.Workspace.PreviewCompleted
         Assert.Equal(0.4, elapsed.Workspace.PreviewPosition)

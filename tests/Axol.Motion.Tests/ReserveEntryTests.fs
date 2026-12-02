@@ -389,3 +389,95 @@ module LargerCycleTests =
             )
 
         Assert.All(rows |> List.skip boundary, fun row -> Assert.Equal<float list>(List.last rows, row))
+
+    [<Theory>]
+    [<InlineData("short-cycle-progress-request.json", true)>]
+    [<InlineData("reserve-entry-task-request.json", true)>]
+    [<InlineData("coordinated-retarget-request.json", false)>]
+    let ``Production Cartesian replay matches across numeric implementations`` file accepted =
+        let load file =
+            File.ReadAllText(Path.Combine(AppContext.BaseDirectory, file))
+
+        use profile =
+            System.Text.Json.JsonDocument.Parse(load "sdk-0237-motion-profile.json")
+
+        let request = JsonNode.Parse(load file) |> nonNull |> _.ToJsonString()
+
+        let run native =
+            let model = MotionModel.loadWithIk native Fixture.cache profile.RootElement
+
+            let result =
+                try
+                    MotionPlanning.plan
+                        MotionPlanning.defaults
+                        model
+                        request
+                        (Fixture.element {| |})
+                        ignore
+                        CancellationToken.None
+                    |> Async.RunSynchronously
+                    |> Ok
+                with e ->
+                    Error(MotionGeometry.errorText e)
+
+            model, result
+
+        let rows (key: string) (value: System.Text.Json.JsonElement) =
+            value.GetProperty(key).EnumerateArray()
+            |> Seq.map (MotionJson.numbers 16)
+            |> Seq.toList
+
+        match run false, run true with
+        | (reference, Ok a), (native, Ok b) ->
+            Assert.True accepted
+
+            for key in [ "path16"; "velocity16"; "acceleration16" ] do
+                let before, after = rows key a, rows key b
+                Assert.Equal(before.Length, after.Length)
+                List.iter2 (List.iter2 (fun x y -> Assert.InRange(abs (x - y), 0., 1e-7))) before after
+
+            let clearance model q =
+                let frames = MotionModel.frames model (TaskPlanner.arms q)
+
+                MotionModel.collisionMeasurements model frames
+                |> List.map (fun struct (_, _, d, floor) -> d - floor)
+                |> List.min
+
+            List.iter2
+                (fun x y -> Assert.InRange(abs (clearance reference x - clearance native y), 0., 1e-8))
+                (rows "path16" a)
+                (rows "path16" b)
+        | (_, Error a), (_, Error b) ->
+            Assert.False accepted
+            Assert.Contains("clearance", a)
+            Assert.Equal(a, b)
+        | _ -> failwith "Numeric implementations disagreed on acceptance"
+
+    [<Fact>]
+    let ``Rust-assisted plan refuses a blocked interval with clear endpoint samples`` () =
+        let model = RaisedReadyTests.calibrated ()
+        let first = model.TrainingReady
+        let second = first |> List.mapi (fun i q -> if i = 0 then q + 0.01 else q)
+        let mutable calls = 0
+
+        let checker =
+            { model.Collision with
+                Configuration =
+                    fun _ ->
+                        Ok
+                            { MinimumClearance = 1e-7
+                              Closest = None }
+                Edge =
+                    fun a b _ ->
+                        Assert.NotEqual(a[model.NativeJoints.Head], b[model.NativeJoints.Head])
+                        calls <- calls + 1
+                        Ok(FsMotion.BlockedEdge None) }
+
+        let result =
+            MotionGeometry.certifyCollisionPath
+                { model with Collision = checker }
+                [ first; second ]
+                CancellationToken.None
+
+        Assert.Equal(1, calls)
+        Assert.Equal(1, result |> Option.get |> fst)

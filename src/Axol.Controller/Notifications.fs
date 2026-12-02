@@ -28,6 +28,7 @@ module ControllerNotifications =
           model.Error
           |> Option.map (fun message ->
               match model.Arms with
+              | ArmsInspected(reason, _)
               | ArmsOffline reason when reason = message -> content "Arm connection lost" message (Some SetupPage)
               | _ ->
                   let item = content "Action needs attention" message (Some model.Workspace.Page)

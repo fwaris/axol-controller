@@ -16,7 +16,7 @@ from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace, TASK_E
 from task_trajectory import sample, braking_samples, STOP_TIME
 from tip_height import height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
 from pose_history import at_exposure, PoseHistoryUnavailable
-from sequential_cycle import (STRATEGY, strategy, describe, progress_outcome,
+from sequential_cycle import (STRATEGY, strategy, describe, progress_outcome, progress_guards,
                               endpoint_hold, endpoint_response, endpoint_failure_summary, BUDGET_VERSION, MAX_SECONDS, MAX_TRAVEL, ENDPOINT_HOLD_VERSION, SETTLED_SECONDS, SETTLED_POSITION_MM, EndpointSettling, advance_settling)
 
 def desktop_upload_budget(age):
@@ -165,7 +165,7 @@ class TaskExecutor:
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,sequential_cycle_version=BUDGET_VERSION,sequential_max_seconds=MAX_SECONDS,sequential_max_travel_m=MAX_TRAVEL,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,endpoint_position_tolerance_mm=SETTLED_POSITION_MM,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,progress_guards_version=2,sequential_cycle_version=BUDGET_VERSION,sequential_max_seconds=MAX_SECONDS,sequential_max_travel_m=MAX_TRAVEL,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,endpoint_position_tolerance_mm=SETTLED_POSITION_MM,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -175,6 +175,7 @@ class TaskExecutor:
             if c.state.phase not in ("holding","ready"):
                 raise ValueError("Freeze and wait for holding before starting a task")
             intent=message.get('execution_intent') or None
+            guards=progress_guards(message.get("progress_guards"))
             sequential=strategy(message)
             if sequential and (message.get('desktop_plan_version')!=1 or intent not in ('one_chunk','continuous')):
                 raise ValueError('Sequential cycles require explicit desktop execution intent')
@@ -236,7 +237,7 @@ class TaskExecutor:
                 c.operator.token=message['operator_token'];c.operator.mode='arms'
             c.remote_authority.begin(message)
             c.state=replace(c.state,last_authority=now)
-            self.run=dict(id=run_id,deadline=now+limit,observation_after=now,observation_retry_version=observation_retry,mode=mode,table_mode=table_mode,workspace=table,execution_intent=intent,operator_token=message.get("operator_token"),
+            self.run=dict(progress_guards=guards,id=run_id,deadline=now+limit,observation_after=now,observation_retry_version=observation_retry,mode=mode,table_mode=table_mode,workspace=table,execution_intent=intent,operator_token=message.get("operator_token"),
                           task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True,
                           execution_strategy=STRATEGY if sequential else None,continuity_version=continuity,desktop_plan_version=desktop,cartesian_execution_version=cartesian,
                           cartesian_continuity_version=message.get('cartesian_continuity_version'))
@@ -248,7 +249,7 @@ class TaskExecutor:
                 c.state=replace(c.state,phase="planning",reason="Planning return to saved start")
                 c.operation=asyncio.create_task(self.plan(action))
                 self.event("begun")
-            else: self.event("begun")
+            else: self.event("begun",progress_guards=guards)
             return
         self.check_identity(message)
         if kind=="task_observe":
@@ -965,7 +966,7 @@ class TaskExecutor:
                 if self.sequential() and c.state.epoch==epoch and c.state.phase!='moving':
                     self.cycle_rejections+=1
                     self.event('cycle_receipt',stage='rejected',code='validation_rejected',reason=str(error))
-                    if self.cycle_rejections>=3:
+                    if self.cycle_rejections>=3 and self.run["progress_guards"]["rejections"]:
                         self.pause('No feasible movement: three rejected cycles. '+str(error),failed=True)
                     else:
                         c.state=replace(c.state,phase='holding',plan=None,reason='Holding after rejected cycle')
@@ -1023,7 +1024,9 @@ class TaskExecutor:
         outcome=dict(commanded=commanded,
                      achieved=describe(c.backend.model,cycle['before'],measured))
         self.cycle_history=(self.cycle_history+[outcome])[-3:]
-        reason=progress_outcome(self.cycle_history)
+        guards=self.run["progress_guards"]
+        reason=progress_outcome(self.cycle_history, negligible=guards["negligible"], reversing=guards["reversing"],
+                                measured_response=guards.get("measured_response", True))
         self.event('cycle_receipt',stage='completed',plan_id=cycle['plan_id'],state=measured,
                    seconds=now-cycle['started'],outcome=outcome,endpoint_error=response,
                    settled_seconds=cycle.get('endpoint_error',{}).get('stable_seconds',cycle['stopped']-cycle['settled_since']),
@@ -1122,7 +1125,7 @@ class TaskExecutor:
         q,velocity,_=sample(plan,elapsed)
         arm_target=q[ARM_SLOTS]
         errors=np.abs(np.asarray(c.state.measured)-arm_target)
-        if errors.max()>math.radians(2):
+        if errors.max()>math.radians(c.live_tracking_degrees):
             joint=int(np.argmax(errors))
             name=c.backend.model.names[joint]
             measured=math.degrees(c.state.measured[joint])
@@ -1131,12 +1134,12 @@ class TaskExecutor:
             feedback_age=(now-c.state.seen)*1000
             sdk_target=getattr(c.backend,'commanded_target',lambda:None)()
             self.diagnostic('joint_tracking_failure',plan_id=plan['id'],joint=name,joint_index=joint,
-                measured_deg=measured,target_deg=target,error_deg=error,
+                measured_deg=measured,target_deg=target,error_deg=error,tracking_limit_deg=c.live_tracking_degrees,
                 previous_target_deg=math.degrees(c.target[joint]) if c.target is not None else None,
                 sdk_target_deg=math.degrees(sdk_target[joint]) if sdk_target is not None else None,
                 target_velocity_deg_s=math.degrees(velocity[ARM_SLOTS[joint]]),
                 elapsed_s=elapsed,feedback_age_ms=feedback_age)
-            c.stop(f"Task joint tracking error exceeds two degrees: {name} {error:.2f} deg "
+            c.stop(f"Task joint tracking error exceeds {c.live_tracking_degrees:g} degrees: {name} {error:.2f} deg "
                    f"(measured {measured:.2f}, target {target:.2f}; feedback {feedback_age:.1f} ms)")
             return
         if np.max(np.abs(c.backend.grippers-q[GRIP_SLOTS]))>.03:

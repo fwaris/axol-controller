@@ -570,11 +570,69 @@ module OperatorPosePreviewTests =
         Assert.True(next.Operator.Request.IsNone)
         Assert.True(next.Operator.Intent.IsNone)
         Assert.Equal((if execute then "Moving…" else "Preview ready"), next.Operator.Notice)
+
+        let feedback =
+            { model.Arms.Telemetry.Value with
+                Phase = MovingArms
+                Enabled = true
+                ModeActive = true }
+
+        if execute then
+            Assert.Equal(
+                Some(Choice1Of2(feedback.Generation, token)),
+                OperatorControls.backgroundDefaultPose next.Operator next.Workspace (ArmsConnected feedback)
+            )
+
         Assert.Equal(Some plan, next.Workspace.Preparation.Plan)
 
         match next.Workspace.Visualization with
         | VisualizationReady preview -> Assert.Equal(plan.ModelId, preview.ModelId)
         | _ -> failwith "Expected decoded display geometry"
+
+    [<Fact>]
+    let ``a commanded pose keeps one background identity from parking through movement`` () =
+        let model, _ = PreparationFixtures.review ()
+        let arm = model.Arms.Telemetry.Value
+        let token = Guid.NewGuid()
+
+        let op =
+            { model.Operator with
+                Token = Some token
+                Intent = Some(MoveOperatorPose Axol.Motion.TableReadySplayed) }
+
+        let identity state phase =
+            OperatorControls.backgroundDefaultPose state model.Workspace (ArmsConnected { arm with Phase = phase })
+
+        let expected = Some(Choice1Of2(arm.Generation, token))
+
+        for stage, phase in
+            [ OperatorParking ArmsMode, HoldingArms
+              OperatorPreparing ArmsMode, HoldingArms
+              OperatorReady ArmsMode, PlanningArms
+              OperatorReady ArmsMode, MovingArms ] do
+            Assert.Equal(expected, identity { op with Stage = stage } phase)
+
+        let pending =
+            { op with
+                Stage = OperatorReady ArmsMode }
+
+        Assert.NotEqual(
+            expected,
+            identity
+                { pending with
+                    Token = Some(Guid.NewGuid()) }
+                PlanningArms
+        )
+
+        Assert.True(
+            (identity
+                { pending with
+                    Intent = Some(PreviewOperatorPose Axol.Motion.TableReadySplayed) }
+                PlanningArms)
+                .IsNone
+        )
+
+        Assert.True((identity { pending with Intent = None } HoldingArms).IsNone)
 
     [<Fact>]
     let ``background pose identity requires an executing matching default trajectory`` () =

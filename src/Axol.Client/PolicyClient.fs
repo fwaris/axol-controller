@@ -229,7 +229,8 @@ module PolicyClient =
         task {
             try
                 use budget = CancellationTokenSource.CreateLinkedTokenSource cancellationToken
-                budget.CancelAfter(TimeSpan.FromSeconds 55.)
+                let settings = BackendSettings.load ()
+                budget.CancelAfter(settings.InferenceTimeoutMs)
                 use observed = JsonDocument.Parse(observation: string)
                 use captured = JsonDocument.Parse(cameras: string)
 
@@ -277,7 +278,15 @@ module PolicyClient =
 
                 if preview then
                     let! result =
-                        PolicyVllm.predictPreview http endpoint observed.RootElement state prepared budget.Token
+                        PolicyVllm.predictDesktop
+                            settings
+                            false
+                            http
+                            endpoint
+                            observed.RootElement
+                            state
+                            prepared
+                            budget.Token
 
                     match result.Cartesian with
                     | Some binding -> do! Task.Run(fun () -> PredictionDiagnostics.recordCartesian state binding)
@@ -285,7 +294,17 @@ module PolicyClient =
 
                     return Ok result
                 else
-                    let! result = PolicyVllm.predictTask http endpoint observed.RootElement state prepared budget.Token
+                    let! result =
+                        PolicyVllm.predictDesktop
+                            settings
+                            true
+                            http
+                            endpoint
+                            observed.RootElement
+                            state
+                            prepared
+                            budget.Token
+
                     let cycle = observed.RootElement.GetProperty("id").GetGuid()
 
                     do!

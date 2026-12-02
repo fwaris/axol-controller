@@ -69,10 +69,10 @@ module QuicCamera =
             |> Option.ofObj
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
-        let useDefaultPath = custom.IsNone
+        let appPath = Path.Combine(root, "camera.json")
+        let useDefaultPath = File.Exists(appPath) || custom.IsNone
 
-        let path =
-            custom |> Option.defaultWith (fun () -> Path.Combine(root, "camera.json"))
+        let path = if useDefaultPath then appPath else Option.get custom
 
         try
             File.ReadAllText(path) |> parse
@@ -80,6 +80,28 @@ module QuicCamera =
         | :? FileNotFoundException
         | :? DirectoryNotFoundException when useDefaultPath -> defaults
         | error -> raise (InvalidDataException($"Invalid QUIC camera settings in {path}: {error.Message}", error))
+
+    let save root settings =
+        let json =
+            JsonSerializer.Serialize
+                {| admissionMs = settings.AdmissionMs
+                   retentionMs = settings.RetentionMs
+                   partialTimeoutMs = settings.PartialTimeoutMs
+                   keepAliveMs = settings.KeepAliveMs
+                   staleAfterMs = settings.StaleAfterMs
+                   reconnectAfterMs = settings.ReconnectAfterMs |}
+
+        parse json |> ignore
+        Directory.CreateDirectory root |> ignore
+        let path = Path.Combine(root, "camera.json")
+        let temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp"
+
+        try
+            File.WriteAllText(temporary, json)
+            File.Move(temporary, path, true)
+        finally
+            if File.Exists temporary then
+                File.Delete temporary
 
     let channelJson settings =
         JsonSerializer.Serialize

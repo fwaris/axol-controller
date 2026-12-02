@@ -12,6 +12,8 @@ type ArmReply =
       Error: string option
       Status: ArmTelemetry
       Policy: string option
+      ControlClock: float option
+      RenewedControl: bool
       RemoteAuthorityVersion: int option }
 
 module ArmProtocol =
@@ -115,6 +117,45 @@ module ArmProtocol =
           TipStart = points (value.GetProperty "tip_start")
           TipTarget = points (value.GetProperty "tip_target") }
 
+    let tryStartupInspection (bytes: byte array) =
+        try
+            use document = JsonDocument.Parse(ReadOnlyMemory bytes)
+            let root = document.RootElement
+            let sample = root.GetProperty "startup_inspection"
+
+            let angles name count =
+                let values =
+                    (sample.GetProperty(name: string)).EnumerateArray()
+                    |> Seq.map number
+                    |> Seq.toList
+
+                if values.Length <> count || values |> List.exists (fun q -> abs q > 2. * Math.PI) then
+                    invalidOp "Invalid startup snapshot"
+
+                values
+
+            if
+                root.GetProperty("version").GetInt32() = 1
+                && text "kind" root = "hello"
+                && not (root.GetProperty("ok").GetBoolean())
+                && sample.GetProperty("version").GetInt32() = 1
+                && text "missing_joint" sample = "wrist_3"
+            then
+                let side =
+                    match text "active_side" sample with
+                    | "left" -> LeftArm
+                    | "right" -> RightArm
+                    | _ -> invalidOp "Invalid arm side"
+
+                Some
+                    { ActiveSide = side
+                      Active = angles "active" 7
+                      PassiveProximal = angles "passive_proximal" 6 }
+            else
+                None
+        with _ ->
+            None
+
     let decode (bytes: byte array) =
         try
             use document = JsonDocument.Parse(ReadOnlyMemory bytes)
@@ -192,6 +233,17 @@ module ArmProtocol =
                     match root.TryGetProperty "policy" with
                     | true, item when item.ValueKind = JsonValueKind.Object -> Some(item.GetRawText())
                     | _ -> None
+                  ControlClock =
+                    match root.TryGetProperty "server_time" with
+                    | true, value when value.ValueKind = JsonValueKind.Number ->
+                        match value.TryGetDouble() with
+                        | true, v when Double.IsFinite v && v >= 0. -> Some v
+                        | _ -> None
+                    | _ -> None
+                  RenewedControl =
+                    match root.TryGetProperty "renewed_control" with
+                    | true, value -> value.ValueKind = JsonValueKind.True
+                    | _ -> false
                   RemoteAuthorityVersion =
                     match root.TryGetProperty "remote_authority" with
                     | true, value when
@@ -222,7 +274,14 @@ module ArmProtocol =
         | ArmConnectionRefused reason -> Error("Arm connection refused: " + reason)
         | error -> Error("Invalid arm reply: " + error.Message)
 
-    let private encodeCore (remote: ArmRemoteGrant option) (status: ArmTelemetry) (sequence: int64) authority command =
+    let private encodeCore
+        (renewal: (ArmRemoteGrant * float) option)
+        (remote: ArmRemoteGrant option)
+        (status: ArmTelemetry)
+        (sequence: int64)
+        authority
+        command
+        =
         use stream = new MemoryStream()
         use writer = new Utf8JsonWriter(stream)
         writer.WriteStartObject()
@@ -282,6 +341,7 @@ module ArmProtocol =
                           "can_move"
                           "age_ms"
                           "authority_id"
+                          "lease_renewal"
                           "authority_epoch"
                           "authority_deadline" ]
                     |> Set.contains property.Name
@@ -388,7 +448,6 @@ module ArmProtocol =
 
             match action with
             | HoldCurrent -> writer.WriteString("kind", "hold")
-            | ReturnToSdkRest -> writer.WriteString("kind", "rest")
             | AdjustJoint(side, joint, delta) ->
                 writer.WriteString("kind", "joint")
                 writer.WriteString("side", if side = LeftArm then "left" else "right")
@@ -418,12 +477,27 @@ module ArmProtocol =
             writer.WriteEndObject()
         | _ -> ()
 
+        match renewal with
+        | Some(value, age) ->
+            writer.WritePropertyName "lease_renewal"
+            writer.WriteStartObject()
+            writer.WriteString("authority_id", value.Id)
+            writer.WriteNumber("authority_epoch", value.Epoch)
+            writer.WriteNumber("authority_deadline", value.Deadline)
+            writer.WriteNumber("age_ms", age)
+            writer.WriteBoolean("can_move", true)
+            writer.WriteEndObject()
+        | None -> ()
+
         writer.WriteEndObject()
         writer.Flush()
         stream.ToArray()
 
     let encode status sequence authority command =
-        encodeCore None status sequence authority command
+        encodeCore None None status sequence authority command
 
     let encodeRemote grant status sequence authority command =
-        encodeCore (Some grant) status sequence authority command
+        encodeCore None (Some grant) status sequence authority command
+
+    let encodeRenewal grant age status sequence authority command =
+        encodeCore (Some(grant, age)) None status sequence authority command

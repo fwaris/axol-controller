@@ -132,15 +132,16 @@ module MotionGeometry =
 
         lo, hi
 
-    let boundsFromFrames (model: MotionModel) (frames: Map<string, Pose>) : SweepBounds =
-        let lo, hi = boxesFromFrames model frames |> List.collect snd |> extrema
-
+    let private sweepBounds (lo: Vec3, hi: Vec3) : SweepBounds =
         { Forward = hi.X
           Rear = -lo.X
           Left = hi.Y
           Right = -lo.Y
           Width = hi.Y - lo.Y
           MinimumZ = lo.Z }
+
+    let boundsFromFrames (model: MotionModel) (frames: Map<string, Pose>) : SweepBounds =
+        boxesFromFrames model frames |> List.collect snd |> extrema |> sweepBounds
 
     let bounds (model: MotionModel) (q: float list) =
         MotionModel.frames model q |> boundsFromFrames model
@@ -339,14 +340,14 @@ module MotionGeometry =
                     if tip.Z < minimum - 1e-6 then
                         raise (MotionGeometryRejected(LoweredHand(side, tip.Z, minimum)))
 
-            let bottoms = gripperBottoms model frames
-
             for KeyValue(name, minimum) in reference.Grippers do
-                if bottoms[name] < minimum - 1e-6 then
-                    raise (MotionGeometryRejected(LoweredGripper(name, bottoms[name], minimum)))
+                let _, (lo, _) = boxes |> List.findBack (fun (link, _) -> link = name)
+
+                if lo.Z < minimum - 1e-6 then
+                    raise (MotionGeometryRejected(LoweredGripper(name, lo.Z, minimum)))
         | None -> ()
 
-        boundsFromFrames model frames
+        boxes |> List.map (snd >> sweepBounds) |> List.reduce merge
 
     let check (model: MotionModel) (q: float list) reference limits table =
         if q.Length <> 14 then
@@ -375,6 +376,101 @@ module MotionGeometry =
 
             check model q reference limits table)
         |> List.reduce merge
+
+    /// Validate contiguous slices independently and reduce in trajectory order, including failures.
+    let checkTimedPath workers model rows reference limits table (token: CancellationToken) =
+        if workers <= 1 || List.length rows < 2048 then
+            checkPath model rows reference limits table token
+        else
+            let chunks = rows |> List.chunkBySize 512 |> List.toArray
+            let results = Array.zeroCreate<Result<SweepBounds, exn>> chunks.Length
+
+            let options =
+                System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = workers, CancellationToken = token)
+
+            System.Threading.Tasks.Parallel.For(
+                0,
+                chunks.Length,
+                options,
+                fun index (loop: System.Threading.Tasks.ParallelLoopState) ->
+                    try
+                        results[index] <- Ok(checkPath model chunks[index] reference limits table token)
+                    with error ->
+                        results[index] <- Error error
+                        loop.Break()
+            )
+            |> ignore
+
+            token.ThrowIfCancellationRequested()
+
+            results
+            |> Array.map (function
+                | Ok bounds -> bounds
+                | Error error -> raise error)
+            |> Array.reduce merge
+
+    /// Bound the entire joint polyline before resorting to the calibrated edge checker.
+    /// Summing absolute travel includes reversals between the two sampled endpoints.
+    let certifyCollisionPath (model: MotionModel) (rows: float list list) (token: CancellationToken) =
+        if model.PairRules.IsEmpty && model.BoxRules.IsEmpty then
+            None
+        else
+            let path = List.toArray rows
+            let checker = model.Collision
+
+            let boxReach =
+                model.BoxShapes
+                |> List.fold
+                    (fun reach box -> max reach (Geometry.norm box.Pose.Position + Geometry.norm box.HalfExtent))
+                    0.
+
+            let reach = 2. * (Model.reach model.Robot + boxReach)
+
+            let searchError =
+                if model.BoxRules.IsEmpty then
+                    0.
+                else
+                    model.Shapes
+                    |> List.map (fun shape -> SdkBodyCollision.searchError shape.Shape)
+                    |> List.max
+
+            let clearance i =
+                token.ThrowIfCancellationRequested()
+
+                match checker.Configuration(MotionModel.configuration model path[i]) with
+                | Error reason -> invalidOp reason
+                | Ok report when not (Double.IsFinite report.MinimumClearance) -> invalidOp "Nonfinite swept clearance"
+                | Ok report -> report.MinimumClearance
+
+            let mutable refusal = None
+
+            let edge i =
+                token.ThrowIfCancellationRequested()
+
+                match
+                    checker.Edge
+                        (MotionModel.configuration model path[i])
+                        (MotionModel.configuration model path[i + 1])
+                        token
+                with
+                | Ok ClearEdge -> true
+                | Ok InterruptedEdge ->
+                    token.ThrowIfCancellationRequested()
+                    invalidOp "Interrupted swept edge"
+                | Error reason -> invalidOp reason
+                | Ok reason ->
+                    refusal <- Some reason
+                    false
+
+            if path.Length < 2 then
+                None
+            else
+                NativeCollision.certifyPath path reach searchError clearance edge
+                |> Option.map (fun index ->
+                    index,
+                    MotionGeometryRejected(
+                        SweptLimit(sprintf "Uncertified SDK collision edge %d: %A" (index - 1) refusal)
+                    ))
 
     let table (value: System.Text.Json.JsonElement) =
         let result =

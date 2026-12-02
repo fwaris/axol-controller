@@ -87,7 +87,7 @@ module ElbowSplay =
                                               limit.Upper
                                           ))
 
-                                  match Solver.solveNear options 0.15 chain hand angles with
+                                  match NativeIk.solveNear options 0.15 chain hand angles with
                                   | Failed _ -> ()
                                   | Solved solution ->
                                       let next =

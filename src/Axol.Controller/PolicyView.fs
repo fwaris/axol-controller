@@ -87,6 +87,11 @@ module PolicyView =
                           TextBox.onTextChanged (fun text ->
                               if text <> policy.Task then
                                   dispatch (PolicyTaskChanged text)) ]
+                    Button.create
+                        [ Button.content "Policy backend settings"
+                          Button.isEnabled (not moving)
+                          Button.onClick (fun _ -> BackendSettingsWindow.show model.Settings.Transport) ]
+                    :> IView
                     input "PolicyEndpoint" "Local model gateway" policy.Endpoint PolicyEndpointChanged
                     label
                         "Table coordinates: robot-root metres, +x forward, +y left, +z up. Measure the entire table, including its nearest edge."

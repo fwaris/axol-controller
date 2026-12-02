@@ -6,6 +6,7 @@ open System.Threading
 
 module PosePlanner =
     let private raisedPlan
+        elbowSpeed
         (model: MotionModel)
         request
         (input: JsonElement)
@@ -16,7 +17,10 @@ module PosePlanner =
         let start = MotionJson.numbers 14 (input.GetProperty "start")
         RaisedReady.entry model start |> ignore
         let goal = DefaultPose.targetForAction model action TableReadySplayed
-        let timed = BasicPlanner.tableReadyTiming model [ start; goal ] 60. token
+
+        let timed =
+            BasicPlanner.tableReadyTrackingTiming elbowSpeed model [ start; goal ] 60. token
+
         RaisedReady.checkPath model action timed.Positions token
 
         let table =
@@ -125,7 +129,7 @@ module PosePlanner =
                     |> List.exists (fun h -> h < table + SurfacePolicy.Margin)
 
             if (MotionJson.optional "raised_ready_policy" action).IsSome then
-                return raisedPlan model request input context token
+                return raisedPlan options.TableReadyElbowRadPerSec model request input context token
             elif not needsLift then
                 return! PreparationPlanner.plan options model request input context report token
             else
@@ -137,7 +141,15 @@ module PosePlanner =
                     invalidOp "Reconnect matching app and adapter for lift-first Table ready planning"
 
                 let goal = SurfaceRecovery.targetFor TableRetraction model start token
-                let prefix = BasicPlanner.tableReadyTiming model [ start; goal ] 10. token
+
+                let prefix =
+                    BasicPlanner.tableReadyTrackingTiming
+                        options.TableReadyElbowRadPerSec
+                        model
+                        [ start; goal ]
+                        10.
+                        token
+
                 MotionGeometry.checkDepthSweep model prefix.Positions token
                 SurfaceRecovery.checkPathFor TableRetraction model prefix.Positions token
 

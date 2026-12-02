@@ -22,6 +22,14 @@ class DefaultPoseTests(unittest.TestCase):
             bounds=Envelope(self.model)
             self.assertLessEqual(result['preparation_preview']['bounds']['forward'],max(bounds.bounds(start)[3],bounds.bounds(np.array(result['target']))[3])+.0200001)
             if profile.endswith('_vr'):self.assertEqual(6.,result['rest_contact_threshold'])
+    def test_preview_retains_motion_stage_times_and_validation_timings(self):
+        for _,profile,result in self.results:
+            with self.subTest(profile=profile):
+                self.assertAlmostEqual(result['duration'], result['preparation_preview']['stages'][-1], delta=1e-8)
+                timings = result['_planner_timings']['validation_stages']
+                self.assertGreaterEqual(timings['action_and_trajectory_checks_seconds'], 0.)
+                self.assertGreaterEqual(timings['sdk_collision_seconds'], 0.)
+
     def test_table_target_raises_gripper_geometry_for_each_model(self):
         state = asset('training_ready_pose.json')['native_state']
         recorded = np.asarray(state[:7] + state[8:15])

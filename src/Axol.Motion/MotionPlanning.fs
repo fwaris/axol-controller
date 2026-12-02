@@ -6,7 +6,8 @@ open System.Threading
 
 module MotionPlanning =
     let defaults =
-        { Workers = max 1 (min 8 (Environment.ProcessorCount - 2))
+        { TableReadyElbowRadPerSec = TableReadyElbowSpeed.defaults
+          Workers = max 1 (min 8 (Environment.ProcessorCount - 2))
           MaxSearchSeconds = 120. }
 
     /// Pure numerical dispatch shared by real and simulation sessions. The

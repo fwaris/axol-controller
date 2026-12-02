@@ -87,7 +87,7 @@ module TableReadyLift =
                 let solveSeed angles =
                     token.ThrowIfCancellationRequested()
 
-                    match Solver.solveNear options 0.6 chain goal[offset / 7] angles with
+                    match NativeIk.solveNear options 0.6 chain goal[offset / 7] angles with
                     | Failed _ -> None
                     | Solved solution ->
                         let candidate = List.take offset q @ solution.Angles @ List.skip (offset + 7) q

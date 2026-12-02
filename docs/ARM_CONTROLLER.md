@@ -28,12 +28,11 @@ Remote arm authority uses the separate 500 ms channel described [below](#indepen
    limits, so enabling may make a small correction. This is an application
    allowance, not a manufacturer-specified tolerance. Planning projects a
    boundary reading to the nearest legal angle (for example, −0.030° becomes
-   0.000°), matching SDK target clamping. Captured saved poses use the same
-   bounded projection. The review message lists each adjustment. All generated
+   0.000°), matching SDK target clamping. The review message lists each adjustment. All generated
    starts, targets, and trajectory points satisfy the model limits. Planning
    alone does not move the robot; you still press Start reviewed plan.
-3. Enter a name and **Capture measured pose** to save current joint angles.
-   Select a saved pose, or enter a request such as “raise the left hand 5 cm and
+3. Configure the server URL and model under **Settings → Cosmos** and save.
+   From the robot’s Cosmos panel, enter a request such as “raise the left hand 5 cm and
    hold” and **Ask Cosmos**. Clarifications can be answered in the same input.
 4. Review the proposal, then **Apply proposal / Plan only**. This computes a
    trajectory without movement. Review tip coordinates, all joint targets,
@@ -419,7 +418,7 @@ Planning alone does not move or mark the reset as completed.
 
 Typing and window deactivation retain idle previews and numerical planning,
 while clearing movement authority and discarding any pending Start command.
-Switching windows during an executing default-pose move (including Table Ready) allows that same trajectory to finish. The controller checks its generation, epoch and plan identity on each authority update. Keyboard driving and manual lift controls still suspend on focus loss. Explicit Stop/Space, disconnect and session loss
+After Move is requested for a default pose (including Table Ready), switching windows allows parking, planning and execution to continue. The desktop tracks the arm session and operator token during preparation, then checks the accepted plan against robot telemetry during execution. Keyboard driving and manual lift controls still suspend on focus loss. Explicit Stop/Space, disconnect and session loss
 still cancel plans; returning to the app never resumes movement automatically.
 Robot-side freshness, stationary-base exclusion and start-pose comparison are
 unchanged. UI planning buttons use connection/arm phase rather than flickering
@@ -455,6 +454,19 @@ start. Replies taking at least 500 ms are logged at Warning level, without wire
 payloads, so delayed command traffic remains visible at normal logging verbosity.
 A reply exceeding 3 seconds still closes the arm channel without retry/rearming.
 
+### Timing inventory for the workstation–Jetson control path
+
+| Owner | Timer or message | Purpose and behavior |
+| --- | --- | --- |
+| Network transport | QUIC peer keepalive (controller setting), LiveKit/WebRTC connection maintenance, WebSocket pings on local adapter sockets, SSH keepalives on SSH sessions | Detect broken connections or maintain a session. These packets carry no motion grant. |
+| Arm control service | Normal status polling after commands, nominal 20 ms between replies and the next request | Reads measured state, faults, plan receipts and queued task feedback. Every accepted-session control ACK from the updated adapter carries its monotonic clock. The desktop no longer schedules a separate 100 ms task pulse. Older clients can still send one. |
+| Active arm motion | One lease per explicitly started motion | Eligible status, observation and prediction requests can carry the current grant ID, source epoch, capture age and bounded deadline. Only a matching, unexpired grant on the current generation can advance. A bare action chunk, cached plan, video packet or transport ping grants nothing. |
+| Independent arm channel | Rust checks every 20 ms | With a confirmed renewal on the control stream, the next piggyback becomes eligible at one quarter of the configured budget. Dedicated sends resume at half the budget from the original send if confirmation stalls. A confirmed standalone renewal also suppresses duplicates for one quarter budget. Unconfirmed fallback sends retry on the 20 ms tick. Explicit Stop bypasses suppression. Revocation is retried until acknowledged. Idle clock probes occur at most once a second if ordinary replies stop supplying clock samples. Older adapters use the independent path. |
+| Base, wheels, lift and supervised navigation | Base service samples or polls on its 20 ms cycle | Deadman and bound navigation input apply to the base independently of arm commands. The Jetson enforces the associated command and maneuver deadlines. |
+| Robot-local motor control | Arm execution at 120 Hz, SDK arm command watchdog at 150 ms, base controller and hardware watchdogs | Detect lost actuator updates, tracking and feedback problems even on a healthy network. |
+| Task coordinator | One pending deadline per run | Task time limit, observation/prediction retry, completion verification and the 70-second visualization request expiry share one one-shot service timer. The Elmish coordinator consumes the wake and rechecks the run. The Jetson separately enforces its execution deadline. Mode parking awaits a fresh arm status event. |
+| Desktop presentation and input | 20 ms keyboard/focus capture, native resize input sampling, 100 ms telemetry/camera presentation, preview rendering up to 60 Hz | Sample manual intent or display the latest data. Preview review completion still requires actual UI playback. None sends a task keepalive. |
+
 Each explicit Start creates a unique authority ID bound to that request's motion
 epoch and arm-session generation. Ordinary plans, preparation raise/unfold,
 reviewed policy segments and task starts/returns all use this mechanism. The
@@ -462,7 +474,9 @@ original Start epoch remains the heartbeat binding when task setup advances the
 control epoch internally. Ordinary command generation/sequence/epoch checks are
 unchanged.
 
-New explicit Start requires a focused UI capture no older than 100 ms. Ongoing
+On Windows, QUIC and LiveKit share the Rust Tokio heartbeat timer and the existing authority channel. For an explicit VR Ready, Table Ready or Table Ready Splayed Move, the request ID identifies the grant. The backend issues a fresh heartbeat for that move independently of UI repaint and binds the execution receipt to its plan ID. Completion, failure, Stop and session loss end the grant. Manual controls and other starts continue to depend on fresh operator input.
+
+New explicit Start requires a focused UI capture no older than 100 ms. Manual
 arm heartbeats use the configured remote budget for input age as well as delivery. A
 conservative monotonic robot-clock estimate with a 5 ms reserve sets an absolute
 deadline at most the configured remote timeout after that capture; time in transit consumes the budget.
@@ -553,16 +567,30 @@ limits remain unchanged.
 
 ### Single-arm joint controls
 
-In **Set pose → Arm torque recovery**, physically support the arm to be
+From **Robot → Joints**, select **Set up single-arm control** to open Recovery. Physically support the arm to be
 released, confirm the support, and select **Release left arm** or **Release
 right arm**. The release also applies to that arm’s gripper. Keep the released
-arm secured. The app reconnects telemetry after confirming the release. In the
-same panel, select **Enable left joint controls** or **Enable right joint
-controls** and use the powered arm's joint step buttons. Use **Reconnect arm
-telemetry** to retry a failed read-only connection.
+arm secured. The app reconnects telemetry after confirming the release.
+Open **Robot → Joints**, select the powered arm, and click **Enable left hold**
+or **Enable right hold**. Use the joint step buttons on that side. Use
+**Reconnect arm telemetry** in Recovery to retry a failed read-only connection.
 
-Single-arm mode requires valid readings from both arms so planning can include
-the released arm's actual geometry. Moving that arm or losing its feedback
+The robot opens separate SDK connections for the powered arm and the
+released arm's telemetry. It checks which channel each connection exposes
+before selectively releasing torque or opening single-arm controls. Joint
+commands omit the released side.
+
+The current planner and execution monitor require fourteen measured joint
+angles. A right WRIST_3 startup ambiguity can therefore block left joint
+controls even when all seven left joints report healthy feedback. A diagnostic
+on SDK 0.2.48 can check stationary cross-arm clearance using the other six
+right joints and the space occupied by the wrist and open gripper through a
+full rotation. A stationary result cannot certify a moving or stopping sweep.
+
+When those thirteen readings are available, **Robot → Joints** displays them in
+their own arm rows as a startup snapshot. The unresolved WRIST_3 shows a dash.
+**Retry telemetry** requests fresh measurements. A snapshot expires from the UI
+on reconnect or disconnect and cannot enable hold or start a step. Moving the released arm or losing its feedback
 stops movement and retains the powered arm's hold. Tasks, poses, wheels, lift and gripper initialization
 are blocked. **Restore both-arm controls** returns to read-only reconnect;
 enable hold explicitly to power both arms. A new robot session starts in

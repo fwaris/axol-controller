@@ -112,6 +112,8 @@ module WorkspaceView =
 
         let canStart =
             available
+            && model.ReleasedArm.IsNone
+            && model.ArmScopeVerified
             && (match work.MotionReady, model.Operator.Stage with
                 | ServicePreviewOnly _, _
                 | _, OperatorCheckingModels _ -> false
@@ -183,13 +185,7 @@ module WorkspaceView =
                             "#285C57"
                             (Operator StartOperatorDraft)
                             dispatch
-                        button
-                            "OpenPosePanel"
-                            "Set pose"
-                            available
-                            "#24364D"
-                            (PoseControls(OpenPosePanel(Some PosesTab)))
-                            dispatch ]
+                        button "OpenPosePanel" "Set pose" available "#24364D" (OpenRobotSection RobotPoses) dispatch ]
                   if canStart && not model.Operator.GrippersInitialized then
                       label "First task start may calibrate and open cold grippers." 12. true
                   details
@@ -277,10 +273,13 @@ module WorkspaceView =
                       [ ControllerView.connectionSettings model dispatch ]
                       model
                       dispatch
+                  details "SetupCosmos" "Cosmos" (ArmView.cosmosSettings model dispatch) model dispatch
                   details
-                      "SetupAdvanced"
-                      "Advanced"
-                      [ ControllerView.taskCompletionSettings model dispatch
+                      "SetupGuards"
+                      "Guards"
+                      [ yield!
+                            ControllerView.remoteTimeoutSettings model.Settings (model.Session.Stage = Offline) dispatch
+                        ControllerView.taskCompletionSettings model dispatch
                         label "Scene height clearance" 16. false
                         row
                             [ button
@@ -313,52 +312,125 @@ module WorkspaceView =
                              | true, Error error -> error)
                             12.
                             true
+                        label "Measured table footprint" 14. false
+                        row
+                            [ button
+                                  "TableModelOff"
+                                  "Off"
+                                  editable
+                                  (if work.TableMode = ModelLed then "#285C57" else "#24364D")
+                                  (Work(TaskTableModeChanged ModelLed))
+                                  dispatch
+                              button
+                                  "TableModelMeasured"
+                                  "Measured"
+                                  editable
+                                  (if work.TableMode = MeasuredTable then
+                                       "#285C57"
+                                   else
+                                       "#24364D")
+                                  (Work(TaskTableModeChanged MeasuredTable))
+                                  dispatch ]
+                        if work.TableMode = MeasuredTable then
+                            field
+                                "WorkspaceTableFootprint"
+                                "Near, far, right, left (m)"
+                                model.Policy.TableFootprint
+                                editable
+                                PolicyTableFootprintChanged
+                                dispatch
+
+                            match PolicyTrial.workspace model.Policy with
+                            | Error reason -> label reason 12. true
+                            | Ok _ -> ()
+
+                            button
+                                "SaveOperatorTable"
+                                "Save table measurements"
+                                (editable
+                                 && model.Session.Stage = Ready
+                                 && Result.isOk (PolicyTrial.workspace model.Policy))
+                                "#24364D"
+                                (Operator SaveOperatorTable)
+                                dispatch
+                        let guards = work.ProgressGuards
+
+                        let toggle name title enabled change =
+                            row
+                                [ label title 14. false
+                                  for value, caption in [ true, "On"; false, "Off" ] do
+                                      button
+                                          (name + caption)
+                                          caption
+                                          editable
+                                          (if enabled = value then "#285C57" else "#24364D")
+                                          (Work(TaskProgressGuardsChanged(change value)))
+                                          dispatch ]
+
+                        toggle
+                            "MeasuredResponseGuard"
+                            "Stop after three commands with little measured response"
+                            guards.MeasuredResponse
+                            (fun value -> { guards with MeasuredResponse = value })
+
+                        toggle "NegligibleGuard" "Stop after negligible commands" guards.Negligible (fun value ->
+                            { guards with Negligible = value })
+
+                        toggle "ReversingGuard" "Stop after reversing moves" guards.Reversing (fun value ->
+                            { guards with Reversing = value })
+
+                        toggle "RejectedGuard" "Stop after three rejected plans" guards.Rejections (fun value ->
+                            { guards with Rejections = value })
+
+                        label "Preferences apply on the next task. Each rejected route stays blocked." 12. true
+
                         details
-                            "SetupMeasuredTable"
-                            "Optional table footprint"
-                            [ row
-                                  [ button
-                                        "TableModelOff"
-                                        "Off"
-                                        editable
-                                        (if work.TableMode = ModelLed then "#285C57" else "#24364D")
-                                        (Work(TaskTableModeChanged ModelLed))
-                                        dispatch
-                                    button
-                                        "TableModelMeasured"
-                                        "Measured"
-                                        editable
-                                        (if work.TableMode = MeasuredTable then
-                                             "#285C57"
-                                         else
-                                             "#24364D")
-                                        (Work(TaskTableModeChanged MeasuredTable))
-                                        dispatch ]
-                              if work.TableMode = MeasuredTable then
-                                  field
-                                      "WorkspaceTableFootprint"
-                                      "Near, far, right, left (m)"
-                                      model.Policy.TableFootprint
-                                      editable
-                                      PolicyTableFootprintChanged
-                                      dispatch
-
-                                  match PolicyTrial.workspace model.Policy with
-                                  | Error reason -> label reason 12. true
-                                  | Ok _ -> ()
-
-                                  button
-                                      "SaveOperatorTable"
-                                      "Save table measurements"
-                                      (editable
-                                       && model.Session.Stage = Ready
-                                       && Result.isOk (PolicyTrial.workspace model.Policy))
-                                      "#24364D"
-                                      (Operator SaveOperatorTable)
-                                      dispatch ]
+                            "SetupAlwaysOnChecks"
+                            "Always-on checks"
+                            [ for title, owner in
+                                  [ "Joint reference validity", "SDK and adapter"
+                                    "Measured joint feedback age", "Adapter"
+                                    "Released arm movement", "Adapter"
+                                    "Exclusive arm ownership", "Adapter"
+                                    "Contact detection", "SDK and adapter"
+                                    "Fault or limp state", "SDK"
+                                    "Hardware watchdog", "SDK"
+                                    "Joint tracking error during motion", "Adapter"
+                                    "Joint angle limits", "Planner and adapter"
+                                    "Joint speed", "Planner and adapter"
+                                    "Joint acceleration", "Planner and adapter"
+                                    "Hand speed", "Planner and adapter"
+                                    "Self-collision", "Planner and adapter"
+                                    "Cross-arm clearance", "Planner and adapter"
+                                    "Stopping sweep", "Planner and adapter"
+                                    "Command epoch", "Adapter"
+                                    "Connection generation", "Adapter"
+                                    "Base parking", "Adapter"
+                                    "Neutral drive keys", "App and adapter"
+                                    "Drive deadman", "App and adapter"
+                                    "Manual input focus", "App"
+                                    "Lift travel limits", "Adapter"
+                                    "Lift board status", "Hardware and adapter"
+                                    "Camera freshness", "App and adapter"
+                                    "Inter-camera timing", "App and adapter"
+                                    "Camera and joint alignment", "Adapter"
+                                    "Observation expiry", "App and adapter"
+                                    "Model and action contract", "App and adapter"
+                                    "Measured start pose", "Planner and adapter"
+                                    "Plan identity", "Adapter"
+                                    "Handoff timing", "Planner and adapter"
+                                    "Gripper action order", "Planner and adapter"
+                                    "Motion time budget", "Planner and adapter"
+                                    "Hand travel budget", "Planner and adapter" ] do
+                                  label (title + " · " + owner + " · enforced") 12. true ]
                             model
-                            dispatch
-                        details
+                            dispatch ]
+                      model
+                      dispatch
+                  details
+                      "SetupAdvanced"
+                      "Advanced"
+                      [ details
                             "SetupModels"
                             "Models"
                             [ label "Cartesian execution" 12. true
@@ -394,20 +466,27 @@ module WorkspaceView =
                                   editable
                                   PolicyEndpointChanged
                                   dispatch
-                              field
-                                  "TaskVisionUrl"
-                                  "Completion endpoint"
-                                  work.VerifierUrl
-                                  editable
-                                  (VerifierUrlChanged >> Work)
-                                  dispatch
-                              field
-                                  "TaskVisionModel"
-                                  "Completion model"
-                                  work.VerifierModel
-                                  editable
-                                  (VerifierModelChanged >> Work)
-                                  dispatch
+                              Button.create
+                                  [ Button.content "Policy backend settings"
+                                    Button.isEnabled editable
+                                    Button.onClick (fun _ -> BackendSettingsWindow.show model.Settings.Transport) ]
+                              :> IView
+                              if work.CompletionMode = DetectCompletion then
+                                  field
+                                      "TaskVisionUrl"
+                                      "Completion endpoint"
+                                      work.VerifierUrl
+                                      editable
+                                      (VerifierUrlChanged >> Work)
+                                      dispatch
+
+                                  field
+                                      "TaskVisionModel"
+                                      "Completion model"
+                                      work.VerifierModel
+                                      editable
+                                      (VerifierModelChanged >> Work)
+                                      dispatch
                               action "CheckTaskServices" "Retry models" editable CheckTaskServices dispatch
                               button
                                   "StartPolicyServer"
@@ -424,38 +503,6 @@ module WorkspaceView =
                                        readiness "Completion" work.VerifierReady)
                                   12.
                                   true ]
-                            model
-                            dispatch
-                        ArmView.view model dispatch
-                        if
-                            model.Arms.Telemetry
-                            |> Option.exists (fun arm ->
-                                arm.Plan.IsSome && arm.Phase = ReadyArmPlan && model.JointNudge.IsNone)
-                        then
-                            button
-                                "StartAdvancedArmPlan"
-                                "Move planned arm action"
-                                (OperatorPolicy.armsReady model)
-                                "#285C57"
-                                StartReviewedPlan
-                                dispatch
-                        details
-                            "AdvancedFold"
-                            "Fold arms"
-                            [ button
-                                  "PreviewFold"
-                                  "Preview fold"
-                                  editable
-                                  "#24364D"
-                                  (Operator(RequestOperator(FoldOperatorArms false)))
-                                  dispatch
-                              button
-                                  "MoveFold"
-                                  "Fold arms"
-                                  editable
-                                  "#24364D"
-                                  (Operator(RequestOperator(FoldOperatorArms true)))
-                                  dispatch ]
                             model
                             dispatch
                         details
@@ -491,51 +538,37 @@ module WorkspaceView =
         )
 
     let private manual (model: Model) dispatch =
+        let park =
+            match model.Operator.Stage, model.ReleasedArm with
+            | OperatorReady WheelsMode, None when model.ArmScopeVerified ->
+                Operator(RequestOperator(SelectOperatorMode ArmsMode))
+            | _ -> Work FreezeRobot
+
         scroll (
             stack
                 [ label "Keyboard driving" 20. false
                   label "Arms stay in their current posture." 13. true
                   label "Hold Shift + W/S to drive forward/back, A/D sideways, Q/E to turn. Release to stop." 14. false
                   label "Slow speed · Space or Freeze stops and disarms." 12. true
-                  button
-                      "StopAndParkOperator"
-                      "Stop & park"
-                      (model.Session.Stage = Ready)
-                      "#24364D"
-                      (Operator(RequestOperator(SelectOperatorMode ArmsMode)))
-                      dispatch
+                  button "StopAndParkOperator" "Stop & park" (model.Session.Stage = Ready) "#24364D" park dispatch
+                  PosePanelView.liftControls model dispatch
                   match model.Operator.Stage with
                   | OperatorInactive
+                  | OperatorReady ArmsMode
                   | OperatorProblem _ ->
                       button
                           "ReactivateWheels"
                           "Enable Wheels"
-                          (model.Session.Stage = Ready)
+                          (model.Session.Stage = Ready
+                           && model.ReleasedArm.IsNone
+                           && model.ArmScopeVerified)
                           "#285C57"
                           (Operator(RequestOperator(SelectOperatorMode WheelsMode)))
                           dispatch
                   | _ -> () ]
         )
 
-    let tabMessage (model: Model) page =
-        let wheelsActive =
-            model.Workspace.Page = ManualPage
-            || (model.Arms.Telemetry |> Option.exists (fun arm -> arm.Phase = OperatorWheelHold))
-            || (model.Runtime.Robot |> Option.exists (fun robot -> robot.Armed))
-            || (match model.Operator.Stage with
-                | OperatorAwaitSupport WheelsMode
-                | OperatorParking WheelsMode
-                | OperatorPreparing WheelsMode
-                | OperatorWaitingNeutral _
-                | OperatorAdjustingHeight _
-                | OperatorReady WheelsMode -> true
-                | _ -> false)
-
-        match page with
-        | TasksPage when wheelsActive -> Operator(RequestOperator(SelectOperatorMode ArmsMode))
-        | TasksPage -> Work(SelectWorkspacePage TasksPage)
-        | ManualPage -> Operator(RequestOperator(SelectOperatorMode WheelsMode))
-        | SetupPage -> Work(SelectWorkspacePage SetupPage)
+    let tabMessage (_: Model) page = Work(SelectWorkspacePage page)
 
     let view (model: Model) dispatch (observation: Control) =
         let work = model.Workspace
@@ -558,11 +591,59 @@ module WorkspaceView =
                   Button.cornerRadius (CornerRadius(7., 7., 0., 0.))
                   Button.onClick ((fun _ -> dispatch message), subPatchOptions = SubPatchOptions.OnChangeOf message) ]
 
+        let robot =
+            let subnavigation =
+                WrapPanel.create
+                    [ DockPanel.dock Dock.Top
+                      WrapPanel.children
+                          [ for section, title in
+                                [ RobotJoints, "Joints"
+                                  RobotPoses, "Poses"
+                                  RobotBaseAndLift, "Base & lift"
+                                  RobotRecovery, "Recovery" ] do
+                                button
+                                    title
+                                    title
+                                    true
+                                    (if model.RobotSection = section then
+                                         "#285C57"
+                                     else
+                                         "#24364D")
+                                    (OpenRobotSection section)
+                                    dispatch ] ]
+                :> IView
+
+            let panel =
+                match model.RobotSection with
+                | RobotJoints -> scroll (ArmView.joints model dispatch)
+                | RobotPoses ->
+                    scroll (
+                        stack
+                            [ PosePanelView.view model dispatch
+                              ArmView.view model dispatch
+                              if
+                                  model.Arms.Telemetry
+                                  |> Option.exists (fun arm ->
+                                      arm.Plan.IsSome && arm.Phase = ReadyArmPlan && model.JointNudge.IsNone)
+                              then
+                                  button
+                                      "StartAdvancedArmPlan"
+                                      "Move planned arm action"
+                                      (OperatorPolicy.armsReady model)
+                                      "#285C57"
+                                      StartReviewedPlan
+                                      dispatch ]
+                    )
+                | RobotBaseAndLift -> manual model dispatch
+                | RobotRecovery -> scroll (ArmView.torqueRecovery model dispatch)
+
+            DockPanel.create [ DockPanel.children [ subnavigation; panel ] ] :> IView
+
         let navigation =
             row
-                [ tab "ArmsTab" "Arms" TasksPage
-                  tab "WheelsTab" "Wheels" ManualPage
-                  tab "SetupTab" "Setup" SetupPage ]
+                [ tab "ArmsTab" "Tasks" TasksPage
+                  tab "WheelsTab" "Robot" ManualPage
+                  tab "SetupTab" "Settings" SetupPage ]
 
         let header =
             Grid.create
@@ -629,7 +710,7 @@ module WorkspaceView =
                                             match model.PosePanel.IsOpen, work.Page with
                                             | true, _ -> PosePanelView.view model dispatch
                                             | _, TasksPage -> tasks model dispatch
-                                            | _, ManualPage -> manual model dispatch
+                                            | _, ManualPage -> robot
                                             | _, SetupPage ->
                                                 if model.PosePanel.EditingTable then
                                                     DockPanel.create
@@ -639,7 +720,7 @@ module WorkspaceView =
                                                                       Button.name "ReturnToPoses"
                                                                       Button.content "← Back to pose controls"
                                                                       Button.onClick (fun _ ->
-                                                                          dispatch (PoseControls ReturnToPosePanel)) ]
+                                                                          dispatch (OpenRobotSection RobotPoses)) ]
                                                                 :> IView
                                                                 setup model dispatch ] ]
                                                     :> IView
@@ -659,11 +740,7 @@ module WorkspaceView =
             | Some(PlanningJointNudge _) -> Some "Planning joint step…"
             | Some(StartingJointNudge _) -> Some "Starting joint step…"
             | Some(MovingJointNudge _) -> Some "Moving joint step…"
-            | None when
-                model.PosePanel.Expanded.Contains "JointControls"
-                && (work.Page = SetupPage
-                    || (model.PosePanel.IsOpen && model.PosePanel.Tab = AdvancedPosesTab))
-                ->
+            | None when work.Page = ManualPage && model.RobotSection = RobotJoints ->
                 match ControllerState.jointNudgeStep model with
                 | Ok step -> Some(sprintf "Joint controls ready · %g° per click" (step * 180. / System.Math.PI))
                 | Error reason -> Some reason

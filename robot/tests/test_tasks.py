@@ -250,6 +250,34 @@ class TaskControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("task_failed",reply["policy"]["kind"])
         self.assertEqual(self.run,reply["policy"]["run_id"])
 
+    async def test_control_traffic_only_renews_the_matching_unexpired_lease(self):
+        remote=self.controller.remote_authority
+        remote.required=remote.connected=True
+        grant=str(uuid.uuid4())
+        epoch=self.controller.state.epoch
+        renewal=dict(authority_id=grant,authority_epoch=epoch,authority_deadline=self.now+.5,
+                     can_move=True,age_ms=0.)
+        reply=await self.send("task_begin",run_id=self.run,source_epoch=epoch,
+                              workspace=TABLE,mode="reviewed",**renewal)
+        self.assertTrue(reply["ok"],reply["error"])
+        self.now+=.1
+        self.refresh()
+        renewal["authority_deadline"]=self.now+.5
+        for invalid in (None,dict(renewal,authority_id=str(uuid.uuid4())),
+                        dict(renewal,authority_deadline=self.now+5),dict(renewal,age_ms=700)):
+            reply=await self.send("status",lease_renewal=invalid)
+            self.assertFalse(reply["renewed_control"])
+        reply=await self.send("status",lease_renewal=renewal)
+        self.assertTrue(reply["renewed_control"])
+        self.assertEqual(renewal["authority_deadline"],remote.lease.deadline)
+        self.now=renewal["authority_deadline"]
+        self.refresh()
+        reply=await self.send("status",lease_renewal=dict(renewal,authority_deadline=self.now+.5))
+        self.assertFalse(reply["renewed_control"])
+        self.assertTrue(remote.expired(0))
+        self.assertIsNone(self.controller.tasks.run)
+        self.assertEqual("task_failed",reply["policy"]["kind"])
+
     async def test_task_pulse_uses_the_independent_lease_without_renewing_it(self):
         remote = self.controller.remote_authority
         remote.required = True

@@ -24,6 +24,56 @@ module PlanningWire =
     let maxCompressed = 16 * 1024 * 1024
     let maxDecoded = 32 * 1024 * 1024
 
+    let pathEncoding = "f64le-delta3-byteplanes-v1"
+
+    // Lossless integer differences of IEEE-754 bits. Long, smooth columns compress
+    // well when bytes of equal significance are adjacent in the existing gzip frame.
+    let packTablePath (plan: JsonElement) =
+        let path = plan.GetProperty "path"
+        let count = path.GetArrayLength()
+
+        if count < 1024 || count > 72001 then
+            MotionResult.raw plan
+        else
+            let bytes = Array.zeroCreate<byte> (14 * 8 * count)
+            let previous = Array2D.zeroCreate<uint64> 14 3
+            let mutable index = 0
+
+            for row in path.EnumerateArray() do
+                if row.GetArrayLength() <> 14 then
+                    invalidOp "Expected fourteen trajectory joints"
+
+                let mutable joint = 0
+
+                for sample in row.EnumerateArray() do
+                    let mutable bits = BitConverter.DoubleToUInt64Bits(sample.GetDouble())
+
+                    for order in 0..2 do
+                        let difference = bits - previous[joint, order]
+                        previous[joint, order] <- bits
+                        bits <- difference
+
+                    for plane in 0..7 do
+                        bytes[(8 * joint + plane) * count + index] <- byte (bits >>> (8 * plane))
+
+                    joint <- joint + 1
+
+                index <- index + 1
+
+            let packed = MotionResult.objectOf []
+
+            for field in plan.EnumerateObject() do
+                if field.Name <> "path" then
+                    packed[field.Name] <- System.Text.Json.Nodes.JsonNode.Parse(field.Value.GetRawText())
+
+            packed["packed_path"] <-
+                MotionResult.value
+                    {| encoding = pathEncoding
+                       rows = count
+                       data = Convert.ToBase64String bytes |}
+
+            packed :> System.Text.Json.Nodes.JsonNode
+
     let read (stream: Stream) (token: CancellationToken) =
         task {
             let header = Array.zeroCreate<byte> 4
@@ -82,8 +132,9 @@ module PlanningWire =
 
 /// Loopback-only app service. The robot reaches it over a dedicated reverse SSH
 /// forward; authentication and model caching stay at this resource boundary.
-type AppPlanningHost(?options: PlanningOptions, ?cacheRoot: string) =
+type AppPlanningHost(?options: PlanningOptions, ?cacheRoot: string, ?useRustIk: bool) =
     let options = defaultArg options MotionPlanning.defaults
+    let mutable elbowSpeed = options.TableReadyElbowRadPerSec
 
     let cacheRoot =
         defaultArg
@@ -194,7 +245,8 @@ type AppPlanningHost(?options: PlanningOptions, ?cacheRoot: string) =
                                     match models.TryFind fingerprint with
                                     | Some model -> model
                                     | None ->
-                                        let model = MotionModel.load cacheRoot modelData
+                                        let model =
+                                            MotionModel.loadWithIk (defaultArg useRustIk false) cacheRoot modelData
 
                                         models <-
                                             Map.add fingerprint model (if models.Count >= 4 then Map.empty else models)
@@ -204,13 +256,40 @@ type AppPlanningHost(?options: PlanningOptions, ?cacheRoot: string) =
                                 if model.Simulation <> envelope.GetProperty("simulate").GetBoolean() then
                                     invalidOp "Planning session mode mismatch"
 
+                                let compute = Stopwatch.StartNew()
+
                                 let! plan =
-                                    MotionPlanning.plan options model text context report operation.Token
+                                    MotionPlanning.plan
+                                        { options with
+                                            TableReadyElbowRadPerSec = Volatile.Read(&elbowSpeed) }
+                                        model
+                                        text
+                                        context
+                                        report
+                                        operation.Token
                                     |> fun work -> Async.StartAsTask(work, cancellationToken = operation.Token)
+
+                                compute.Stop()
+
+                                let kind =
+                                    requestDocument.RootElement.GetProperty("action").GetProperty("kind").GetString()
+
+                                let compact =
+                                    (kind = "preparation_default_table" || kind = "preparation_default_table_splayed")
+                                    && (MotionJson.optional "path_encoding" envelope
+                                        |> Option.exists (fun value -> value.GetString() = PlanningWire.pathEncoding))
+
+                                let payload =
+                                    if compact then
+                                        PlanningWire.packTablePath plan
+                                    else
+                                        MotionResult.raw plan
 
                                 return
                                     MotionResult.objectOf
-                                        [ "ok", MotionResult.value true; "plan", MotionResult.raw plan ]
+                                        [ "ok", MotionResult.value true
+                                          "desktop_plan_seconds", MotionResult.value compute.Elapsed.TotalSeconds
+                                          "plan", payload ]
                             finally
                                 gate.Release() |> ignore
                         with
@@ -257,6 +336,9 @@ type AppPlanningHost(?options: PlanningOptions, ?cacheRoot: string) =
             | :? OperationCanceledException -> ()
             | :? ObjectDisposedException -> ()
         }
+
+    member _.ConfigureTableReadyElbowSpeed(value) =
+        Volatile.Write(&elbowSpeed, TableReadyElbowSpeed.require value)
 
     member _.Port = (listener.LocalEndpoint :?> IPEndPoint).Port
     member _.Token = secret

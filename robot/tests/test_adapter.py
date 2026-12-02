@@ -216,7 +216,7 @@ class SessionTests(unittest.TestCase):
                  patch.object(session.os, "killpg", create=True) as terminate, \
                  patch.object(session, "camera_group_alive", return_value=False), \
                  patch.object(session.subprocess, "Popen", return_value=child, side_effect=child_error) as spawn:
-                args = MagicMock(port=8766)
+                args = MagicMock(port=8766, tracking_tenths=20)
                 if idle_error or child_error:
                     with self.assertRaises(RuntimeError):
                         session.run_session(args)

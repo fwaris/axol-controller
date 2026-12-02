@@ -99,7 +99,7 @@ module TaskPlanner =
     let private predictionTarget model value =
         predictionCommands value |> validateRow model "actions"
 
-    let private checkDynamics (rows: CurveSample list) =
+    let private checkManagedDynamics armV armA gripV gripA rate (rows: CurveSample list) =
         let rows = List.toArray rows
         let mutable previousVelocity = Array.zeroCreate 16
 
@@ -108,8 +108,8 @@ module TaskPlanner =
 
             for joint in 0..15 do
                 let grip = joint = 7 || joint = 15
-                let velocity = if grip then 0.1 else 0.05
-                let acceleration = if grip then 0.2 else 0.1
+                let velocity = if grip then gripV else armV
+                let acceleration = if grip then gripA else armA
 
                 if
                     not (
@@ -123,15 +123,54 @@ module TaskPlanner =
                     invalidOp "Task trajectory exceeds reserved stopping limits"
 
                 if index > 0 then
-                    let actual = (row.Position[joint] - rows[index - 1].Position[joint]) * 120.
+                    let actual = (row.Position[joint] - rows[index - 1].Position[joint]) * rate
 
                     if
                         abs actual > velocity + 1e-5
-                        || (index > 1 && abs (actual - previousVelocity[joint]) * 120. > acceleration + 1e-4)
+                        || (index > 1 && abs (actual - previousVelocity[joint]) * rate > acceleration + 1e-4)
                     then
                         invalidOp "Sampled task dynamics exceed reserved limits"
 
                     previousVelocity[joint] <- actual
+
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_check_dynamics(
+        float[] data,
+        unativeint count,
+        float rate,
+        float armV,
+        float armA,
+        float gripV,
+        float gripA
+    )
+
+    let private checkDynamics (model: MotionModel) (samples: CurveSample list) =
+        let rate, armV, armA, gripV, gripA = 120., 0.05, 0.1, 0.1, 0.2
+
+        if model.RustNumerics then
+            let data = Array.zeroCreate (samples.Length * 48)
+
+            samples
+            |> List.iteri (fun i sample ->
+                let copy offset values =
+                    if List.length values <> 16 then
+                        invalidOp "Invalid trajectory row width"
+
+                    values |> List.iteri (fun j x -> data[i * 48 + offset + j] <- x)
+
+                copy 0 sample.Position
+                copy 16 sample.Velocity
+                copy 32 sample.Acceleration)
+
+            match axol_check_dynamics (data, unativeint samples.Length, rate, armV, armA, gripV, gripA) with
+            | 0 -> ()
+            | 1 -> invalidOp "Task trajectory exceeds reserved stopping limits"
+            | 2 -> invalidOp "Sampled task dynamics exceed reserved limits"
+            | _ -> invalidOp "Invalid trajectory dynamics input"
+        else
+            checkManagedDynamics armV armA gripV gripA rate samples
 
     let private tipSpeed model (positions: float list list) maximum (token: CancellationToken) =
         let mutable previous = None
@@ -192,7 +231,14 @@ module TaskPlanner =
                 else
                     SurfaceClearance.checkPathWithReserve reserve model (positions |> List.map arms) token
 
-                Ok()
+                match
+                    (if model.RustNumerics then
+                         MotionGeometry.certifyCollisionPath model (positions |> List.map arms) token
+                     else
+                         None)
+                with
+                | Some(index, error) -> Error(Some index, error)
+                | None -> Ok()
             with (SurfaceRejected _ | SurfaceReserveRejected _) as error ->
                 Error(None, error)
 
@@ -496,7 +542,7 @@ module TaskPlanner =
                 let samples = QuinticCurve.sample 120 duration rows token
 
                 try
-                    checkDynamics samples
+                    checkDynamics model samples
                     tipSpeed model (samples |> List.map _.Position) 0.01 token
                     Ok(samples, duration)
                 with :? InvalidOperationException as failure ->
@@ -539,7 +585,7 @@ module TaskPlanner =
                 let samples = QuinticCurve.sample 120 duration [ start; endpoint ] token
 
                 try
-                    checkDynamics samples
+                    checkDynamics model samples
                     tipSpeed model (samples |> List.map _.Position) 0.01 token
                     samples, duration, Prefix(step, scale)
                 with :? InvalidOperationException ->
@@ -617,7 +663,7 @@ module TaskPlanner =
                     [ for index in 0 .. count - 1 -> QuinticCurve.evaluate initial target blend (float index / 120.) ]
 
                 let samples = join @ (samples |> List.skip endpoint)
-                checkDynamics samples
+                checkDynamics model samples
                 samples, Some(MotionJson.number (splice.GetProperty "start_at"))
 
         let validate samples =
@@ -944,7 +990,10 @@ module TaskPlanner =
                       Blend = blend })
 
             let samples =
-                TaskTrajectory.sample reference join motionDuration token
+                (if sequential && model.RustNumerics && join.IsNone then
+                     TaskTrajectory.sampleNativePrefix rows spans motionDuration token
+                 else
+                     TaskTrajectory.sample reference join motionDuration token)
                 |> fun path ->
                     if sequential then
                         TaskTrajectory.appendEndpointHold path
@@ -952,7 +1001,7 @@ module TaskPlanner =
                         path
 
             try
-                checkDynamics samples
+                checkDynamics model samples
                 tipSpeed model (samples |> List.map _.Position) 0.01 token
 
                 if sequential then

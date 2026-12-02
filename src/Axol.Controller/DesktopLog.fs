@@ -254,8 +254,18 @@ module DesktopDiagnostics =
               "history_count"
               "budget_ms"
               "robot_model_seconds"
+              "desktop_plan_seconds"
               "app_roundtrip_seconds"
               "robot_validation_seconds"
+              "sample_count"
+              "binding_and_path_read_seconds"
+              "surface_seconds"
+              "arm_dynamics_and_tip_fk_seconds"
+              "channels_and_workspace_clearance_seconds"
+              "action_and_trajectory_checks_seconds"
+              "sdk_collision_seconds"
+              "progress_seconds"
+              "sender_gap_ms"
               "robot_checker_warmup_seconds" ]
 
         let numericFields value =
@@ -274,7 +284,13 @@ module DesktopDiagnostics =
 
         let timingFields =
             match get "stages" root with
-            | Some value when value.ValueKind = JsonValueKind.Object -> numericFields value
+            | Some value when value.ValueKind = JsonValueKind.Object ->
+                let validation =
+                    match get "validation_stages" value with
+                    | Some stages when stages.ValueKind = JsonValueKind.Object -> numericFields stages
+                    | _ -> []
+
+                numericFields value @ validation
             | _ -> []
 
         let reason =

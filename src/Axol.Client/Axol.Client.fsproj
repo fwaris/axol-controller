@@ -13,10 +13,11 @@
     <Compile Include="ArmProtocol.fs" />
     <Compile Include="ArmWorkspace.fs" />
     <Compile Include="ArmChat.fs" />
+    <Compile Include="NativeAuthority.fs" />
     <Compile Include="ArmRemoteAuthority.fs" />
     <Compile Include="ArmRuntime.fs" />
     <Compile Include="AdapterDeployment.fs" />
-    <Compile Include="QuicCamera.fs" />
+    <Compile Include="BackendSettings.fs" /><Compile Include="QuicCamera.fs" />
     <Compile Include="QuicSession.fs" />
     <Compile Include="RobotSession.fs" />
     <Compile Include="LocalSimulationSession.fs" />
@@ -27,6 +28,7 @@
     <Compile Include="Video.fs" />
     <Compile Include="CycleRecording.fs" />
     <Compile Include="PolicyImages.fs" />
+    <Compile Include="RustPolicy.fs" />
     <Compile Include="PolicyVllm.fs" />
     <Compile Include="PolicyClient.fs" />
     <Compile Include="TaskServices.fs" />

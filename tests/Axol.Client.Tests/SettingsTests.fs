@@ -208,12 +208,14 @@ module SettingsTests =
 
         repository.Save(
             { ConnectionSettings.defaults with
+                TableReadyElbowRadPerSec = 0.020
                 EndpointJointToleranceDegrees = degrees
                 RemoteTimeoutMilliseconds = 1000 },
             LoginSecrets("", "")
         )
 
         let restored, _ = repository.Load()
+        Assert.Equal(0.020, restored.TableReadyElbowRadPerSec)
         Assert.Equal(degrees, restored.EndpointJointToleranceDegrees)
         Assert.Equal(1000, restored.RemoteTimeoutMilliseconds)
         Assert.DoesNotContain("authority", File.ReadAllText path, StringComparison.OrdinalIgnoreCase)
@@ -233,9 +235,11 @@ module SettingsTests =
             |> Option.ofObj
             |> Option.get
 
+        json.AsObject().Remove("TableReadyElbowRadPerSec") |> ignore
         json.AsObject().Remove("EndpointJointToleranceDegrees") |> ignore
         File.WriteAllText(path, json.ToJsonString())
         let restored, _ = repository.Load()
+        Assert.Equal(0.015, restored.TableReadyElbowRadPerSec)
         Assert.Equal(0.60, restored.EndpointJointToleranceDegrees)
         json["EndpointJointToleranceDegrees"] <- System.Text.Json.Nodes.JsonValue.Create(0.)
         File.WriteAllText(path, json.ToJsonString())

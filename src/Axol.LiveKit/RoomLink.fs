@@ -6,7 +6,7 @@ open System.Threading.Tasks
 open LiveKit.Rtc
 
 /// Thin stateful boundary. Core framing and binding rules remain pure functions.
-type RoomLink(server: Uri, roomName: string, remoteIdentity: string, token: string) =
+type RoomLink(server: Uri, roomName: string, remoteIdentity: string, token: string, discoveryPort: int) =
     let room = new Room()
     let messages = Event<Guid * StreamMessage>()
     let failed = Event<string>()
@@ -68,7 +68,7 @@ type RoomLink(server: Uri, roomName: string, remoteIdentity: string, token: stri
             LiveKit.Proto.RtcConfig(IceTransportType = LiveKit.Proto.IceTransportType.TransportAll)
 
         let discovery = LiveKit.Proto.IceServer()
-        discovery.Urls.Add($"stun:{server.Host}:7882")
+        discovery.Urls.Add($"stun:{server.Host}:{discoveryPort}")
         rtc.IceServers.Add discovery
 
         task {

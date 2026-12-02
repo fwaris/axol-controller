@@ -34,6 +34,34 @@ module ControllerTests =
             None
 
     [<Fact>]
+    let ``partial startup measurements are inspectable but cannot authorize a nudge`` () =
+        let reply =
+            """{"version":1,"kind":"hello","ok":false,"error":"wrist unresolved","startup_inspection":{"version":1,"active_side":"left","active":[0,1,0,1,0,1,0],"passive_proximal":[0,0,0,0,0,0],"missing_joint":"wrist_3"}}"""
+
+        let parse (json: string) =
+            ArmProtocol.tryStartupInspection (System.Text.Encoding.UTF8.GetBytes json)
+
+        let sample = (parse reply).Value
+        Assert.Equal(LeftArm, sample.ActiveSide)
+        Assert.Equal(7, sample.Active.Length)
+        Assert.Equal(6, sample.PassiveProximal.Length)
+        Assert.True((parse (reply.Replace("false", "true"))).IsNone)
+        Assert.True((parse (reply.Replace("wrist_3", "elbow"))).IsNone)
+        Assert.True((parse (reply.Replace("[0,1,0,1,0,1,0]", "[1]"))).IsNone)
+
+        let model =
+            { offlineModel () with
+                Session = Connected None
+                Arms = ArmsInspected("unresolved", sample) }
+
+        Assert.True(model.Arms.Telemetry.IsNone)
+
+        let _, effects =
+            ControllerState.update (NudgeJointStep(LeftArm, Wrist1, IncreaseAngle)) model
+
+        Assert.Empty(effects)
+
+    [<Fact>]
     let ``stop feedback updates immediately and older sampled telemetry cannot restore a plan`` () =
         let ready = armTelemetry ReadyArmPlan true
 
@@ -397,13 +425,12 @@ module ControllerTests =
         Assert.Equal(NoArmProposal, disconnected.ArmProposal)
 
     [<Fact>]
-    let ``enable requires explicit clear workspace and pose capture separates simulation`` () =
+    let ``enable requires explicit clear workspace`` () =
         let initial =
             { offlineModel () with
                 Mode = SimulatedRobot
                 Session = Connected None
-                Arms = ArmsConnected(armTelemetry ReadOnlyArms false)
-                PoseName = "rest" }
+                Arms = ArmsConnected(armTelemetry ReadOnlyArms false) }
 
         let _, rejected = ControllerState.update EnableArms initial
         Assert.Empty rejected
@@ -412,16 +439,6 @@ module ControllerTests =
             ControllerState.update EnableArms { initial with ClearWorkspace = true }
 
         Assert.Equal<ControllerEffect list>([ StopWheels; SendArmCommand EnableArmJoints ], enabled)
-        let captured, effects = ControllerState.update CapturePose initial
-        Assert.Equal("simulation:axol", captured.ArmWorkspace.Poses.Head.RobotHost)
-        Assert.Contains(SaveArmWorkspace captured.ArmWorkspace, effects)
-        let realRobot = { captured with Mode = RealRobot }
-
-        let selected, effects =
-            ControllerState.update (SelectPose captured.ArmWorkspace.Poses.Head.Id) realRobot
-
-        Assert.Empty effects
-        Assert.True selected.Error.IsSome
 
     [<Fact>]
     let ``disconnected and startup progress updates do not restart camera cleanup`` () =
@@ -666,32 +683,6 @@ module ControllerTests =
                 stopped
 
         Assert.Equal<string list>(stopped.ArmJournal, stale.ArmJournal)
-
-
-    [<Fact>]
-    let ``reset button only plans from fresh supervised holding state`` () =
-        let ready =
-            { offlineModel () with
-                Session = Connected None
-                Arms = ArmsConnected(armTelemetry HoldingArms true)
-                ClearWorkspace = true
-                HandPlanner = MathNetPlanner }
-
-        let next, effects = ControllerState.update PlanSdkRestPose ready
-        Assert.Equal<ControllerEffect list>([ SendArmCommand(PlanArmAction ReturnToSdkRest) ], effects)
-        Assert.Equal(MathNetPlanner, next.HandPlanner)
-        Assert.True(next.Arms.Telemetry.Value.Plan.IsNone)
-
-        for blocked in
-            [ { ready with ClearWorkspace = false }
-              { ready with
-                  Arms = ArmsConnected(armTelemetry ReadOnlyArms false) }
-              { ready with
-                  Arms = ArmsConnected(armTelemetry PlanningArms true) }
-              { ready with
-                  Session = (offlineModel ()).Session } ] do
-            let _, effects = ControllerState.update PlanSdkRestPose blocked
-            Assert.Empty effects
 
 
     [<Fact>]

@@ -19,8 +19,13 @@ type SessionBootstrap(session: RealtimeSession, robotConfiguration: string) =
         "LiveKit session bootstrap (credentials hidden)"
 
 module LocalServer =
-    let runtimeRoot = "D:\\s\\axol-runtime\\livekit"
-    let private version = "1.13.11"
+    type Settings =
+        { RuntimeDirectory: string
+          ServerVersion: string
+          SignalPort: int
+          MediaUdpPort: int
+          IceTcpPort: int }
+
     let private gate = new SemaphoreSlim(1, 1)
 
     let private tailscaleAddress () =
@@ -43,15 +48,17 @@ module LocalServer =
                 return false
         }
 
-    let private ensure (token: CancellationToken) =
+    let private ensure (settings: Settings) (token: CancellationToken) =
         task {
             do! gate.WaitAsync token
 
             try
                 let address = tailscaleAddress ()
-                let endpoint = Uri $"ws://{address}:7880"
-                let secretsPath = Path.Combine(runtimeRoot, "server-secrets.json")
-                let executable = Path.Combine(runtimeRoot, version, "livekit-server.exe")
+                let endpoint = Uri $"ws://{address}:{settings.SignalPort}"
+                let secretsPath = Path.Combine(settings.RuntimeDirectory, "server-secrets.json")
+
+                let executable =
+                    Path.Combine(settings.RuntimeDirectory, settings.ServerVersion, "livekit-server.exe")
 
                 if not (File.Exists secretsPath && File.Exists executable) then
                     invalidOp "Local LiveKit runtime missing. Run scripts/Start-LiveKit.ps1 once to install it."
@@ -69,20 +76,20 @@ module LocalServer =
                 if not running then
                     let config =
                         JsonSerializer.Serialize
-                            {| port = 7880
+                            {| port = settings.SignalPort
                                bind_addresses = [| string address |]
                                log_level = "warn"
                                rtc =
                                 {| node_ip = string address
                                    use_external_ip = false
-                                   udp_port = 7882
-                                   tcp_port = 7881
+                                   udp_port = settings.MediaUdpPort
+                                   tcp_port = settings.IceTcpPort
                                    stun_servers = [||]
                                    ips = {| includes = [| string address + "/32" |] |} |}
                                turn = {| enabled = false |}
                                keys = Map.ofList [ apiKey, secret ] |}
 
-                    let configPath = Path.Combine(runtimeRoot, "server-managed.json")
+                    let configPath = Path.Combine(settings.RuntimeDirectory, "server-managed.json")
                     File.WriteAllText(configPath, config)
                     // Config contains the API secret; inherit the installer-protected ACL.
                     if OperatingSystem.IsWindows() then
@@ -123,16 +130,16 @@ module LocalServer =
 
                     if not ready then
                         invalidOp
-                            "Local LiveKit failed to start; check ports 7880/7882 and the managed server configuration"
+                            "Local LiveKit failed to start; check the configured media and signaling ports and the managed server configuration"
 
                 return endpoint, apiKey, secret
             finally
                 gate.Release() |> ignore
         }
 
-    let prepare planningPort (cancellation: CancellationToken) =
+    let prepare settings planningPort (cancellation: CancellationToken) =
         task {
-            let! endpoint, apiKey, secret = ensure cancellation
+            let! endpoint, apiKey, secret = ensure settings cancellation
             let id = Guid.NewGuid()
 
             let binding =
@@ -173,7 +180,8 @@ module LocalServer =
                         endpoint,
                         RoomNames.name binding purpose,
                         binding.RobotIdentity + "-" + RoomNames.suffix purpose,
-                        mint identity purpose false
+                        mint identity purpose false,
+                        settings.MediaUdpPort
                     ))
                 |> Map.ofList
 
@@ -185,7 +193,8 @@ module LocalServer =
                     RoomNames.name binding Media,
                     mediaIdentity,
                     mint mediaIdentity Media false,
-                    binding.RobotIdentity + "-media"
+                    binding.RobotIdentity + "-media",
+                    settings.MediaUdpPort
                 )
 
             // Standard native LiveKit video track; H.265 is decoded by our pinned FFI.
@@ -216,6 +225,7 @@ module LocalServer =
                        room = RoomNames.name binding Control
                        encoded_video_transport = EncodedVideoTransport.wire videoTransport
                        session = id.ToString("N")
+                       ice_udp_port = settings.MediaUdpPort
                        server = string endpoint
                        room_prefix = binding.RoomPrefix
                        robot_identity = binding.RobotIdentity

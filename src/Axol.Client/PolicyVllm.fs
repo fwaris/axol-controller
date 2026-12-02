@@ -220,6 +220,8 @@ module PolicyVllm =
         }
 
     let private predictCore
+        (settings: BackendSettings)
+        useBackend
         (contract: ServedPolicyContract option)
         (observation: JsonElement option)
         (http: HttpClient)
@@ -240,8 +242,9 @@ module PolicyVllm =
             if state.Length <> width || not (List.forall Double.IsFinite state) then
                 invalidArg "state" $"{width} finite measured channels required"
 
-            do! identityFor model http root token
-            use content = new MultipartFormDataContent()
+
+
+
 
             let extra =
                 JsonSerializer.Serialize
@@ -256,10 +259,10 @@ module PolicyVllm =
                        use_resolution_template = false
                        use_duration_template = false
                        guardrails = false
-                       num_inference_steps = 16
-                       guidance_scale = 1.5
-                       flow_shift = 5.
-                       seed = 42 |}
+                       num_inference_steps = settings.InferenceSteps
+                       guidance_scale = settings.GuidanceScale
+                       flow_shift = settings.FlowShift
+                       seed = settings.Seed |}
 
             let extra, prompt =
                 match contract, observation with
@@ -308,47 +311,64 @@ module PolicyVllm =
                                contract = contract |> Option.map _.Json |})
             | _ -> ()
 
-            for name, value in
-                [ "model", model
-                  "prompt", prompt
-                  "num_frames", "33"
-                  "fps", "15"
-                  "size", "320x192"
-                  "num_inference_steps", "16"
-                  "guidance_scale", "1.5"
-                  "flow_shift", "5"
-                  "seed", "42"
-                  "extra_params", extra ] do
-                content.Add(new StringContent(value), name)
+            if useBackend then
+                return!
+                    RustPolicy.predict
+                        settings
+                        root
+                        model
+                        (contract |> Option.map _.Json)
+                        extra
+                        prompt
+                        prepared.Png
+                        token
+            else
+                do! identityFor model http root token
+                use content = new MultipartFormDataContent()
 
-            use picture = new ByteArrayContent(prepared.Png.ToArray())
-            picture.Headers.ContentType <- MediaTypeHeaderValue("image/png")
-            content.Add(picture, "input_reference", "observation.png")
+                for name, value in
+                    [ "model", model
+                      "prompt", prompt
+                      "num_frames", "33"
+                      "fps", "15"
+                      "size", "320x192"
+                      "num_inference_steps", string settings.InferenceSteps
+                      "guidance_scale", settings.GuidanceScale.ToString("R", Globalization.CultureInfo.InvariantCulture)
+                      "flow_shift", settings.FlowShift.ToString("R", Globalization.CultureInfo.InvariantCulture)
+                      "seed", string settings.Seed
+                      "extra_params", extra ] do
+                    content.Add(new StringContent(value), name)
 
-            use request =
-                new HttpRequestMessage(HttpMethod.Post, root + "/v1/videos", Content = content)
+                use picture = new ByteArrayContent(prepared.Png.ToArray())
+                picture.Headers.ContentType <- MediaTypeHeaderValue("image/png")
+                content.Add(picture, "input_reference", "observation.png")
 
-            use! response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
-            let! initial = json response token
-            let id = text "id" initial
+                use request =
+                    new HttpRequestMessage(HttpMethod.Post, root + "/v1/videos", Content = content)
 
-            if
-                id.Length < 1
-                || id.Length > 200
-                || (id
-                    |> Seq.exists (fun c -> not (Char.IsAsciiLetterOrDigit c || c = '_' || c = '-' || c = '.')))
-                || id = "."
-                || id = ".."
-            then
-                failwith "Invalid vLLM job identity"
+                use! response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+                let! initial = json response token
+                let id = text "id" initial
 
-            return! poll model width http root id token initial
+                if
+                    id.Length < 1
+                    || id.Length > 200
+                    || (id
+                        |> Seq.exists (fun c -> not (Char.IsAsciiLetterOrDigit c || c = '_' || c = '-' || c = '.')))
+                    || id = "."
+                    || id = ".."
+                then
+                    failwith "Invalid vLLM job identity"
+
+                return! poll model width http root id token initial
         }
 
     let predictWithClient http endpoint state prepared token =
-        predictCore None None http endpoint state prepared token
+        predictCore BackendSettings.defaults false None None http endpoint state prepared token
 
     let private predictVersioned
+        (settings: BackendSettings)
+        useBackend
         execute
         (http: HttpClient)
         endpoint
@@ -362,7 +382,7 @@ module PolicyVllm =
 
             match contract with
             | None ->
-                let! rows = predictWithClient http endpoint state prepared token
+                let! rows = predictCore settings useBackend None None http endpoint state prepared token
 
                 return
                     { InputState = state
@@ -405,7 +425,17 @@ module PolicyVllm =
                     else
                         state
 
-                let! rows = predictCore (Some contract) (Some observation) http endpoint input prepared token
+                let! rows =
+                    predictCore
+                        settings
+                        useBackend
+                        (Some contract)
+                        (Some observation)
+                        http
+                        endpoint
+                        input
+                        prepared
+                        token
 
                 let binding =
                     if contract.Representation = AnchoredToolActions then
@@ -431,7 +461,10 @@ module PolicyVllm =
         }
 
     let predictPreview http endpoint observation state prepared token =
-        predictVersioned false http endpoint observation state prepared token
+        predictVersioned BackendSettings.defaults false false http endpoint observation state prepared token
 
     let predictTask http endpoint observation state prepared token =
-        predictVersioned true http endpoint observation state prepared token
+        predictVersioned BackendSettings.defaults false true http endpoint observation state prepared token
+
+    let predictDesktop settings execute http endpoint observation state prepared token =
+        predictVersioned settings (OperatingSystem.IsWindows()) execute http endpoint observation state prepared token

@@ -46,7 +46,7 @@ Physical joint and camera alignment, shadow trajectory validation, tracking, dis
 
 ## Tune camera delivery
 
-Edit `%LOCALAPPDATA%\Axol.Controller\quic\camera.json` on Windows while disconnected, then connect again. The controller sends the effective channel and keepalive settings to the Jetson over the authenticated session bootstrap. Both updated peers must be installed once. Subsequent edits take effect on reconnect. To select a named profile when launching the controller, set `AXOL_QUIC_CAMERA_CONFIG` to the full path of an existing JSON file. A missing explicitly selected profile is an error. Each field is optional. An absent file or an empty JSON object uses these defaults.
+Open **Setup → QUIC transport settings** while disconnected. Save the values and reconnect. Windows sends channel timing and keepalive settings to the Jetson during authenticated session bootstrap. Stale and reconnect timers apply on Windows. The controller reads an existing camera profile when present. An explicit legacy profile path supplies initial values until a profile is saved in the controller.
 
 | Field | Default (ms) | Meaning |
 |---|---:|---|

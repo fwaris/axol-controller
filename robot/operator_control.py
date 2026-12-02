@@ -106,7 +106,7 @@ class OperatorControl:
             if target == 'splay' and (execute or kind != 'task_operator_preview'):
                 raise ValueError('Elbow splay requires an exact preview and explicit clear-sweep Move')
             from preparation_geometry import DEFAULT_DESTINATIONS, TABLE_DESTINATIONS
-            if target not in (*DEFAULT_DESTINATIONS, 'fold', 'lift_clear', 'splay'):
+            if target not in (*DEFAULT_DESTINATIONS, 'lift_clear', 'splay'):
                 raise ValueError('Unknown pose destination')
             depth_preview=(not execute and target in DEFAULT_DESTINATIONS and not c.backend.simulation
                            and message.get('pose_depth_observation') is True)
@@ -401,14 +401,14 @@ class OperatorControl:
             binding=dict(carry_policy=CARRY_POLICY,base_generation=base['generation'],base_epoch=base['epoch'],
                 base_frame_epoch=base['frame_epoch'],arm_generation=generation,arm_epoch=epoch)
             binding['operator_token']=token
-            profile = DEFAULT_DESTINATIONS.get(target) or ('preparation_raise' if target == 'fold' else 'surface_recovery')
+            profile = DEFAULT_DESTINATIONS.get(target, 'surface_recovery')
             action=dict(kind=profile,
                 carry_policy=CARRY_POLICY,model_id=c.backend.model.id,request_id=request,side_limit=1.,rear_limit=.9,
                 preparation_binding=binding,operator_direct=True)
             if target in ('lift_clear','splay'):
                 from surface_recovery import POLICY,SPLAY
                 action['surface_recovery_policy']=SPLAY if target=='splay' else POLICY
-            elif target!='fold':
+            else:
                 action['default_pose_policy']=DEFAULT_POSE_POLICY
                 binding.update(default_pose_policy=DEFAULT_POSE_POLICY,location='at_table' if table is not None else 'unmodeled_scene')
             if target in TABLE_DESTINATIONS and not reduced_margin and message.get('pose_retraction_policy') is not None:
@@ -503,7 +503,9 @@ class OperatorControl:
                 self.splay_review = dict(plan=plan,token=token,generation=generation,epoch=epoch,table=table,seen=c.clock(),
                     frame=(base['generation'],base['frame_epoch'],base['epoch']))
             preview=dict(plan['preparation_preview'],id=plan['id'],epoch=epoch,request_id=request,digest=plan['digest'],model_id=plan['model_id'])
-            self.event('pose_preview',request_id=request,preview=preview,execute=execute,**overlay)
+            self.event('pose_preview',request_id=request,preview=preview,execute=execute,
+                       sample_count=len(plan['path']),worker_seconds=result.get('worker_seconds'),
+                       wire_decode_seconds=result.get('wire_decode_seconds'),stages=result.get('timings'),**overlay)
             if message.get('pose_scene_override_policy') is not None:
                 c.tasks.diagnostic('set_pose_scene_override',request_id=request,destination=target,execute=execute,plan_id=plan['id'])
             if execute:

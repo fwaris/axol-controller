@@ -66,7 +66,8 @@ type MainWindow
     let repository = defaultArg settingsRepository (SettingsRepository.Default())
 
     let planningHost =
-        planningService |> Option.defaultWith (fun () -> new AppPlanningHost())
+        planningService
+        |> Option.defaultWith (fun () -> new AppPlanningHost(useRustIk = (BackendSettings.load ()).UseRustIk))
 
     let taskStorage = defaultArg taskWorkspacePath (TaskWorkspaceStore.path ())
 
@@ -125,6 +126,7 @@ type MainWindow
 
     let mutable taskWorkspace = TaskWorkspace.empty
     let mutable posePanel = PosePanelState.empty
+    let mutable robotSection = RobotJoints
     let mutable operatorState = OperatorStateDefaults.empty
     let driveKeysReleased = defaultArg driveKeysReleased PhysicalKeyboard.allReleased
 
@@ -154,6 +156,8 @@ type MainWindow
                     LocalSimulationSession(
                         planningHost = planningHost,
                         remoteTimeoutMilliseconds = settings.RemoteTimeoutMilliseconds,
+                        tableReadyElbowRadPerSec = settings.TableReadyElbowRadPerSec,
+                        liveTrackingTenths = settings.LiveTrackingTenths,
                         endpointJointToleranceDegrees = settings.EndpointJointToleranceDegrees
                     )
                     :> IRobotSession)
@@ -166,6 +170,18 @@ type MainWindow
     let mutable closeApproved = false
     let mutable controlUiAt = 0L
     let mutable publishedControls: (RuntimeSnapshot * ArmSnapshot) option = None
+
+    let taskDeadlines =
+        new TaskDeadlineTimer(fun id deadline due ->
+            if deadline = VisualizationTimeout && Stopwatch.GetTimestamp() >= due then
+                taskServices.ExpireVisualization id
+
+            Dispatcher.UIThread.Post(
+                Action(fun () ->
+                    if not closing then
+                        dispatch
+                        |> Option.iter (fun send -> send (Work(ScheduledTaskWake(id, Stopwatch.GetTimestamp())))))
+            ))
 
     let notifications =
         WindowNotificationManager(
@@ -204,7 +220,7 @@ type MainWindow
                                     onClick =
                                         Action(fun () ->
                                             if value.PoseControls then
-                                                send (PoseControls(OpenPosePanel None))
+                                                send (OpenRobotSection RobotPoses)
                                             else
                                                 value.Page |> Option.iter (SelectWorkspacePage >> Work >> send))
                                 )
@@ -225,7 +241,7 @@ type MainWindow
           EditingText = editing }
 
     let executingPose () =
-        OperatorControls.executingDefaultPose taskWorkspace arms.Snapshot
+        OperatorControls.backgroundDefaultPose operatorState taskWorkspace arms.Snapshot
 
     let mutable backgroundPose = None
 
@@ -246,12 +262,7 @@ type MainWindow
         | WindowDeactivated
         | TextEntryFocused when background -> ()
         | WindowDeactivated when backgroundPose.IsSome ->
-            logs.Write(
-                LogInformation,
-                "operator",
-                "pose_continued_on_focus_loss",
-                box {| plan_id = backgroundPose |> Option.map (fun (_, _, id) -> id) |}
-            )
+            logs.Write(LogInformation, "operator", "pose_continued_on_focus_loss", box {| background_pose = true |})
         | TextEntryFocused when taskWorkspace.Status = WorkspaceActive -> ()
         | _ ->
             match cause with
@@ -305,6 +316,7 @@ type MainWindow
         let allowed =
             (active
              && taskWorkspace.Page = ManualPage
+             && robotSection = RobotBaseAndLift
              && (match operatorState.Stage with
                  | OperatorReady WheelsMode
                  | OperatorWaitingNeutral _ -> true
@@ -316,7 +328,8 @@ type MainWindow
             match operatorState.Stage with
             | OperatorAdjustingHeight binding ->
                 active
-                && posePanel.IsOpen
+                && taskWorkspace.Page = ManualPage
+                && robotSection = RobotBaseAndLift
                 && posePanel.Expanded.Contains "CenterLift"
                 && (armState.Telemetry
                     |> Option.exists (fun arm ->
@@ -358,7 +371,7 @@ type MainWindow
         // outpace a full panel render and starve input, including repeated Stop clicks.
         if Stopwatch.GetElapsedTime(controlUiAt, now).TotalMilliseconds >= 100.0 then
             controlUiAt <- now
-            dispatch |> Option.iter (fun send -> send (Work(TaskClock now)))
+            dispatch |> Option.iter (fun send -> send (Work(WorkspaceDisplayClock now)))
             let controls = runtime.Snapshot, armState
 
             if publishedControls <> Some controls then
@@ -386,7 +399,11 @@ type MainWindow
                     args.Handled <- true
                 elif ControllerPolicy.canDrive (context ()) then
                     match args.Key, Keyboard.driveKey args.Key with
-                    | Key.PageUp, _ when posePanel.IsOpen && posePanel.Expanded.Contains "CenterLift" ->
+                    | Key.PageUp, _ when
+                        taskWorkspace.Page = ManualPage
+                        && robotSection = RobotBaseAndLift
+                        && posePanel.Expanded.Contains "CenterLift"
+                        ->
                         capture ()
                         args.Handled <- true
                     | Key.Space, _ ->
@@ -471,6 +488,7 @@ type MainWindow
             (runtime :> IDisposable).Dispose())
 
         this.Closed.Add(fun _ ->
+            (taskDeadlines :> IDisposable).Dispose()
             http.Dispose()
             (taskServices :> IDisposable).Dispose())
 
@@ -601,6 +619,7 @@ type MainWindow
             dispatch <- Some handle
             taskWorkspace <- model.Workspace
             posePanel <- model.PosePanel
+            robotSection <- model.RobotSection
             operatorState <- model.Operator
 
             motionCanvas.SetTabletop(model.Policy.TableHeight)
@@ -708,7 +727,14 @@ type MainWindow
 
                 model, Cmd.batch [ commands; notify false (ControllerNotifications.initial model) ])
             (fun message before ->
+                match message with
+                | Work(ScheduledTaskWake(id, _)) -> taskDeadlines.Consumed id
+                | _ -> ()
+
                 let after, commands = update message before
+
+                if not closing then
+                    taskDeadlines.Update after.Workspace
 
                 match message with
                 | Work(DiagnosticVerbosityChanged level) ->
@@ -829,6 +855,7 @@ type MainWindow
                 | Some previous, None ->
                     let reason =
                         match after.Arms with
+                        | ArmsInspected(reason, _)
                         | ArmsOffline reason -> DesktopDiagnostics.robotReason reason
                         | _ -> ""
 
@@ -921,7 +948,11 @@ type App() =
 
     override this.OnFrameworkInitializationCompleted() =
         match this.ApplicationLifetime with
-        | :? IClassicDesktopStyleApplicationLifetime as desktop -> desktop.MainWindow <- MainWindow()
+        | :? IClassicDesktopStyleApplicationLifetime as desktop ->
+            match desktop.Args with
+            | [| "--replay"; directory |] -> desktop.MainWindow <- ReplayWindow.create "replay" directory
+            | [| "--replay-live"; directory |] -> desktop.MainWindow <- ReplayWindow.create "replay-live" directory
+            | _ -> desktop.MainWindow <- MainWindow()
         | _ -> ()
 
         base.OnFrameworkInitializationCompleted()

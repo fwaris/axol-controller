@@ -3,6 +3,7 @@
 This module has no motor imports or execution authority. Missing app transport
 fails the request instead of silently generating another motion on the robot.
 """
+import base64
 import gzip
 import hashlib
 import io
@@ -47,6 +48,35 @@ def receive_frame(stream):
         raw=compressed.read(MAX_DECODED+1)
     if len(raw)>MAX_DECODED:raise ValueError('App planning response exceeds its decoded size bound')
     return json.loads(raw,parse_constant=lambda value:(_ for _ in ()).throw(ValueError('Non-finite planning response')))
+
+
+PATH_ENCODING = 'f64le-delta3-byteplanes-v1'
+
+
+def unpack_table_path(plan):
+    if not isinstance(plan, dict) or 'packed_path' not in plan:
+        return
+    packed = plan['packed_path']
+    if ('path' in plan or not isinstance(packed, dict) or packed.get('encoding') != PATH_ENCODING
+            or type(packed.get('rows')) is not int or not 2 <= packed['rows'] <= 72001):
+        raise ValueError('Invalid packed Table ready trajectory')
+    count = packed['rows']
+    size = count * 14 * 8
+    data = packed.get('data')
+    if not isinstance(data, str) or len(data) != 4 * ((size + 2) // 3):
+        raise ValueError('Invalid packed trajectory length')
+    raw = base64.b64decode(data, validate=True)
+    if len(raw) != size:
+        raise ValueError('Invalid packed trajectory length')
+    planes = np.frombuffer(raw, dtype=np.uint8).reshape(14, 8, count)
+    words = planes.transpose(0, 2, 1).copy().view('<u8').reshape(14, count)
+    for _ in range(3):
+        np.cumsum(words, axis=1, dtype=np.uint64, out=words)
+    path = words.view('<f8').T
+    if not np.isfinite(path).all():
+        raise ValueError('Non-finite packed trajectory')
+    plan['path'] = path.tolist()
+    del plan['packed_path']
 
 
 def digest(request,profile,plan):
@@ -98,7 +128,14 @@ def _task_prefix(model,source,predictions,plan,native):
     return expected[0][-1]
 
 
-def accept_plan(model,solver,request,request_text,profile,plan,context):
+def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=None):
+    last = time.perf_counter()
+    def mark(name):
+        nonlocal last
+        if stages is not None:
+            now = time.perf_counter()
+            stages[name] = now - last
+            last = now
     from arm_model import RATE,MAX_VEL,MAX_ACCEL,MAX_TIP_SPEED,vector
     from preparation_geometry import Envelope,normalization_reference,validate_forward_carry,require_carry_policy
     from sdk_collision import sdk_validate
@@ -154,6 +191,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
     preparation=kind in ('preparation_raise','preparation_unfold') or default
     maximum=72001 if preparation else 18001
     path=_rows(plan.get('path'),14,maximum)
+    mark('binding_and_path_read_seconds')
     from tip_height import height_floor, require_binding, check_path, verify_repair
     require_binding(plan, action)
     if plan.get('raised_ready_policy') is not None:
@@ -172,6 +210,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         from task_surface_retarget import check_task_path
         check_task_path(model,path,height_floor(action),action,plan)
     else:check_path(model, path, height_floor(action))
+    mark('surface_seconds')
     if plan.get('rate')!=RATE or abs(float(plan.get('duration',-1))-(len(path)-1)/RATE)>1e-9:
         raise ValueError('App trajectory timing mismatch')
     if np.any(path<model.limits[:,0]-1e-5) or np.any(path>model.limits[:,1]+1e-5):
@@ -186,6 +225,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         raise ValueError('App trajectory exceeds joint velocity/acceleration limits')
     if np.linalg.norm(np.diff(tips,axis=0),axis=2).max(initial=0)*RATE>MAX_TIP_SPEED+1e-5:
         raise ValueError('App trajectory exceeds hand-tip speed limits')
+    mark('arm_dynamics_and_tip_fk_seconds')
     if preparation:
         require_carry_policy(action.get('carry_policy'))
         require_carry_policy(action.get('preparation_binding',{}).get('carry_policy'))
@@ -237,11 +277,11 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             check_depth_path(model,envelope,span,action['pose_depth_grid'],action['request_id'])
             check_depth_path(model,envelope,path,action['pose_depth_grid'],action['request_id'])
         preview=plan.get('preparation_preview',{})
-        stages=preview.get('stages')
-        if not isinstance(stages,list) or not 1<=len(stages)<=512 or any(type(x) not in (int,float) or not math.isfinite(x) for x in stages):
+        stage_end_times=preview.get('stages')
+        if not isinstance(stage_end_times,list) or not 1<=len(stage_end_times)<=512 or any(type(x) not in (int,float) or not math.isfinite(x) for x in stage_end_times):
             raise ValueError('Invalid app preparation stages')
-        durations=np.diff([0.]+stages)
-        if np.any(durations<=0) or durations.max()>150.+1e-8 or abs(stages[-1]-plan['duration'])>1e-8 or plan['duration']+.2*(len(stages)-1)>600.+1e-8:
+        durations=np.diff([0.]+stage_end_times)
+        if np.any(durations<=0) or durations.max()>150.+1e-8 or abs(stage_end_times[-1]-plan['duration'])>1e-8 or plan['duration']+.2*(len(stage_end_times)-1)>600.+1e-8:
             raise ValueError('App preparation exceeds stage/total duration limits')
         if plan.get('preparation_profile')!=kind or plan.get('preparation_binding')!=action.get('preparation_binding') or preview.get('preparation_binding')!=action.get('preparation_binding'):
             raise ValueError('App preparation session binding mismatch')
@@ -268,6 +308,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
                 check_table(model, q, table)
         else:
             check_sampled_cross_arm_path(model, path)
+        mark('channels_and_workspace_clearance_seconds')
         source=vector(action['state'],16)
         if kind=='policy':
             if not isinstance(action.get('task'),str) or not 1<=len(action['task'].strip())<=1000:raise ValueError('A bounded nonempty task is required')
@@ -345,7 +386,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
             if continuous or sequential:
                 if plan.get('fresh_after_hold') is not sequential:raise ValueError('Continuous handoff metadata required')
                 from continuous_trajectory import accept
-                expected_end=accept(model,source,predictions,action,plan)
+                expected_end=accept(model,source,predictions,action,plan,sampled_tips=tips)
             else:
                 if 'task_trajectory' in plan or 'continuity_version' in plan:raise ValueError('Unexpected continuous trajectory')
                 expected_end=_task_prefix(model,source,predictions,plan,native) if 'task_prefix' in plan else predictions[-1]
@@ -429,12 +470,15 @@ def accept_plan(model,solver,request,request_text,profile,plan,context):
         elif kind=='translate':
             from arm_validation import validate_translation_path
             validate_translation_path(plan['path'],model,start,action,request.get('extra_checks',True))
+    mark('action_and_trajectory_checks_seconds')
     if kind=='rest':sdk_validate_rest(solver,path)
     else:sdk_validate(solver,path)
+    mark('sdk_collision_seconds')
     if kind=='task_policy':
         from task_surface_retarget import progress_summary
         progress=progress_summary(model,action,plan)
         if progress is not None:plan['approach_progress']=progress
+    mark('progress_seconds')
     return plan
 
 
@@ -456,9 +500,10 @@ def accept_desktop_task(request_text, payload, simulate):
     model, solver, _, _ = collision_context(simulate)
     profile = model_bundle(simulate)["profile_id"]
     ready = time.perf_counter()
-    accepted = accept_plan(model, solver, request, request_text, profile, plan, {})
+    stages = {}
+    accepted = accept_plan(model, solver, request, request_text, profile, plan, {}, stages=stages)
     accepted["_planner_timings"] = dict(
-        desktop_submission=True, app_roundtrip_seconds=0.,
+        desktop_submission=True, app_roundtrip_seconds=0., validation_stages=stages,
         robot_model_seconds=ready-began, robot_validation_seconds=time.perf_counter()-ready)
     return accepted
 
@@ -496,12 +541,14 @@ def plan_on_app(request,simulate=False):
         stream.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
         stream.sendall(MAGIC+token.encode('ascii'))
         if read_exact(stream,1)!=b'\1':raise ValueError('App planning authentication refused')
-        send_frame(stream,dict(version=1,model=bundle,request=request_text,context=context,simulate=simulate))
+        send_frame(stream,dict(version=1,model=bundle,request=request_text,context=context,simulate=simulate,path_encoding=PATH_ENCODING))
         result=receive_frame(stream)
     if not isinstance(result,dict) or result.get('ok') is not True:
         raise ValueError(result.get('error','App arm planner failed') if isinstance(result,dict) else 'Invalid app planning response')
+    unpack_table_path(result.get("plan"))
     received=time.perf_counter()
-    accepted=accept_plan(model,solver,request,request_text,bundle['profile_id'],result.get('plan'),context)
-    accepted['_planner_timings']=dict(robot_model_seconds=model_ready-began,
+    stages = {}
+    accepted=accept_plan(model,solver,request,request_text,bundle['profile_id'],result.get('plan'),context,stages=stages)
+    accepted['_planner_timings']=dict(validation_stages=stages,desktop_plan_seconds=result.get('desktop_plan_seconds'),robot_model_seconds=model_ready-began,
         app_roundtrip_seconds=received-model_ready,robot_validation_seconds=time.perf_counter()-received)
     return accepted

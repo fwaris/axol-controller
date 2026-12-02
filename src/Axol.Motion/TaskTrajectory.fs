@@ -1,6 +1,7 @@
 namespace Axol.Motion
 
 open System
+open System.Runtime.InteropServices
 open System.Threading
 open FsMotion
 
@@ -270,3 +271,61 @@ module TaskTrajectory =
                               (fun a v -> a * speed * speed + v * acceleration)
                               position.Acceleration
                               position.Velocity } ]
+
+    [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+    type private Cancelled = delegate of unit -> int
+
+    [<DllImport("axol_camera", CallingConvention = CallingConvention.Cdecl)>]
+    extern int private axol_sample_prefix(
+        float[] rows,
+        float[] spans,
+        unativeint edges,
+        float rate,
+        float duration,
+        float brake,
+        unativeint ticks,
+        [<Out>] float[] output,
+        Cancelled cancelled
+    )
+
+    let sampleNativePrefix
+        (rows: float list list)
+        (spans: float list)
+        duration
+        (token: CancellationToken)
+        : CurveSample list =
+        if
+            rows.Length <> spans.Length + 1
+            || List.exists (fun (q: float list) -> q.Length <> 16) rows
+        then
+            invalidArg "rows" "Expected sixteen coordinates per timed waypoint"
+
+        let rate = 120.
+        let ticks = int (Math.Round(duration * rate)) + 1
+        let output = Array.zeroCreate (ticks * 48)
+
+        let status =
+            axol_sample_prefix (
+                rows |> List.concat |> List.toArray,
+                List.toArray spans,
+                unativeint spans.Length,
+                rate,
+                duration,
+                1.,
+                unativeint ticks,
+                output,
+                Cancelled(fun () -> if token.IsCancellationRequested then 1 else 0)
+            )
+
+        token.ThrowIfCancellationRequested()
+
+        if status <> 0 then
+            invalidOp "Invalid native trajectory clock"
+
+        List.init ticks (fun i ->
+            let read offset =
+                List.init 16 (fun j -> output[i * 48 + offset + j])
+
+            { Position = read 0
+              Velocity = read 16
+              Acceleration = read 32 })

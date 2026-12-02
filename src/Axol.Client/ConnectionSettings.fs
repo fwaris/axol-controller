@@ -65,6 +65,8 @@ type ConnectionSettings =
       LocalPort: int
       RemotePort: int
       RemoteTimeoutMilliseconds: int
+      TableReadyElbowRadPerSec: float
+      LiveTrackingTenths: int
       EndpointJointToleranceDegrees: float
       RememberPassword: bool
       SameSudoPassword: bool
@@ -79,6 +81,8 @@ module ConnectionSettings =
           Username = ""
           SshPort = 22
           LocalPort = 8766
+          TableReadyElbowRadPerSec = Axol.Motion.TableReadyElbowSpeed.defaults
+          LiveTrackingTenths = 20
           RemotePort = 8766
           RemoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds RemoteLinkTimeout.defaults
           EndpointJointToleranceDegrees = EndpointJointTolerance.degrees EndpointJointTolerance.defaults
@@ -103,6 +107,10 @@ module ConnectionSettings =
             Error "Ports must be between 1 and 65535."
         elif RemoteLinkTimeout.create settings.RemoteTimeoutMilliseconds |> Result.isError then
             Error "Remote link timeout must be between 100 and 2,000 ms."
+        elif not (List.contains settings.TableReadyElbowRadPerSec Axol.Motion.TableReadyElbowSpeed.choices) then
+            Error "Select a supported Table Ready elbow speed."
+        elif settings.LiveTrackingTenths < 10 || settings.LiveTrackingTenths > 30 then
+            Error "Live tracking tolerance must be between 1 and 3 degrees."
         elif
             EndpointJointTolerance.create settings.EndpointJointToleranceDegrees
             |> Result.isError
@@ -272,6 +280,20 @@ type SettingsRepository(path: string, vault: ICredentialStore) =
                     | false, _ ->
                         { restored with
                             RemoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds RemoteLinkTimeout.defaults }
+                    | _ -> restored
+
+                let restored =
+                    match document.RootElement.TryGetProperty "LiveTrackingTenths" with
+                    | false, _ ->
+                        { restored with
+                            LiveTrackingTenths = ConnectionSettings.defaults.LiveTrackingTenths }
+                    | _ -> restored
+
+                let restored =
+                    match document.RootElement.TryGetProperty "TableReadyElbowRadPerSec" with
+                    | false, _ ->
+                        { restored with
+                            TableReadyElbowRadPerSec = Axol.Motion.TableReadyElbowSpeed.defaults }
                     | _ -> restored
 
                 match document.RootElement.TryGetProperty "EndpointJointToleranceDegrees" with

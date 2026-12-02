@@ -29,16 +29,24 @@ module ArmView =
         | RightArm -> "Right"
 
     let private jointRow (model: Model) dispatch side joint enabled : IView =
-        let measured =
-            model.Arms.Telemetry
-            |> Option.map (fun arm ->
-                let angles =
-                    if side = LeftArm then
-                        arm.Measured.Left
-                    else
-                        arm.Measured.Right
+        let angles =
+            match model.Arms with
+            | ArmsConnected arm ->
+                if side = LeftArm then
+                    arm.Measured.Left
+                else
+                    arm.Measured.Right
+            | ArmsInspected(_, sample) ->
+                if side = sample.ActiveSide then
+                    sample.Active
+                else
+                    sample.PassiveProximal
+            | _ -> []
 
-                sprintf "%+.3f°" (angles[ArmJoint.index joint] * 180. / Math.PI))
+        let measured =
+            angles
+            |> List.tryItem (ArmJoint.index joint)
+            |> Option.map (fun angle -> sprintf "%+.3f°" (angle * 180. / Math.PI))
             |> Option.defaultValue "—"
 
         let nudge direction (title: string) column =
@@ -90,6 +98,7 @@ module ArmView =
     let torqueRecovery (model: Model) dispatch : IView =
         let canReconnect =
             match model.Arms with
+            | ArmsInspected _
             | ArmsOffline _ -> not model.TorqueReleasePending && model.ArmScopeVerified
             | _ -> false
 
@@ -155,23 +164,15 @@ module ArmView =
                                           dispatch
 
                                       match model.Arms with
+                                      | ArmsInspected(reason, _)
                                       | ArmsOffline reason when model.ArmScopeVerified -> label reason
                                       | _ -> ()
 
-                                      let enable = OperatorControls.jointEnableAction model
-
                                       button
-                                          ("Enable " + poweredName.ToLowerInvariant() + " joint controls")
-                                          (enable = Some(Operator PrepareJointControls))
-                                          (Operator(PrepareSingleArmJoints powered))
+                                          ("Open " + poweredName.ToLowerInvariant() + " joint controls")
+                                          true
+                                          (SelectJointArm powered)
                                           dispatch
-
-                                      label (poweredName + " arm · step per click (degrees)")
-                                      jointStepInput model dispatch
-                                      let canNudge = ControllerState.jointNudgeStep model |> Result.isOk
-
-                                      for joint in ArmJoint.all do
-                                          jointRow model dispatch powered joint canNudge
                                   | None -> ()
 
                                   button "Reconnect arm telemetry" canReconnect ReconnectArmTelemetry dispatch
@@ -187,33 +188,110 @@ module ArmView =
                               | None -> label "Start Almond Jog here, then use the Almond web panel to drive and stop." ] ]
               ) ]
 
+    let joints (model: Model) dispatch : IView =
+        let side = model.SelectedJointArm
+        let released = model.ReleasedArm = Some side
+        let command = OperatorControls.jointEnableAction model
+
+        let enable =
+            match command, model.ReleasedArm with
+            | Some(Operator PrepareJointControls), Some _ -> Some(Operator(PrepareSingleArmJoints side))
+            | value, _ -> value
+
+        let step = ControllerState.jointNudgeStep model
+
+        StackPanel.create
+            [ StackPanel.spacing 8.
+              StackPanel.children
+                  [ for arm in [ LeftArm; RightArm ] do
+                        let status =
+                            if model.ReleasedArm = Some arm then
+                                if model.ArmScopeVerified then
+                                    "Torque released"
+                                else
+                                    "Torque unconfirmed"
+                            else
+                                match model.Arms with
+                                | ArmsConnected telemetry when telemetry.Enabled -> "Holding"
+                                | ArmsConnected _ -> "Read-only"
+                                | ArmsConnecting -> "Connecting"
+                                | ArmsInspected(_, sample) when sample.ActiveSide = arm -> "Startup snapshot"
+                                | ArmsInspected _ -> "WRIST_3 unresolved"
+                                | ArmsOffline _ -> "Feedback unavailable"
+
+                        button (sideName arm + " arm · " + status) true (SelectJointArm arm) dispatch
+                    if model.Session.Stage = Ready && not model.Simulation && model.ReleasedArm.IsNone then
+                        button
+                            "Set up single-arm control"
+                            (not model.TorqueReleasePending)
+                            (OpenRobotSection RobotRecovery)
+                            dispatch
+
+                    if released then
+                        label "This arm is released."
+                    else
+                        match enable with
+                        | Some ReconnectArmTelemetry -> button "Retry telemetry" true ReconnectArmTelemetry dispatch
+                        | Some action ->
+                            let title =
+                                if model.ReleasedArm.IsSome then
+                                    "Enable " + (sideName side).ToLowerInvariant() + " hold"
+                                else
+                                    "Enable both-arm hold"
+
+                            Button.create
+                                [ Button.name "EnableJointControls"
+                                  Button.content title
+                                  Button.onClick (
+                                      (fun _ -> dispatch action),
+                                      subPatchOptions = SubPatchOptions.OnChangeOf action
+                                  ) ]
+                            :> IView
+                        | None ->
+                            Button.create
+                                [ Button.name "EnableJointControls"
+                                  Button.content "Enable hold"
+                                  Button.isEnabled false ]
+                            :> IView
+
+                        match model.Arms with
+                        | ArmsInspected(reason, _)
+                        | ArmsOffline reason -> label reason
+                        | _ -> ()
+                    match model.Arms with
+                    | ArmsInspected _ ->
+                        label "Joint angles are from the last startup check. Retry telemetry to refresh."
+                    | _ -> ()
+                    label (sideName side + " arm · step per click (degrees)")
+                    jointStepInput model dispatch
+                    for joint in ArmJoint.all do
+                        jointRow model dispatch side joint (Result.isOk step && not released) ] ]
+
+    let cosmosSettings (model: Model) dispatch : IView list =
+        [ label "Server URL"
+          View.createWithKey
+              "cosmos-base-url"
+              TextBox.create
+              [ TextBox.watermark "OpenAI-compatible /v1 base URL"
+                TextBox.text model.ArmWorkspace.Chat.BaseUrl
+                TextBox.onTextChanged (ArmChatBaseUrlChanged >> dispatch) ]
+          label "Model name"
+          View.createWithKey
+              "cosmos-model"
+              TextBox.create
+              [ TextBox.watermark "Served model name"
+                TextBox.text model.ArmWorkspace.Chat.Model
+                TextBox.onTextChanged (ArmChatModelChanged >> dispatch) ]
+          button "Save Cosmos settings" true SaveArmSettings dispatch ]
+
     let view (model: Model) dispatch : IView =
         let telemetry = model.Arms.Telemetry
 
         let proposalForPlanning = ControllerState.proposalForPlanning model
 
-        let canPlanPose =
-            model.JointNudge.IsNone
-            && model.Policy.Stage = PolicyDisconnected
-            && model.Session.Stage = Ready
-            && (model.ClearWorkspace || OperatorPolicy.armsReady model)
-            && (telemetry |> Option.exists JointControl.canPlan)
-
-        let nudgeStep = ControllerState.jointNudgeStep model
-        let canPlanJoint = Result.isOk nudgeStep
-
-        let enabledSides =
-            [ LeftArm; RightArm ]
-            |> List.filter (fun side -> model.ReleasedArm <> Some side)
-
-        let enableAction =
-            match model.ReleasedArm, enabledSides, OperatorControls.jointEnableAction model with
-            | Some _, [ side ], Some(Operator PrepareJointControls) -> Some(Operator(PrepareSingleArmJoints side))
-            | _, _, action -> action
-
         let proposal =
             match model.ArmProposal with
-            | NoArmProposal -> "Type a request, or select a saved pose."
+            | NoArmProposal -> "Type a request for Cosmos."
             | InterpretingArmRequest _ -> "Interpreting the request…"
             | ArmClarification text -> text
             | RejectedArmProposal text -> text
@@ -233,86 +311,9 @@ module ArmView =
             [ StackPanel.spacing 8.
               StackPanel.children
                   [ group
-                        "SavedPoses"
-                        "Saved poses"
-                        [ View.createWithKey
-                              "arm-pose-name"
-                              TextBox.create
-                              [ TextBox.watermark "Name this measured pose"
-                                TextBox.text model.PoseName
-                                TextBox.onTextChanged (PoseNameChanged >> dispatch) ]
-                          button "Capture measured pose" telemetry.IsSome CapturePose dispatch
-                          for pose in model.ArmWorkspace.Poses do
-                              View.createWithKey
-                                  ("saved-pose-" + string pose.Id)
-                                  WrapPanel.create
-                                  [ WrapPanel.children
-                                        [ button
-                                              ("Use pose: " + pose.Name)
-                                              (telemetry
-                                               |> Option.exists (fun value ->
-                                                   pose.RobotHost = ControllerState.robotIdentity model
-                                                   && pose.ModelId = value.ModelId))
-                                              (SelectPose pose.Id)
-                                              dispatch
-                                          button "Delete" true (DeletePose pose.Id) dispatch ] ] ]
-                    group
-                        "JointControls"
-                        "Joint controls"
-                        [ label "JOINT NUDGES"
-                          label (
-                              match model.Arms with
-                              | ArmsOffline reason when model.Session.Stage = Ready ->
-                                  reason
-                                  + "\nEnable joint controls retries the arm connection. Once measured angles appear, click again to enable hold."
-                              | _ -> "− / + moves one step, then holds. No separate Start. Up to 5° per click."
-                          )
-                          View.createWithKey
-                              "joint-controls-enable"
-                              Button.create
-                              [ Button.name "EnableJointControls"
-                                Button.content (
-                                    match model.Arms with
-                                    | ArmsConnecting -> "Connecting to arm telemetry…"
-                                    | ArmsConnected arm when
-                                        arm.Enabled && (model.ClearWorkspace || OperatorPolicy.armsReady model)
-                                        ->
-                                        "Joint controls enabled"
-                                    | _ -> "Enable joint controls"
-                                )
-                                Button.height 36.
-                                Button.minWidth 210.
-                                Button.isEnabled enableAction.IsSome
-                                Button.onClick (
-                                    (fun _ -> enableAction |> Option.iter dispatch),
-                                    subPatchOptions = SubPatchOptions.OnChangeOf enableAction
-                                ) ]
-                          label "Step per click (degrees)"
-                          jointStepInput model dispatch
-                          label "1 = 1° per click. Use 0.5 for half-degree steps."
-                          for side in enabledSides do
-                              label (sideName side + " arm")
-
-                              for joint in ArmJoint.all do
-                                  jointRow model dispatch side joint canPlanJoint ]
-                    group
                         "CosmosControls"
                         "Cosmos"
-                        [ label "COSMOS SETTINGS"
-                          View.createWithKey
-                              "cosmos-base-url"
-                              TextBox.create
-                              [ TextBox.watermark "OpenAI-compatible /v1 base URL"
-                                TextBox.text model.ArmWorkspace.Chat.BaseUrl
-                                TextBox.onTextChanged (ArmChatBaseUrlChanged >> dispatch) ]
-                          View.createWithKey
-                              "cosmos-model"
-                              TextBox.create
-                              [ TextBox.watermark "Served model name"
-                                TextBox.text model.ArmWorkspace.Chat.Model
-                                TextBox.onTextChanged (ArmChatModelChanged >> dispatch) ]
-                          button "Save Cosmos settings" true SaveArmSettings dispatch
-                          View.createWithKey
+                        [ View.createWithKey
                               "arm-request"
                               TextBox.create
                               [ TextBox.watermark "e.g. raise the left hand 5 cm and hold"
@@ -346,11 +347,6 @@ module ArmView =
                               (Result.isOk proposalForPlanning)
                               ApplyArmProposal
                               dispatch ]
-                    group
-                        "SdkRecovery"
-                        "SDK recovery"
-                        [ label "Optional SDK reset. Plan and review before Start."
-                          button "SDK VR reset recovery / Plan only" canPlanPose PlanSdkRestPose dispatch ]
                     group
                         "ArmDiagnostics"
                         "Diagnostics"

@@ -64,13 +64,15 @@ The following sections describe the earlier calibration and retained legacy work
 
 Set pose offers VR ready and Table ready. **Splay elbows** switches Table ready to the wider posture.
 
-- **VR ready**: left joints −9°, −5°, 0°, 18°, 0°, 0°, −9°; mirrored right arm. This keeps the SDK-style slight elbow bend with 5° outward shoulders. The stock configured/settled VR rest target failed the current SDK lift-plate clearance check; the outward adjustment passed independent installed-SDK screening. This preset is separate from the existing SDK reset recovery action.
+- **VR ready**: left joints −9°, −5°, 0°, 18°, 0°, 0°, −9°; mirrored right arm. This keeps the SDK-style slight elbow bend with 5° outward shoulders. The stock configured/settled VR rest target failed the current SDK lift-plate clearance check; the outward adjustment passed independent installed-SDK screening.
 - **Table ready**: the right gripper preserves its calibrated recorded position plus 101.6 mm of lift on SDK 0.2.37 (25.4 mm on the older model). The left arm mirrors that right-arm target, rather than preserving the asymmetric recording. Verify actual clearance before driving toward the table.
 - **Table ready (splayed elbows)**: keeps the standard preset’s wrist position and orientation, with higher, wider elbows. On SDK 0.2.37 both elbow surfaces rise about 11 mm. Preview the wider sweep before moving.
 
 Open **Set pose** from Tasks or Manual controls. The dedicated panel has **Poses**,
 **Position robot**, and **Advanced** tabs. **Back** restores the original page and task draft.
 Cameras and Actions remain beside the panel.
+
+While disconnected, select **Settings → Guards → Table Ready elbow speed limit (rad/s)** to set the maximum speed for both elbows on the next session’s Table Ready plans. The default is 0.015 rad/s. The preview gives the scheduled duration for the measured start and selected destination.
 
 On **Poses**, select **VR ready** or **Table ready**. Selection does not command the robot.
 The panel shows the next required step: confirm **Away from table / At table**, confirm
@@ -82,13 +84,15 @@ Review the actual route in Actions and the always-visible duration and forward/l
 swept bounds. Confirm the envelope is clear, then explicitly **Start VR ready** or
 **Start Table ready**. Changes of destination are locked until the active plan is discarded
 or movement stops. **Details** holds numeric joints, provenance, support checks, and diagnostics.
-**Advanced** holds saved poses, joint controls, Cosmos and SDK recovery in collapsed groups.
+**Advanced** includes joint controls, Cosmos requests and diagnostics. The Cosmos endpoint and model are under **Settings → Cosmos**.
 
 Each destination can be requested from fresh measured joints without completing the staged
 positioning workflow. Panel navigation never enables or starts movement, grants clearance,
 or discards a route. Closing an active panel leaves **Open controls** and its status on the
 main page; reopening restores the relevant workflow. Session-only UI choices and safety
 confirmations are not restored from disk.
+
+For splayed Table ready with an explicit clear-scene override, no table geometry, and no required lift, the planner first checks a coordinated joint-space route. The elbows and shoulders can travel together. Review its forward sweep in the preview. If the route fails validation, the planner tries the staged alternatives within the same search budget.
 
 Planning stays in the app F# library. The deterministic search uses sideways/upward
 intermediates and staged joint orders, selecting the smallest fully validated forward

@@ -117,6 +117,12 @@ module SurfaceClearance =
                     interval (depth + 1) a ha middle hm
                     interval (depth + 1) middle hm b hb
 
+            let certify =
+                if model.RustNumerics then
+                    NativeCollision.certifySurface height floor model.SurfaceRadius 16u
+                else
+                    interval 0
+
             match rows with
             | [] -> invalidArg "rows" "A complete surface path is required"
             | first :: rest ->
@@ -124,7 +130,7 @@ module SurfaceClearance =
                 |> List.fold
                     (fun (previous, low) q ->
                         let current = height q
-                        interval 0 previous low q current
+                        certify previous low q current
                         q, current)
                     (first, height first)
                 |> ignore
@@ -276,7 +282,7 @@ module SurfaceClearance =
                           let bound = model.Limits[offset + i]
                           Math.Clamp(value + (if i = joint then delta else 0.), bound.Lower, bound.Upper))
 
-                  match Solver.solveNear options 0.2 chain target perturbed with
+                  match NativeIk.solveNear options 0.2 chain target perturbed with
                   | Failed _ -> ()
                   | Solved solution ->
                       let changes = List.map2 (fun a b -> abs (a - b)) seed solution.Angles
@@ -335,7 +341,7 @@ module SurfaceClearance =
                 let chain = if offset = 0 then model.Left else model.Right
                 let seed = q |> List.skip offset |> List.take 7
 
-                match Solver.solveNear options 0.5 chain target seed with
+                match NativeIk.solveNear options 0.5 chain target seed with
                 | Failed _ -> invalidOp "Cannot lift prediction within the gripper surface correction bound"
                 | Solved result ->
                     q <-

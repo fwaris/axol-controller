@@ -175,7 +175,7 @@ module ViewTests =
                         model.Workspace.PreviewStarted
                         + int64 (float System.Diagnostics.Stopwatch.Frequency * float step / 10.)
 
-                    model <- TaskState.update (TaskClock timestamp) model |> fst
+                    model <- TaskState.update (WorkspaceDisplayClock timestamp) model |> fst
                     render ()
                     drain ()
                     Assert.Equal(float step / 40., model.Workspace.PreviewPosition, 5)
@@ -285,7 +285,7 @@ module ViewTests =
             window.Show()
             Dispatcher.UIThread.RunJobs()
             click "SetupTab" window
-            (find "SetupAdvanced" window :?> Expander).IsExpanded <- true
+            (find "SetupGuards" window :?> Expander).IsExpanded <- true
             Dispatcher.UIThread.RunJobs()
             window
 
@@ -382,6 +382,28 @@ module ViewTests =
             window.Show()
             drain ()
 
+            let selectTransport index =
+                let selector =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? ComboBox as combo when combo.Name = "RealtimeTransport" -> Some combo
+                        | _ -> None)
+
+                selector.SelectedIndex <- index
+                drain ()
+
+            for index, transport in [ 2, TmoQuic; 1, LiveKit; 0, SshTunnels ] do
+                selectTransport index
+                Assert.Equal(transport, model.Settings.Transport)
+
+                let quicSettings =
+                    window.GetVisualDescendants()
+                    |> Seq.exists (function
+                        | :? Button as button -> obj.Equals(button.Content, "QUIC transport settings")
+                        | _ -> false)
+
+                Assert.Equal((transport = TmoQuic), quicSettings)
+
             let input =
                 window.GetVisualDescendants()
                 |> Seq.pick (function
@@ -475,13 +497,17 @@ module ViewTests =
         model <-
             { model with
                 SettingsOpen = false
+                RobotSection = RobotPoses
+                Workspace =
+                    { model.Workspace with
+                        Page = ManualPage }
                 PosePanel =
                     { model.PosePanel with
                         Expanded = Set.ofList [ "CosmosControls"; "JointControls"; "ArmDiagnostics" ] }
                 Session = Connected None }
 
         let render () =
-            let next = ControllerView.view model pending.Enqueue cameras
+            let next = WorkspaceView.view model pending.Enqueue cameras
             Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
             previous <- Some next
 
@@ -511,12 +537,45 @@ module ViewTests =
                     | :? TextBox as item when string item.Watermark = watermark -> Some item
                     | _ -> None)
 
+            let showPoseTools () =
+                pending.Enqueue(OpenRobotSection RobotPoses)
+                pending.Enqueue(PoseControls(ExpandPoseSection("CosmosControls", true)))
+                pending.Enqueue(PoseControls(ExpandPoseSection("ArmDiagnostics", true)))
+                drain ()
+                Dispatcher.UIThread.RunJobs()
+
+            let showPage page =
+                model <-
+                    { model with
+                        Workspace = { model.Workspace with Page = page } }
+
+                render ()
+                Dispatcher.UIThread.RunJobs()
+                drain ()
+
+            Assert.DoesNotContain(
+                window.GetVisualDescendants(),
+                fun item ->
+                    match item with
+                    | :? Expander as panel ->
+                        List.contains (string panel.Header) [ "Saved poses"; "SDK recovery"; "Fold arms" ]
+                    | :? TextBox as field -> string field.Watermark = "OpenAI-compatible /v1 base URL"
+                    | _ -> false
+            )
+
+            showPage SetupPage
+            pending.Enqueue(PoseControls(ExpandPoseSection("SetupCosmos", true)))
+            drain ()
+            Dispatcher.UIThread.RunJobs()
             (textbox "OpenAI-compatible /v1 base URL").Text <- "http://model-server:8000/v1"
             drain ()
             (textbox "Served model name").Text <- "cosmos-edge-test"
             drain ()
             Assert.Equal("http://model-server:8000/v1", model.ArmWorkspace.Chat.BaseUrl)
             Assert.Equal("cosmos-edge-test", model.ArmWorkspace.Chat.Model)
+            showPage ManualPage
+            pending.Enqueue(OpenRobotSection RobotJoints)
+            drain ()
             (textbox "Joint step (degrees)").Text <- "0.5"
             drain ()
             Assert.Equal("0.5", model.JointStepDegrees)
@@ -566,8 +625,8 @@ module ViewTests =
             pending.Enqueue Stop
             pending.Enqueue Stop
             drain ()
-            Assert.Equal("http://model-server:8000/v1", (textbox "OpenAI-compatible /v1 base URL").Text)
-            Assert.Equal("cosmos-edge-test", (textbox "Served model name").Text)
+            Assert.Equal("http://model-server:8000/v1", model.ArmWorkspace.Chat.BaseUrl)
+            Assert.Equal("cosmos-edge-test", model.ArmWorkspace.Chat.Model)
             Assert.Equal("0.5", (textbox "Joint step (degrees)").Text)
 
             pending.Enqueue(
@@ -614,6 +673,7 @@ module ViewTests =
                 Assert.Equal(0.5 * System.Math.PI / 180.0, delta)
             | _ -> failwith "The joint row button must plan its own joint without stale callbacks"
 
+            showPoseTools ()
             pending.Enqueue(ArmTextChanged "raise the left hand 2 inches")
 
             model <-
@@ -1045,30 +1105,20 @@ module ViewTests =
                             window.ArmSnapshot.Telemetry
                             |> Option.exists (fun arm -> arm.Phase = ReadOnlyArms))
 
-                        (button "Setup").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        (button "Robot").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
                         Dispatcher.UIThread.RunJobs()
 
-                        for name in [ "SetupAdvanced"; "JointControls" ] do
-                            let group =
-                                window.GetVisualDescendants()
-                                |> Seq.pick (function
-                                    | :? Expander as item when item.Name = name -> Some item
-                                    | _ -> None)
-
-                            group.IsExpanded <- true
-                            Dispatcher.UIThread.RunJobs()
-
                         waitFor "Joint control activation did not become available" (fun () ->
-                            (button "Enable joint controls").IsEnabled)
+                            (button "Enable both-arm hold").IsEnabled)
 
                         Assert.True(
                             window.GetVisualDescendants()
                             |> Seq.exists (function
-                                | :? SelectableTextBlock as item -> item.Text = "Step per click (degrees)"
+                                | :? SelectableTextBlock as item -> item.Text = "Left arm · step per click (degrees)"
                                 | _ -> false)
                         )
 
-                        (button "Enable joint controls")
+                        (button "Enable both-arm hold")
                             .RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         waitFor "Arms mode did not prepare current-pose hold" (fun () ->
@@ -1078,18 +1128,8 @@ module ViewTests =
                         // Exercise the real one-click path through the app, planning
                         // host, adapter validation, Start and execution receipts.
                         let beforeNudge = window.ArmSnapshot.Telemetry.Value.Measured.Left[4]
-                        (button "Setup").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        (button "Robot").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
                         Dispatcher.UIThread.RunJobs()
-
-                        for name in [ "SetupAdvanced"; "JointControls" ] do
-                            let group =
-                                window.GetVisualDescendants()
-                                |> Seq.pick (function
-                                    | :? Expander as item when item.Name = name -> Some item
-                                    | _ -> None)
-
-                            group.IsExpanded <- true
-                            Dispatcher.UIThread.RunJobs()
 
                         let jointRow =
                             window.GetVisualDescendants()
@@ -1132,7 +1172,9 @@ module ViewTests =
                                 | :? Button as item -> string item.Content = "+" && item.IsEnabled
                                 | _ -> false))
 
-                        (button "Wheels").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        (button "Base & lift").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        Dispatcher.UIThread.RunJobs()
+                        (button "Enable Wheels").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         waitFor "Wheels mode did not establish current-pose hold" (fun () ->
                             window.ArmSnapshot.Telemetry
@@ -1144,7 +1186,7 @@ module ViewTests =
                             window.ArmSnapshot.Telemetry
                             |> Option.exists (fun arm -> arm.Phase = HoldingArms))
 
-                        (button "Set pose").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        (button "Base & lift").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
                         Dispatcher.UIThread.RunJobs()
 
                         let expander =
@@ -1189,7 +1231,7 @@ module ViewTests =
                             |> Option.get
                         )
 
-                        (button "← Back").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+                        (button "Joints").RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
 
                         Assert.DoesNotContain(
                             window.GetVisualDescendants(),
@@ -1475,7 +1517,7 @@ module ViewTests =
                             Stage = PolicyDisconnected }
                     Workspace =
                         { initial.Workspace with
-                            Page = SetupPage
+                            Page = ManualPage
                             Compact = width < 1200. }
                     PosePanel =
                         { initial.PosePanel with
@@ -1563,7 +1605,7 @@ module ViewTests =
                         | :? ScrollViewer as item when
                             item.GetVisualDescendants()
                             |> Seq.exists (function
-                                | :? Expander as group -> group.Name = "JointControls"
+                                | :? Grid as grid -> grid.Name = "joint-LeftArm-Wrist1"
                                 | _ -> false)
                             ->
                             Some item

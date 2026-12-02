@@ -7,8 +7,19 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 
+module TableReadyElbowSpeed =
+    let defaults = 0.015
+    let choices = [ for milliradians in 10..5..50 -> float milliradians / 1000. ]
+
+    let require value =
+        if not (List.contains value choices) then
+            invalidArg "value" "Select a supported Table Ready elbow speed."
+
+        value
+
 type PlanningOptions =
-    { Workers: int
+    { TableReadyElbowRadPerSec: float
+      Workers: int
       MaxSearchSeconds: float }
 
 type PlanningProgress =

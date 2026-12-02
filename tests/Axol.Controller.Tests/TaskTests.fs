@@ -995,6 +995,13 @@ module TaskUiTests =
                           Page = ManualPage } } ]
 
         for name, model in states do
+            let model =
+                if name.StartsWith("manual") then
+                    { model with
+                        RobotSection = RobotBaseAndLift }
+                else
+                    model
+
             for width, height in [ 1360., 940.; 1000., 730.; 1600., 760. ] do
                 let model =
                     { model with
@@ -2852,8 +2859,8 @@ module OperatorArmDisconnectTests =
                             Enabled = true } }
 
         match WorkspaceView.tabMessage wheels TasksPage with
-        | Operator(RequestOperator(SelectOperatorMode ArmsMode)) -> ()
-        | other -> failwithf "Wheel-to-arms transition skipped parking: %A" other
+        | Work(SelectWorkspacePage TasksPage) -> ()
+        | other -> failwithf "Task navigation sent a mode command: %A" other
 
         let pending =
             { readOnly with
@@ -2862,8 +2869,8 @@ module OperatorArmDisconnectTests =
                         Stage = OperatorPreparing WheelsMode } }
 
         match WorkspaceView.tabMessage pending TasksPage with
-        | Operator(RequestOperator(SelectOperatorMode ArmsMode)) -> ()
-        | other -> failwithf "Pending wheel transition was not stopped: %A" other
+        | Work(SelectWorkspacePage TasksPage) -> ()
+        | other -> failwithf "Task navigation sent a mode command: %A" other
 
     [<Theory>]
     [<InlineData(false)>]
@@ -3896,14 +3903,24 @@ module EndpointToleranceViewTests =
                             | :? ComboBox as c when c.Name = "EndpointJointTolerance" -> Some c
                             | _ -> None)
 
+                    let speed =
+                        window.GetVisualDescendants()
+                        |> Seq.pick (function
+                            | :? ComboBox as c when c.Name = "TableReadyElbowSpeed" -> Some c
+                            | _ -> None)
+
+                    Assert.Equal("0.015", string speed.SelectedItem)
+                    Assert.Equal(not online, speed.IsEnabled)
                     Assert.Equal("0.60", string choice.SelectedItem)
                     Assert.Equal(not online, choice.IsEnabled)
                     Assert.True(choice.Bounds.Width > 0. && choice.Bounds.Height > 0.)
                     Assert.Empty messages
 
                     if not online then
+                        speed.SelectedIndex <- 2
                         choice.SelectedIndex <- 13
                         Dispatcher.UIThread.RunJobs()
+                        Assert.Contains(TableReadyElbowSpeedChanged 0.020, messages)
                         Assert.Contains(EndpointJointToleranceChanged 0.75, messages)
                 finally
                     window.Close()
@@ -3983,6 +4000,44 @@ module IkProgressAuthorityTests =
         Assert.Empty effects
 
     [<Fact>]
+    let ``Pending preview shows its rejection after operator token changes`` () =
+        let initial = TaskFixtures.started ContinuousTask
+        let current = Guid.NewGuid()
+        let token = Guid.NewGuid()
+
+        let waiting =
+            { initial with
+                Operator =
+                    { initial.Operator with
+                        Token = Some token
+                        Request = Some current
+                        Notice = "Preparing preview…" } }
+
+        let rejected id replyToken =
+            JsonSerializer.Serialize
+                {| kind = "task_operator"
+                   version = 1
+                   stage = "failed"
+                   token = replyToken
+                   request_id = id
+                   reason = "Robot rejected the preview" |}
+
+        for replyToken in [ None; Some(Guid.NewGuid()) ] do
+            let update id =
+                OperatorControls.update (OperatorWire(rejected id replyToken)) waiting
+
+            let failed, effects = update (Some current)
+            Assert.Equal(OperatorProblem "Robot rejected the preview", failed.Operator.Stage)
+            Assert.Equal("Robot rejected the preview", failed.Operator.Notice)
+            Assert.True(failed.Operator.Request.IsNone)
+            Assert.Empty effects
+
+            for id in [ None; Some(Guid.NewGuid()) ] do
+                let unchanged, effects = update id
+                Assert.Equal(waiting, unchanged)
+                Assert.Empty effects
+
+    [<Fact>]
     let ``Task rejection clears authority and old preview failures cannot replace a fresh request`` () =
         let initial = TaskFixtures.started ContinuousTask
         let run = initial.Workspace.Run.Value
@@ -4058,3 +4113,41 @@ module IkProgressAuthorityTests =
         Assert.Contains("1.2 mm", moving.Workspace.Notice)
         Assert.Contains("3.4 mm", moving.Workspace.Notice)
         Assert.Equal(initial.Workspace.CycleReport, moving.Workspace.CycleReport)
+
+module TaskDeadlineTests =
+    [<Fact>]
+    let ``task deadline fires once while UI is stalled and stale run wake cannot issue effects`` () =
+        let model = TaskFixtures.started ContinuousTask
+        let run = model.Workspace.Run.Value
+        let due = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 20L
+
+        let workspace =
+            { model.Workspace with
+                Run =
+                    Some
+                        { run with
+                            Pipeline = RetryTaskObservationAt(due, "camera") } }
+
+        use wake = new Threading.AutoResetEvent(false)
+
+        use timer =
+            new TaskDeadlineTimer(fun id _ _ ->
+                if id = run.Id then
+                    wake.Set() |> ignore)
+
+        timer.Update workspace
+        Assert.True(wake.WaitOne(TimeSpan.FromSeconds 3.))
+        timer.Update workspace
+        Assert.False(wake.WaitOne(TimeSpan.FromMilliseconds 150.))
+        let current = { model with Workspace = workspace }
+        let _, stale = TaskState.update (ScheduledTaskWake(Guid.NewGuid(), due)) current
+        Assert.Empty(stale)
+        let _, effects = TaskState.update (ScheduledTaskWake(run.Id, due)) current
+
+        Assert.Contains(
+            effects,
+            fun effect ->
+                match effect with
+                | CaptureTaskObservation(id, _) -> id = run.Id
+                | _ -> false
+        )

@@ -274,6 +274,7 @@ module PreparationUiTests =
 
                 model <-
                     { model with
+                        RobotSection = RobotBaseAndLift
                         PosePanel = { model.PosePanel with IsOpen = false }
                         Workspace =
                             { model.Workspace with
@@ -292,26 +293,20 @@ module PreparationUiTests =
                                 Page = SetupPage }
                         PosePanel =
                             { model.PosePanel with
-                                Expanded = set [ "SetupAdvanced" ] } }
+                                Expanded = set [ "SetupGuards" ] } }
 
                 render ()
                 reachable "TipHeightOff"
                 reachable "TipHeightOn"
 
-                Assert.DoesNotContain(
-                    window.GetVisualDescendants(),
-                    function
-                    | :? TextBox as box -> box.Name = "WorkspaceTableFootprint"
-                    | _ -> false
-                )
+                let footprintIsVisible =
+                    window.GetVisualDescendants()
+                    |> Seq.exists (function
+                        | :? TextBox as box -> box.Name = "WorkspaceTableFootprint"
+                        | _ -> false)
 
-                model <-
-                    { model with
-                        PosePanel =
-                            { model.PosePanel with
-                                Expanded = Set.add "SetupMeasuredTable" model.PosePanel.Expanded } }
-
-                render ()
+                Assert.Equal(model.Workspace.TableMode = MeasuredTable, footprintIsVisible)
+                reachable "MeasuredResponseGuardOff"
                 reachable "TableModelOff"
                 reachable "TableModelMeasured"
 

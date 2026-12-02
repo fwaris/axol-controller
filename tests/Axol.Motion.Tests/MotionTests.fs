@@ -1962,8 +1962,10 @@ module FingertipFloorTests =
 
                 Assert.True(2. * acos (min 1. (abs relative.W)) <= Math.PI / 180.)
 
-    [<Fact>]
-    let ``Surface proof checks between samples and honors cancellation`` () =
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let ``Surface proof checks between samples and honors cancellation`` useRust =
         let frames = MotionModel.frames Fixture.model measured
 
         let provider (q: float list) =
@@ -1979,6 +1981,7 @@ module FingertipFloorTests =
 
         let model =
             { Fixture.model with
+                RustNumerics = useRust
                 MinimumTipHeight = Some 0.451
                 FrameProvider = Some provider }
 

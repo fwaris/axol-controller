@@ -178,7 +178,7 @@ module CartesianPlanner =
                     check ()
 
                     match
-                        Solver.solve
+                        NativeIk.solve
                             options
                             chain
                             { desired with

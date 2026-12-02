@@ -82,13 +82,13 @@ geometry, validation and playback helpers are separate modules. See
 
 ## Remote arm authority
 
-Arms and Wheels share the **remote link timeout** in **Setup → Connection**:
+Arms and Wheels share the **Movement authority timeout** in **Setup → Guards**:
 100–2,000 ms, default **500 ms**. The choice is saved automatically and applies
 on reconnect, so both adapters use the same session-bound budget. Higher values
 tolerate longer delivery gaps and also permit a longer interval before stopping
-after link loss. Arm authority is renewed every 20 ms on a
-separate authenticated `/authority` WebSocket beside `/arms`. Heartbeats continue
-while command acknowledgements are pending. Ongoing arm input age and network
+after link loss. Eligible arm control requests carry renewals of the current movement lease. A
+20 ms service timer sends fallback renewals on the authenticated `/authority`
+channel when control acknowledgements stall. Ongoing arm input age and network
 delivery share one budget from capture, including while dragging/resizing the
 window. Repeated heartbeats cannot extend an old input sample. Robot checks
 independently enforce input age plus remaining lease time within that budget;
@@ -209,7 +209,7 @@ acceptance restriction on moving-start task joins.
 
 Hardware validation is required on the installed robot before relying on motion behavior: confirm settings/CAN mapping, wheel signs with short low-speed forward/strafe/turn trials, parking, key release, Stop, focus loss, SSH loss, adapter/process termination, and measured stopping distances. Use a clear level area with secured arms and a human operator. Initial development and automated tests do not constitute a hardware validation.
 
-Cosmos3 Edge can now propose bounded arm pose actions. See [the arm operator guide](docs/ARM_CONTROLLER.md) for Enable Arms, measured-pose capture, Cosmos settings, plan review, and explicit Start. Stop retains arm holding torque; wheel driving is locked while arm mode is active. Supervised navigation hold is documented in [COSMOS_NAVIGATION.md](docs/COSMOS_NAVIGATION.md). Autonomous navigation and object-aware lifting remain future work.
+Cosmos3 Edge can now propose bounded arm pose actions. See [the arm operator guide](docs/ARM_CONTROLLER.md) for Enable Arms, Cosmos settings, plan review, and explicit Start. Stop retains arm holding torque; wheel driving is locked while arm mode is active. Supervised navigation hold is documented in [COSMOS_NAVIGATION.md](docs/COSMOS_NAVIGATION.md). Autonomous navigation and object-aware lifting remain future work.
 
 ## Layout
 
@@ -274,7 +274,7 @@ Two reusable [default ready poses](docs/DEFAULT_POSES.md) are available in Tasks
 
 Open **Set pose** from Tasks or Manual controls. **Poses** offers VR ready and Table ready;
 **Position robot** guides front carry, driving, parking, and table readiness. **Advanced**
-contains saved poses, joint controls, Cosmos, and SDK recovery. The panel shows only the
+contains joint controls, Cosmos requests, and diagnostics. Configure the Cosmos endpoint and model under **Settings → Cosmos**. The panel shows only the
 current step, with technical information under Details. Review bounds and explicit
 Enable hold / Plan / Start actions remain separate. Back preserves task drafts and active
 workflow state. See [Default ready poses](docs/DEFAULT_POSES.md).

@@ -17,7 +17,7 @@ type private ArmJob =
       Remote: ArmRemoteAuthority }
 
 type private ArmSession =
-    | ArmIdle of string
+    | ArmIdle of string * ArmStartupInspection option
     | ArmOpening of ArmJob
     | ArmOnline of ArmJob * ArmTelemetry * ArmCommand option
     | ArmClosing of ArmJob * AsyncReplyChannel<unit> list
@@ -25,7 +25,7 @@ type private ArmSession =
 type private ArmMessage =
     | OpenArms of ArmAccess * bool * RemoteLinkTimeout * AsyncReplyChannel<unit>
     | ArmFeedback of Guid * ArmTelemetry * string option
-    | ArmEnded of Guid * string
+    | ArmEnded of Guid * string * ArmStartupInspection option
     | QueueArmCommand of ArmCommand
     | TryQueueArmCommand of ArmCommand * AsyncReplyChannel<Result<unit, string>>
     | RevokeArmMovementAuthority
@@ -99,6 +99,27 @@ module private ArmWire =
                   "task_operator_splay_move" ]
         | _ -> false
 
+    let poseRequest =
+        function
+        | TaskCommand("task_operator_pose", raw) ->
+            try
+                use doc = JsonDocument.Parse(raw)
+                let root = doc.RootElement
+
+                match root.TryGetProperty "destination", root.TryGetProperty "request_id" with
+                | (true, destination), (true, id) when
+                    destination.ValueKind = JsonValueKind.String
+                    && id.ValueKind = JsonValueKind.String
+                    ->
+                    match destination.GetString(), id.TryGetGuid() with
+                    | ("vr_ready" | "table_ready" | "table_ready_splayed"), (true, request) when request <> Guid.Empty ->
+                        Some request
+                    | _ -> None
+                | _ -> None
+            with :? JsonException ->
+                None
+        | _ -> None
+
     // As with the base handshake, validate outside the resumable continuation
     // to avoid the pinned compiler's invalid Debug IL for an inline raise.
     let requireHello simulation (reply: ArmReply) =
@@ -111,6 +132,8 @@ module private ArmWire =
 
         if reply.Status.Simulation <> simulation then
             raise (IOException "Arm adapter mode does not match this app session.")
+
+    exception StartupInspection of string * ArmStartupInspection
 
     let receive (socket: Axol.LiveKit.SessionSocket) token =
         task {
@@ -131,9 +154,14 @@ module private ArmWire =
 
                 finished <- result.EndOfMessage
 
-            match ArmProtocol.decode (stream.ToArray()) with
+            let bytes = stream.ToArray()
+
+            match ArmProtocol.decode bytes with
             | Ok reply -> return reply
-            | Error error -> return raise (IOException error)
+            | Error error ->
+                match ArmProtocol.tryStartupInspection bytes with
+                | Some sample -> return raise (StartupInspection(error, sample))
+                | None -> return raise (IOException error)
         }
 
 type private ArmLiveFeed =
@@ -160,7 +188,8 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
 
     let snapshot =
         function
-        | ArmIdle reason -> ArmsOffline reason
+        | ArmIdle(reason, Some sample) -> ArmsInspected(reason, sample)
+        | ArmIdle(reason, None) -> ArmsOffline reason
         | ArmOpening _ -> ArmsConnecting
         | ArmOnline(_, value, _) -> ArmsConnected value
         | ArmClosing _ -> ArmsOffline "Ending arm connection; torque is retained"
@@ -170,7 +199,7 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
     let feedGate = obj ()
 
     let mutable feed =
-        { Snapshot = snapshot (ArmIdle "Connect to read arm positions; wheels and arms stay disarmed")
+        { Snapshot = snapshot (ArmIdle("Connect to read arm positions; wheels and arms stay disarmed", None))
           Input = ArmAuthority.empty
           Remote = None }
 
@@ -208,6 +237,7 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                     Func<Task>(fun () ->
                         (task {
                             let mutable reason = "Arms disconnected; torque retained"
+                            let mutable inspection = None
 
                             try
                                 use handshake =
@@ -253,17 +283,26 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                                     | Some(state, command, authority, grant) ->
                                         sequence <- sequence + 1L
 
+                                        let renewal =
+                                            match command with
+                                            | ArmStatus
+                                            | TaskCommand(("task_predict" | "task_observe"), _) ->
+                                                job.Remote.ControlRenewal()
+                                            | _ -> None
+
                                         let bytes =
-                                            match grant with
-                                            | Some value ->
+                                            match grant, renewal with
+                                            | Some value, _ ->
                                                 ArmProtocol.encodeRemote value state sequence authority command
-                                            | None -> ArmProtocol.encode state sequence authority command
+                                            | _, Some(value, age, _) ->
+                                                ArmProtocol.encodeRenewal value age state sequence authority command
+                                            | _ -> ArmProtocol.encode state sequence authority command
 
                                         use budget =
                                             CancellationTokenSource.CreateLinkedTokenSource job.Cancellation.Token
 
                                         // Stationary planning/status can be delayed by SDK startup.
-                                        // Status and task pulses cannot renew negotiated independent authority.
+                                        // Only an explicit lease envelope on an accepted request can renew authority.
                                         // A slow monitoring reply must not close its healthy authority channel.
                                         // Movement/Start replies retain their negotiated bounded allowance.
                                         let timeout =
@@ -328,6 +367,8 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                                                   BudgetMilliseconds = timeout.TotalMilliseconds
                                                   Rejected = reply.Error.IsSome })
 
+                                        job.Remote.ControlFeedback(reply, renewal)
+                                        job.Remote.Observe(reply)
                                         inbox.Post(ArmFeedback(job.Id, reply.Status, reply.Error))
 
                                         reply.Policy
@@ -336,6 +377,9 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                                         do! Task.Delay(20, job.Cancellation.Token)
                             with
                             | :? OperationCanceledException when job.Cancellation.IsCancellationRequested -> ()
+                            | ArmWire.StartupInspection(error, sample) ->
+                                reason <- error
+                                inspection <- Some sample
                             | error -> reason <- "Arm connection ended: " + error.Message
 
                             do! job.Remote.StopAsync()
@@ -354,7 +398,7 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                                 ()
 
                             job.Socket.Dispose()
-                            inbox.Post(ArmEnded(job.Id, reason))
+                            inbox.Post(ArmEnded(job.Id, reason, inspection))
                         }
                         :> Task))
                 )
@@ -450,6 +494,7 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                                 | Some command -> command
                                 | None when
                                     value.Phase = MovingArms
+                                    && not (job.Remote.HasPoseGrant(value.Generation, value.Epoch))
                                     && not (
                                         ArmAuthority.freshForRemoteLink
                                             job.Remote.RemoteTimeout
@@ -465,7 +510,13 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                             // revokes this exact grant, even before its control acknowledgement.
                             let command, grant =
                                 if ArmWire.starts command then
-                                    match job.Remote.TryBegin(value.Epoch, authority) with
+                                    match
+                                        job.Remote.TryBegin(
+                                            value.Epoch,
+                                            authority,
+                                            ?poseRequest = ArmWire.poseRequest command
+                                        )
+                                    with
                                     | Ok grant -> command, Some grant
                                     | Error reason ->
                                         inbox.Post(ArmFeedback(job.Id, value, Some reason))
@@ -478,25 +529,25 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                         | _, NextArmCommand(_, reply) ->
                             reply.Reply None
                             state
-                        | ArmIdle _, CloseArms reply ->
+                        | ArmIdle(reason, _), CloseArms reply ->
                             reply.Reply()
-                            state
+                            ArmIdle(reason, None)
                         | ArmOpening job, CloseArms reply
                         | ArmOnline(job, _, _), CloseArms reply ->
                             job.Cancellation.Cancel()
                             ArmClosing(job, [ reply ])
                         | ArmClosing(job, waiters), CloseArms reply -> ArmClosing(job, reply :: waiters)
-                        | ArmOpening job, ArmEnded(id, reason)
-                        | ArmOnline(job, _, _), ArmEnded(id, reason) when id = job.Id ->
+                        | ArmOpening job, ArmEnded(id, reason, sample)
+                        | ArmOnline(job, _, _), ArmEnded(id, reason, sample) when id = job.Id ->
                             job.Cancellation.Dispose()
-                            ArmIdle reason
-                        | ArmClosing(job, waiters), ArmEnded(id, reason) when id = job.Id ->
+                            ArmIdle(reason, sample)
+                        | ArmClosing(job, waiters), ArmEnded(id, reason, _) when id = job.Id ->
                             job.Cancellation.Dispose()
 
                             for reply in waiters do
                                 reply.Reply()
 
-                            ArmIdle reason
+                            ArmIdle(reason, None)
                         | _ -> state
                     // UI telemetry is sampled at 10 Hz by the caller; reads never emit.
                     let current = snapshot next
@@ -522,7 +573,7 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                     return! loop next
                 }
 
-            loop (ArmIdle "Connect to read arm positions; wheels and arms stay disarmed"))
+            loop (ArmIdle("Connect to read arm positions; wheels and arms stay disarmed", None)))
 
     member _.Changed = changed.Publish
     member _.StatusChanged = statusChanged.Publish
@@ -567,3 +618,36 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
     member _.DisconnectAsync() =
         revoke ()
         agent.PostAndAsyncReply CloseArms |> Async.StartAsTask :> Task
+
+    member this.ParkForOperatorAsync(runtime: ControllerRuntime) =
+        let initial = this.Snapshot.Telemetry
+        this.Stop()
+        let parking = runtime.ParkPositioningAsync()
+
+        backgroundTask {
+            let! parked = parking
+
+            let held =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let observe (sample: ArmSnapshot) =
+                match sample.Telemetry with
+                | Some arm when
+                    (initial
+                     |> Option.forall (fun previous ->
+                         arm.Generation = previous.Generation && arm.Epoch > previous.Epoch))
+                    && (arm.Phase = HoldingArms || arm.Phase = ReadOnlyArms)
+                    && Stopwatch.GetElapsedTime(arm.CapturedAt).TotalMilliseconds < 500.
+                    ->
+                    held.TrySetResult() |> ignore
+                | _ -> ()
+
+            use subscription = changed.Publish.Subscribe observe
+            observe this.Snapshot
+
+            try
+                do! held.Task.WaitAsync(TimeSpan.FromSeconds 10.)
+                return parked
+            with :? TimeoutException ->
+                return Error "Arm stop was not acknowledged; retry mode selection."
+        }

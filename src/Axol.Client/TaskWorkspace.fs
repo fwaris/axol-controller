@@ -273,6 +273,26 @@ module DiagnosticVerbosity =
         |> List.tryPick (fun (level, name) -> if name = text then Some level else None)
         |> Option.defaultValue LogInformation
 
+type TaskProgressGuards =
+    { MeasuredResponse: bool
+      Negligible: bool
+      Reversing: bool
+      Rejections: bool }
+
+module TaskProgressGuards =
+    let defaults =
+        { MeasuredResponse = true
+          Negligible = true
+          Reversing = true
+          Rejections = true }
+
+    let wire guards =
+        {| version = 2
+           measured_response = guards.MeasuredResponse
+           negligible = guards.Negligible
+           reversing = guards.Reversing
+           rejections = guards.Rejections |}
+
 type TaskWorkspace =
     { Page: WorkspacePage
       Preparation: PreparationState
@@ -288,6 +308,8 @@ type TaskWorkspace =
       ContinuitySupported: bool
       CartesianSupported: bool
       CartesianContinuitySupported: bool
+      ProgressGuards: TaskProgressGuards
+      ProgressGuardsSupported: bool
       SequentialSupported: bool
       CartesianStrategy: TaskExecutionStrategy
       CycleReport: string
@@ -341,6 +363,7 @@ type WorkspaceMessage =
     | StartPreparedTask of Guid
     | StartSingleTask of Guid
     | PreviewContinuousTask of Guid
+    | TaskProgressGuardsChanged of TaskProgressGuards
     | TaskStrategyChanged of TaskExecutionStrategy
     | CycleEvidenceWritten of Result<unit, string>
     | VisualizeTask of Guid
@@ -357,6 +380,8 @@ type WorkspaceMessage =
     | VerifierModelChanged of string
     | CheckTaskServices
     | TaskServicesChecked of string * string * string * ServiceReadiness * Result<unit, string>
+    | WorkspaceDisplayClock of int64
+    | ScheduledTaskWake of run: Guid * timestamp: int64
     | TaskClock of int64
     | TaskWireReceived of string
     | TaskCommandQueued of Guid * string * Result<unit, string>
@@ -556,6 +581,8 @@ module TaskWorkspace =
           ContinuitySupported = false
           CartesianSupported = false
           CartesianContinuitySupported = false
+          ProgressGuards = TaskProgressGuards.defaults
+          ProgressGuardsSupported = false
           SequentialSupported = false
           CartesianStrategy = ObserveMoveHold
           CycleReport = ""
@@ -832,6 +859,10 @@ module TaskWorkspaceStore =
                    show_raw_actions = workspace.ShowRawActions
                    diagnostic_verbosity = DiagnosticVerbosity.name workspace.DiagnosticVerbosity
                    task_table_mode = TaskTableMode.wire workspace.TableMode
+                   stop_measured_response = workspace.ProgressGuards.MeasuredResponse
+                   stop_negligible = workspace.ProgressGuards.Negligible
+                   stop_reversing = workspace.ProgressGuards.Reversing
+                   stop_rejections = workspace.ProgressGuards.Rejections
                    minimum_tip_height_enabled = workspace.TipHeightEnabled
                    continuous_default = (workspace.DraftMode = ContinuousTask)
                    automatic_completion = (workspace.CompletionMode = DetectCompletion)
@@ -918,6 +949,11 @@ module TaskWorkspaceStore =
                         |> Option.map DiagnosticVerbosity.parse
                         |> Option.defaultValue LogInformation
                     | _ -> LogInformation
+                ProgressGuards =
+                    { MeasuredResponse = preference "stop_measured_response" true
+                      Negligible = preference "stop_negligible" true
+                      Reversing = preference "stop_reversing" true
+                      Rejections = preference "stop_rejections" true }
                 TipHeightEnabled = preference "minimum_tip_height_enabled" false
                 TableMode =
                     match root.TryGetProperty "task_table_mode" with

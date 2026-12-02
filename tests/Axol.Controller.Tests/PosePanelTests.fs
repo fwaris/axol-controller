@@ -81,6 +81,10 @@ module PosePanelTests =
 
         let visible =
             { initial with
+                RobotSection = RobotBaseAndLift
+                Workspace =
+                    { initial.Workspace with
+                        Page = ManualPage }
                 Runtime =
                     { initial.Runtime with
                         Robot = Some robot }
@@ -89,7 +93,7 @@ module PosePanelTests =
                         Supported = true }
                 PosePanel =
                     { initial.PosePanel with
-                        IsOpen = true
+                        IsOpen = false
                         Expanded = Set.singleton "CenterLift" } }
 
         let start model =
@@ -169,10 +173,7 @@ module PosePanelTests =
 
         Assert.Empty(refresh checking |> snd)
 
-        let _, closed =
-            refresh
-                { held with
-                    PosePanel = { held.PosePanel with IsOpen = false } }
+        let _, closed = refresh { held with RobotSection = RobotJoints }
 
         Assert.Contains(FreezeTaskTransports, closed)
 

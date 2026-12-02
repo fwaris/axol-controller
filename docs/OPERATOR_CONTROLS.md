@@ -46,8 +46,7 @@ See [scene override protocol](ARM_CONTROLLER.md#simple-set-pose-scene-override).
 
 Selection alone commands nothing. Before starting a returned pose plan, the adapter waits up to 100 ms for a sensor packet captured after planning and rechecks the session, authority, posture and environment. The execution watchdog starts when movement is committed. An immediate stop clears Planning and displays its reason even when the UI never sampled a Moving state. Local feedback must still be no older than 100 ms. When a pose fails, Copy diagnostics includes the feedback ages around a refresh attempt and the exact age at rejection. Both destinations and minimum-forward-clearance
 planning are unchanged. Advanced saved/joint/hand plans use the same selected
-environment model and a separate explicit Move action. **Fold arms** remains an
-optional advanced operation; it is not a prerequisite for driving.
+environment model and a separate explicit Move action.
 
 Table ready retractions over 10 mm lift each retracting arm before transferring them toward the selected
 pose, then settle at its exact calibrated joint target. The lift may use sideways
@@ -93,8 +92,8 @@ from the operator interface.
 Motion uses [direct vLLM serving](POLICY_SERVING.md) at `http://127.0.0.1:8009`;
 the former gateway endpoint migrates automatically.
 
-Connection settings and Advanced groups contain model endpoints, table geometry,
-saved poses, joint controls, recovery, and diagnostics. Required model health is
+Settings contains the connection, table geometry and model endpoints. Use
+**Settings → Cosmos** for the Cosmos server URL and served model name. Required model health is
 checked automatically at Start. One chunk checks only its motion service;
 Continuous also needs only the action model by default. To enable automatic goal
 detection, choose **Setup → Advanced → Models → Continuous completion → Automatic
@@ -120,7 +119,7 @@ Operator capabilities are negotiated on the arm and wheel adapters. Current-pose
 wheel hold has its own token/session/model/epoch/pose-digest binding, including
 enabled gripper targets; it never impersonates a certified carry pose. Changed
 bindings, local feedback older than 100 ms, faults or arm error above 2 degrees
-stop/disarm driving. **Setup → Connection → Remote link timeout** sets one
+stop/disarm driving. **Setup → Guards → Movement authority timeout** sets one
 shared Arms/Wheels budget from 100 to 2,000 ms (default 500 ms). It is saved
 automatically and applied on reconnect; it cannot change a live session's
 movement authority. Higher values tolerate longer remote delivery gaps but

@@ -100,7 +100,7 @@ module PolicyTests =
     [<InlineData(0)>]
     [<InlineData(1)>]
     [<InlineData(2)>]
-    let ``native F# preprocessing matches pinned PyTorch within one RGB level`` case =
+    let ``native preprocessing matches pinned PyTorch within one RGB level`` case =
         let actual =
             PolicyImages.prepare "Test native camera order." (PolicyFixtures.views case) CancellationToken.None
 
@@ -673,3 +673,85 @@ module PredictionDiagnosticsTests =
         finally
             if System.IO.Directory.Exists folder then
                 System.IO.Directory.Delete(folder, true)
+
+module RustPolicySettingsTests =
+    [<Fact>]
+    let ``desktop sends controller sampling settings through the Rust worker`` () =
+        task {
+            use reservation = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0)
+            reservation.Start()
+            let port = (reservation.LocalEndpoint :?> IPEndPoint).Port
+            reservation.Stop()
+            let endpoint = $"http://127.0.0.1:{port}"
+            use server = new HttpListener()
+            server.Prefixes.Add(endpoint + "/")
+            server.Start()
+            use budget = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+
+            let settings =
+                { BackendSettings.defaults with
+                    InferenceSteps = 9
+                    Seed = 79
+                    FlowShift = 3.5
+                    GuidanceScale = 1.25
+                    PollIntervalMs = 7 }
+
+            let serve =
+                task {
+                    for _ in 1..3 do
+                        let! context = server.GetContextAsync().WaitAsync(budget.Token)
+                        let response = context.Response
+
+                        let! json =
+                            task {
+                                match context.Request.RawUrl with
+                                | "/v1/axol/contract" ->
+                                    response.StatusCode <- 404
+                                    return "{}"
+                                | "/v1/models" ->
+                                    return
+                                        JsonSerializer.Serialize {| data = [ {| id = PolicyEndpoint.servedModel |} ] |}
+                                | "/v1/videos" ->
+                                    use reader = new StreamReader(context.Request.InputStream)
+                                    let! body = reader.ReadToEndAsync(budget.Token)
+
+                                    for field in
+                                        [ "\"num_inference_steps\":9"
+                                          "\"guidance_scale\":1.25"
+                                          "\"flow_shift\":3.5"
+                                          "\"seed\":79" ] do
+                                        Assert.Contains(field, body)
+
+                                    return
+                                        JsonSerializer.Serialize
+                                            {| id = "sample"
+                                               model = PolicyEndpoint.servedModel
+                                               status = "completed"
+                                               action = PolicyFixtures.values |}
+                                | path -> return failwithf "Unexpected model route %s" path
+                            }
+
+                        let bytes = System.Text.Encoding.UTF8.GetBytes json
+                        response.ContentLength64 <- int64 bytes.Length
+                        do! response.OutputStream.WriteAsync(bytes, budget.Token)
+                        response.Close()
+                }
+
+            use http = new HttpClient()
+            use observation = JsonDocument.Parse "{}"
+
+            let request =
+                PolicyVllm.predictDesktop
+                    settings
+                    false
+                    http
+                    endpoint
+                    observation.RootElement
+                    PolicyFixtures.state
+                    PolicyFixtures.prepared
+                    budget.Token
+
+            do! Task.WhenAll([| serve :> Task; request :> Task |])
+            let! result = request
+            Assert.Equal<float list list>(PolicyFixtures.values, result.Actions)
+        }

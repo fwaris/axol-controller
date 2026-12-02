@@ -173,9 +173,11 @@ module TableReadyLiftTests =
 
 
     [<Theory>]
-    [<InlineData(false)>]
-    [<InlineData(true)>]
-    let ``Clear-scene override can raise recorded VR ready to splayed Table ready`` interrupted =
+    [<InlineData(false, true, 0.015)>]
+    [<InlineData(false, false, 0.015)>]
+    [<InlineData(false, false, 0.020)>]
+    [<InlineData(true, true, 0.015)>]
+    let ``Clear-scene override can raise recorded VR ready to splayed Table ready`` interrupted withHeight elbowSpeed =
         let model = model ()
 
         let start =
@@ -213,12 +215,18 @@ module TableReadyLiftTests =
             else
                 start
 
-        let action = action model
+        let fields = MotionResult.raw (action model)
+
+        if not withHeight then
+            fields.AsObject().Remove("table_ready_goal_height") |> ignore
+
+        let action = MotionResult.element fields
         let request = Fixture.json {| start = start; action = action |}
 
         let result =
             MotionPlanning.plan
-                MotionPlanning.defaults
+                { MotionPlanning.defaults with
+                    TableReadyElbowRadPerSec = elbowSpeed }
                 model
                 request
                 (Fixture.element {| default_contact_threshold = 6. |})
@@ -243,9 +251,14 @@ module TableReadyLiftTests =
 
         for a, b in List.pairwise path do
             for joint in [ 3; 10 ] do
-                Assert.InRange(abs (b[joint] - a[joint]) * 120., 0., 0.015001)
+                Assert.InRange(abs (b[joint] - a[joint]) * 120., 0., elbowSpeed + 0.000001)
 
-        Assert.InRange(result.GetProperty("duration").GetDouble(), 1., 600.)
+        let maximum =
+            if withHeight then 600.
+            elif elbowSpeed = 0.020 then 220.
+            else 300.
+
+        Assert.InRange(result.GetProperty("duration").GetDouble(), 1., maximum)
 
     [<Fact>]
     let ``Previous scene override version cannot authorize expanded scene routing`` () =

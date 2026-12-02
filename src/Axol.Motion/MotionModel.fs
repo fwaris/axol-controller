@@ -32,7 +32,8 @@ module SurfacePolicy =
     let GeometryId = "b671d9f0ffdd49342019ab4b5882f5cf2cf6cbd7c923db82cfec72bd7ca72e01"
 
 type MotionModel =
-    { Id: string
+    { RustNumerics: bool
+      Id: string
       ProfileId: string
       Simulation: bool
       NativeJoints: string list
@@ -189,7 +190,10 @@ module MotionModel =
                   if not clear then
                       struct (labels[rule.First],
                               labels[rule.Second],
-                              Collision.distance first second,
+                              (if model.RustNumerics then
+                                   NativeCollision.capsule first second
+                               else
+                                   Collision.distance first second),
                               rule.MinimumDistance) ]
 
         let boxes =
@@ -204,9 +208,14 @@ module MotionModel =
 
                   let distance =
                       if broadPhase then
-                          SdkBodyCollision.distanceIfNear capsule pose box.HalfExtent rule.MinimumDistance
+                          SdkBodyCollision.distanceIfNear
+                              model.RustNumerics
+                              capsule
+                              pose
+                              box.HalfExtent
+                              rule.MinimumDistance
                       else
-                          ValueSome(SdkBodyCollision.distance capsule pose box.HalfExtent)
+                          ValueSome(SdkBodyCollision.distance model.RustNumerics capsule pose box.HalfExtent)
 
                   match distance with
                   | ValueSome separation -> struct (labels[rule.First], box.Name, separation, rule.MinimumDistance)
@@ -232,7 +241,12 @@ module MotionModel =
             configured
         else
             let report q =
-                let measurements = Model.frames model.Robot q |> collisionMeasurements configured
+                let measurements =
+                    (if model.RustNumerics then
+                         frames configured (model.NativeJoints |> List.map (fun name -> Map.find name q))
+                     else
+                         Model.frames model.Robot q)
+                    |> collisionMeasurements configured
 
                 if measurements |> List.exists (fun struct (_, _, d, _) -> not (Double.IsFinite d)) then
                     Error "Invalid SDK collision distance"
@@ -270,7 +284,7 @@ module MotionModel =
 
     /// Authenticate the immutable model definition by its exact serialized bytes;
     /// all geometry and per-pair rules participate in this fingerprint.
-    let load (cacheRoot: string) (envelope: JsonElement) : MotionModel =
+    let loadWithIk useRust (cacheRoot: string) (envelope: JsonElement) : MotionModel =
         let fingerprint = MotionJson.text (envelope.GetProperty "profile_id")
         let definition = MotionJson.text (envelope.GetProperty "definition")
 
@@ -431,7 +445,22 @@ module MotionModel =
         let arms value =
             let q = MotionJson.numbers 16 value in List.take 7 q @ (q |> List.skip 8 |> List.take 7)
 
-        { Id = id
+        let armChain tip =
+            let chain = Model.chain robot tip |> require
+
+            if useRust then
+                let joints = Model.jointDefinitions robot
+
+                let root =
+                    Set.difference (joints |> Seq.map _.Parent |> Set.ofSeq) (joints |> Seq.map _.Child |> Set.ofSeq)
+                    |> Seq.exactlyOne
+
+                NativeIk.register urdf root tip chain
+            else
+                chain
+
+        { RustNumerics = useRust
+          Id = id
           ProfileId = fingerprint
           Simulation = simulation
           NativeJoints = names
@@ -446,8 +475,8 @@ module MotionModel =
           PairRules = rules
           BoxShapes = boxShapes
           BoxRules = boxRules
-          Left = Model.chain robot "left_gripper" |> require
-          Right = Model.chain robot "right_gripper" |> require
+          Left = armChain "left_gripper"
+          Right = armChain "right_gripper"
           Envelope = boxes
           Surfaces =
             match MotionJson.optional "gripper_surfaces" (data.GetProperty "envelope") with
@@ -551,7 +580,11 @@ module MotionModel =
             |> Option.defaultValue []
           TrainingReady = arms (training.GetProperty "native_state")
           TrainingBaseline = arms (training.GetProperty "baseline_state")
-          FrameProvider = None }
+          FrameProvider =
+            if useRust then
+                Some(NativeFrames.provider robot names)
+            else
+                None }
         |> fun model ->
             if version = 2 then
                 let samples = data.GetProperty("fixtures").EnumerateArray() |> Seq.toList
@@ -575,3 +608,5 @@ module MotionModel =
                 withCollisionRules model rules boxRules
             else
                 model
+
+    let load cacheRoot envelope = loadWithIk false cacheRoot envelope

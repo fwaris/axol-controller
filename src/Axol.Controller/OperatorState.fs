@@ -18,6 +18,27 @@ module OperatorControls =
             | _ -> None
         | _ -> None
 
+    /// A Move click gets its own operator token before parking. Keep that same
+    /// operation identifiable across parking, planning and the execution receipt.
+    let backgroundDefaultPose (operator: OperatorState) (workspace: TaskWorkspace) (snapshot: ArmSnapshot) =
+        match operator.Intent, operator.Stage, operator.Token, snapshot.Telemetry with
+        | Some(MoveOperatorPose _),
+          (OperatorParking ArmsMode | OperatorPreparing ArmsMode | OperatorReady ArmsMode),
+          Some token,
+          Some arm when arm.Fault.IsNone -> Some(Choice1Of2(arm.Generation, token))
+        | None, OperatorReady ArmsMode, Some token, Some arm when arm.Fault.IsNone && arm.Enabled ->
+            match workspace.Preparation.Plan with
+            | Some plan when
+                operator.ExecutingPoseId = Some plan.Id
+                && arm.Epoch = plan.Epoch
+                && arm.ModelId = plan.ModelId
+                && (executingDefaultPose workspace snapshot |> Option.isSome
+                    || (arm.Phase = PlanningArms && arm.Plan.IsNone))
+                ->
+                Some(Choice1Of2(arm.Generation, token))
+            | _ -> executingDefaultPose workspace snapshot |> Option.map Choice2Of2
+        | _ -> executingDefaultPose workspace snapshot |> Option.map Choice2Of2
+
     let private command kind payload =
         let raw = JsonSerializer.Serialize payload
         use doc = JsonDocument.Parse raw
@@ -202,6 +223,7 @@ module OperatorControls =
             None
         else
             match model.Arms with
+            | ArmsInspected _
             | ArmsOffline _ -> Some ReconnectArmTelemetry
             | ArmsConnected arm when
                 poseActionsAvailable model
@@ -221,9 +243,15 @@ module OperatorControls =
                    left = table.Left |}
         | _ -> JsonSerializer.SerializeToElement(null: obj | null)
 
-    let liftControlsAvailable (model: Model) =
-        model.PosePanel.IsOpen
+    let liftPanelVisible (model: Model) =
+        model.Workspace.Page = ManualPage
+        && model.RobotSection = RobotBaseAndLift
         && model.PosePanel.Expanded.Contains "CenterLift"
+
+    let liftControlsAvailable (model: Model) =
+        liftPanelVisible model
+        && model.ReleasedArm.IsNone
+        && model.ArmScopeVerified
         && poseActionsAvailable model
         && (model.Runtime.Robot
             |> Option.bind _.Lift
@@ -254,6 +282,7 @@ module OperatorControls =
                     Stage = OperatorParking(modeOf intent)
                     Token = Some token
                     Intent = Some intent
+                    ExecutingPoseId = None
                     Request = None
                     Notice = "Preparing…" }
             Workspace =
@@ -270,7 +299,12 @@ module OperatorControls =
                         else
                             model.Workspace.VerifierReady
                     Status = WorkspaceIdle
-                    Page = (if modeOf intent = WheelsMode then ManualPage else TasksPage)
+                    Page =
+                        match intent with
+                        | AdjustTableHeight
+                        | SelectOperatorMode WheelsMode -> ManualPage
+                        | _ when model.Workspace.Page = ManualPage && not taskStart -> ManualPage
+                        | _ -> TasksPage
                     Preparation = Preparation.empty }
             Error = None },
         [ CancelTaskRequests; ParkForOperator token ]
@@ -313,7 +347,8 @@ module OperatorControls =
         match model.Workspace.Visualization with
         | VisualizationReady preview when
             model.Operator.StereoReviewSupported
-            && model.PosePanel.IsOpen
+            && (model.PosePanel.IsOpen
+                || (model.Workspace.Page = ManualPage && model.RobotSection = RobotPoses))
             && model.Operator.PreviewDestination = Some(PosePanelState.tableReady model.PosePanel)
             ->
             preview.Depth
@@ -452,7 +487,6 @@ module OperatorControls =
             | _, NotChecked when needsVerifier -> model, [ DispatchWorkspace CheckTaskServices ]
             | NotChecked, _ -> model, [ DispatchWorkspace CheckTaskServices ]
             | _ -> model, []
-        | Some(FoldOperatorArms true) -> pose true "fold" model
         | Some(LiftForClearance true) -> pose true "lift_clear" model
         | _ ->
             { model with
@@ -615,6 +649,7 @@ module OperatorControls =
         | RequestOperator _ when model.Session.Stage = Ready && model.Arms.Telemetry.IsNone ->
             let reason =
                 match model.Arms with
+                | ArmsInspected(reason, _)
                 | ArmsOffline reason -> reason
                 | _ -> "Waiting for the arm connection. Reconnect if arm feedback does not return."
 
@@ -731,7 +766,6 @@ module OperatorControls =
                 ->
                 sendPose "stereo_move" (Some review) review.ReducedMargin true (tableDestination model) model
             | _ -> fail "Stereo review expired or the robot state changed. Review the route again." model
-        | RequestOperator(FoldOperatorArms false) -> pose false "fold" model
         | RequestOperator(SelectOperatorMode mode) when model.Session.Stage <> Ready ->
             { model with
                 Workspace =
@@ -898,6 +932,7 @@ module OperatorControls =
                                         { model.Operator with
                                             Request = None
                                             Intent = None
+                                            ExecutingPoseId = if moving then Some plan.Id else None
                                             Notice =
                                                 if review |> Option.exists _.RaisedReady then
                                                     $"Review upward route to normal clearance · {plan.Duration:F0} s"
@@ -990,15 +1025,18 @@ module OperatorControls =
                             { model.Operator with
                                 Notice = "Table saved for the current parked frame." } },
                     []
-                elif token <> model.Operator.Token then
-                    model, []
                 elif stage = "failed" then
                     let request =
                         match root.TryGetProperty "request_id" with
                         | true, value when value.ValueKind <> JsonValueKind.Null -> Some(value.GetGuid())
                         | _ -> None
 
-                    if request <> model.Operator.Request then
+                    // A rejection may arrive after operator authority changed. The pending
+                    // request ID identifies its failure without granting movement authority.
+                    if
+                        request <> model.Operator.Request
+                        || (request.IsNone && token <> model.Operator.Token)
+                    then
                         model, []
                     else
                         let model =
@@ -1040,6 +1078,8 @@ module OperatorControls =
                             | None -> model
 
                         fail (text "reason") model
+                elif token <> model.Operator.Token then
+                    model, []
                 elif
                     stage = "ready"
                     && model.Operator.Stage
@@ -1123,7 +1163,10 @@ module OperatorControls =
                         Request = None
                         Notice = "Model settings changed · Start again" } },
             [ CancelTaskRequests; FreezeTaskTransports ]
-        | (ArmsChanged(ArmsOffline reason) | ControlsSampled(_, ArmsOffline reason)), _ when
+        | ArmsChanged(ArmsInspected(reason, _)), _
+        | ControlsSampled(_, ArmsInspected(reason, _)), _
+        | ArmsChanged(ArmsOffline reason), _
+        | ControlsSampled(_, ArmsOffline reason), _ when
             model.Session.Stage = Ready
             && (model.Operator.Supported
                 || model.Operator.Token.IsSome
@@ -1207,10 +1250,7 @@ module OperatorControls =
             | _ -> model, []
         | _, OperatorAwaitSupport _ when model.Workspace.RobotReady ->
             fail "Reconnect the updated app and adapter for Arms / Wheels support." model
-        | _, OperatorAdjustingHeight _ when
-            not model.PosePanel.IsOpen
-            || not (model.PosePanel.Expanded.Contains "CenterLift")
-            ->
+        | _, OperatorAdjustingHeight _ when not (liftPanelVisible model) ->
             { model with
                 Operator =
                     { model.Operator with

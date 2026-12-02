@@ -54,7 +54,7 @@ def ordered_rows(source, predictions):
     return np.asarray(rows)
 
 
-def validate_bounds(model, plan):
+def validate_bounds(model, plan, *, sampled_tips=None):
     if type(plan.get('sequential_cycle_version')) is not int or plan['sequential_cycle_version'] != BUDGET_VERSION:
         raise ValueError('Matching sequential movement budget required')
     if not 0 < plan['duration'] <= MAX_SECONDS + 1e-9:
@@ -66,7 +66,11 @@ def validate_bounds(model, plan):
             or any(np.abs(np.asarray(plan[key])[boundary:]).max()>1e-10
                    for key in ('velocity16','acceleration16'))):
         raise ValueError('Endpoint hold must remain stationary with zero velocity and acceleration')
-    points = np.asarray([model.tips(np.r_[row[:7], row[8:15]]) for row in path])
+    # The acceptance caller already computed both tips from the identical arm channels.
+    points = (np.asarray([model.tips(np.r_[row[:7], row[8:15]]) for row in path])
+              if sampled_tips is None else sampled_tips)
+    if points.shape != (len(path), 2, 3) or not np.isfinite(points).all():
+        raise ValueError('Invalid sampled hand positions')
     travel = np.linalg.norm(np.diff(points, axis=0), axis=2).sum(axis=0)
     if np.any(travel > MAX_TRAVEL + 1e-9):
         raise ValueError('Sequential move exceeds thirty millimetres of hand travel')
@@ -174,23 +178,36 @@ def describe(model, before, after):
                 maximum_joint_change_deg=float(np.degrees(np.abs(after[np.r_[0:7, 8:15]]-before[np.r_[0:7, 8:15]])).max()))
 
 
-def progress_outcome(history):
+def progress_guards(value):
+    expected = {"negligible", "reversing", "rejections"}
+    if value is None:
+        return dict(version=2, measured_response=True, negligible=True, reversing=True, rejections=True)
+    if isinstance(value, dict) and value.get("version") == 2:
+        expected.add("measured_response")
+    if (not isinstance(value, dict) or set(value) != expected | {"version"}
+            or type(value["version"]) is not int or value["version"] not in (1, 2)
+            or any(type(value[key]) is not bool for key in expected)):
+        raise ValueError("Invalid task progress guard settings")
+    return value.copy()
+
+
+def progress_outcome(history, *, measured_response=True, negligible=True, reversing=True):
     """Evidence of response only, never proof of task completion."""
     recent = history[-3:]
     if len(recent) < 3:
         return None
     command = [np.asarray(item['commanded']['features']) for item in recent]
     actual = [np.asarray(item['achieved']['features']) for item in recent]
-    if all(np.linalg.norm(c) >= 1. and np.linalg.norm(a) < .2 * np.linalg.norm(c)
+    if measured_response and all(np.linalg.norm(c) >= 1. and np.linalg.norm(a) < .2 * np.linalg.norm(c)
            for c, a in zip(command, actual)):
         return 'Robot did not follow the target'
     # Encoder/feedback jitter cannot make three negligible commands productive.
     # Meaningful orientation-only and jaw-only commands use the same scaled
     # feature vector and remain eligible for the response checks above.
-    if all(np.linalg.norm(c) < 1. for c in command):
+    if negligible and all(np.linalg.norm(c) < 1. for c in command):
         return 'No feasible movement: three negligible planned moves'
     lengths = sum(np.linalg.norm(a) for a in actual)
-    if (lengths >= 3. and np.linalg.norm(sum(actual)) < .25 * lengths
+    if (reversing and lengths >= 3. and np.linalg.norm(sum(actual)) < .25 * lengths
             and any(np.dot(a, b) < 0 for a, b in zip(actual, actual[1:]))):
         return 'Repeated reversing predictions'
     return None

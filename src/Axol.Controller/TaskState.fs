@@ -43,6 +43,7 @@ module TaskState =
 
     let private visualizationUnavailable (model: Model) =
         match model.Arms with
+        | ArmsInspected(reason, _)
         | ArmsOffline reason -> "Arm connection unavailable: " + reason
         | ArmsConnecting -> "Wait for the read-only arm connection to finish."
         | ArmsConnected arms when arms.Fault.IsSome -> "Arm feedback fault: " + arms.Fault.Value
@@ -168,6 +169,13 @@ module TaskState =
     let private beginTask previewFirst ids (model: Model) =
         match ids, model.Arms.Telemetry, TaskTableMode.workspace model.Workspace.TableMode model.Policy with
         | _ :: _, _, _ when
+            model.Workspace.ProgressGuards <> TaskProgressGuards.defaults
+            && not model.Workspace.ProgressGuardsSupported
+            ->
+            fail
+                "This adapter cannot acknowledge custom task progress guards. Update the adapter or restore the defaults."
+                model
+        | _ :: _, _, _ when
             (model.Workspace.MotionReady = ServiceCartesianContinuous
              || model.Workspace.MotionReady = ServiceSingleChunk)
             && model.Workspace.CartesianStrategy = ObserveMoveHold
@@ -276,6 +284,11 @@ module TaskState =
                            "reviewed")
                      preview_first = previewFirst
                      observation_retry_version = 1
+                     progress_guards =
+                      (if work.ProgressGuardsSupported then
+                           Some(TaskProgressGuards.wire work.ProgressGuards)
+                       else
+                           None)
                      task = card.Instruction
                      max_seconds = card.LimitSeconds
                      minimum_tip_height = run.MinimumTipHeight
@@ -673,6 +686,11 @@ module TaskState =
                                         | _ -> false) }
                         Workspace =
                             { model.Workspace with
+                                ProgressGuardsSupported =
+                                    supported
+                                    && (match value.TryGetProperty "progress_guards_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 2
+                                        | _ -> false)
                                 RobotReady = supported
                                 CartesianSupported =
                                     supported
@@ -748,6 +766,29 @@ module TaskState =
 
                 match text "kind" value with
                 | "task_begun" when run.Returning -> updateRun { run with Accepted = true } model, []
+                | "task_begun" when
+                    model.Workspace.ProgressGuards <> TaskProgressGuards.defaults
+                    && (match value.TryGetProperty "progress_guards" with
+                        | true, p when p.ValueKind = JsonValueKind.Object ->
+                            let matches name enabled =
+                                match p.TryGetProperty(name: string) with
+                                | true, v -> v.ValueKind = (if enabled then JsonValueKind.True else JsonValueKind.False)
+                                | _ -> false
+
+                            let guards = model.Workspace.ProgressGuards
+
+                            not (
+                                (match p.TryGetProperty "version" with
+                                 | true, v -> v.ValueKind = JsonValueKind.Number && v.TryGetInt32() = (true, 2)
+                                 | _ -> false)
+                                && matches "measured_response" guards.MeasuredResponse
+                                && matches "negligible" guards.Negligible
+                                && matches "reversing" guards.Reversing
+                                && matches "rejections" guards.Rejections
+                            )
+                        | _ -> true)
+                    ->
+                    fail "Robot did not acknowledge the selected task progress guards." model
                 | "task_begun" -> observe { run with Accepted = true } model
                 | "task_observation_retry" ->
                     match run.Pipeline with
@@ -910,7 +951,7 @@ module TaskState =
                     else
                         let count = run.PlanningRejections + 1
 
-                        if count >= 3 then
+                        if count >= 3 && model.Workspace.ProgressGuards.Rejections then
                             fail ("No feasible movement: three rejected cycles. " + text "reason" value) model
                         else
                             updateRun
@@ -1532,6 +1573,8 @@ module TaskState =
                 model
         | TaskCompletionModeChanged mode when work.Run.IsNone -> save { work with CompletionMode = mode } model
         | TaskCompletionModeChanged _ -> model, []
+        | TaskProgressGuardsChanged guards when work.Run.IsNone -> save { work with ProgressGuards = guards } model
+        | TaskProgressGuardsChanged _ -> model, []
         | TaskStrategyChanged strategy when work.Run.IsNone ->
             { model with
                 Workspace =
@@ -1637,7 +1680,7 @@ module TaskState =
                         else
                             0
 
-                    if count >= 3 then
+                    if count >= 3 && work.ProgressGuards.Rejections then
                         fail ("No movement route accepted after three planning attempts. " + error) model
                     else
                         let next =
@@ -1908,13 +1951,10 @@ module TaskState =
                              digest = plan.Digest |} ]
                 | _ -> model, []
             | _ -> model, []
-        | TaskClock timestamp ->
+        | WorkspaceDisplayClock timestamp ->
             let model, visualizationEffects =
                 match TaskWorkspace.visualizationRequest work.Visualization with
-                | Some request when
-                    not (visualizationCurrent request model)
-                    || Stopwatch.GetElapsedTime(request.Started, timestamp).TotalSeconds > 70.
-                    ->
+                | Some request when not (visualizationCurrent request model) ->
                     visualizationFailure
                         "Visualization expired or the robot state changed. Request a new preview."
                         model
@@ -1987,56 +2027,27 @@ module TaskState =
                     updated, effects
                 | _ -> model, []
 
-            match model.Workspace.Run with
-            | Some run when active model ->
-                let pulses =
-                    if run.Accepted then
-                        [ command run.Id "task_pulse" {| run_id = string run.Id |} ]
-                    else
-                        []
+            model, visualizationEffects @ previewEffects
+        | ScheduledTaskWake(id, timestamp) when work.Run |> Option.exists (fun run -> run.Id = id) ->
+            update (TaskClock timestamp) model
+        | ScheduledTaskWake(id, timestamp) ->
+            match TaskWorkspace.visualizationRequest work.Visualization with
+            | Some request when request.Id = id && timestamp >= TaskDeadlines.visualizationExpiry request ->
+                visualizationFailure "Visualization expired. Request a new preview." model
+            | _ -> model, []
+        | TaskClock timestamp ->
+            match work.Run, TaskDeadlines.pending work |> List.tryFind (fun (at, _) -> timestamp >= at) with
+            | Some run, Some(_, TaskLimit) ->
+                let reason =
+                    match run.Pipeline with
+                    | RetryTaskObservationAt(_, reason) ->
+                        "Task time limit reached while waiting for fresh observations: " + reason
+                    | _ -> "Task time limit reached; inspect the result."
 
-                let timeExpired =
-                    not run.Returning
-                    && Stopwatch.GetElapsedTime(run.Started, timestamp).TotalSeconds
-                       >= float (currentCard run model).LimitSeconds
-
-                if timeExpired then
-                    let reason =
-                        match run.Pipeline with
-                        | RetryTaskObservationAt(_, reason) ->
-                            "Task time limit reached while waiting for fresh observations: " + reason
-                        | _ -> "Task time limit reached; inspect the result."
-
-                    fail reason model
-                elif
-                    run.Verification <> WaitingForCompletionHold
-                    && (match run.Pipeline with
-                        | RetryTaskObservationAt(at, _) -> timestamp >= at
-                        | _ -> false)
-                then
-                    let changed, effects = observe run model
-                    changed, previewEffects @ pulses @ effects
-                elif
-                    run.Stitching
-                    && run.Verification <> WaitingForCompletionHold
-                    && (match run.Pipeline with
-                        | RetryPredictionAt at -> timestamp >= at
-                        | _ -> false)
-                then
-                    let changed, effects = observe run model
-                    changed, previewEffects @ pulses @ effects
-                elif
-                    not run.Returning
-                    && run.Accepted
-                    && TaskWorkspace.requiresVerifier run.Mode run.CompletionMode
-                    && timestamp >= run.NextCheck
-                    && run.Verification = NotChecking
-                then
-                    let changed, effects = verify false run model
-                    changed, previewEffects @ pulses @ effects
-                else
-                    model, previewEffects @ pulses
-            | _ -> model, visualizationEffects @ previewEffects
+                fail reason model
+            | Some run, Some(_, ObservationRetry) -> observe run model
+            | Some run, Some(_, CompletionCheck) -> verify false run model
+            | _ -> model, []
         | _ -> model, []
 
     let observeLegacy message (before: Model) (model: Model) =
@@ -2332,32 +2343,8 @@ module TaskEffects =
             function
             | DispatchWorkspace action -> Cmd.ofMsg (Work action)
             | ParkForOperator token ->
-                Cmd.OfTask.perform
-                    (fun () ->
-                        task {
-                            let epoch = arms.Snapshot.Telemetry |> Option.map _.Epoch |> Option.defaultValue -1L
-                            arms.Stop()
-                            let! parked = runtime.ParkPositioningAsync()
-                            let deadline = Stopwatch.GetTimestamp()
-
-                            let holding () =
-                                arms.Snapshot.Telemetry
-                                |> Option.exists (fun arm ->
-                                    arm.Epoch > epoch
-                                    && (arm.Phase = HoldingArms || arm.Phase = ReadOnlyArms)
-                                    && Stopwatch.GetElapsedTime(arm.CapturedAt).TotalMilliseconds < 500.)
-
-                            while not (holding ()) && Stopwatch.GetElapsedTime(deadline).TotalSeconds < 10. do
-                                do! Threading.Tasks.Task.Delay 20
-
-                            return
-                                if holding () then
-                                    parked
-                                else
-                                    Error "Arm stop was not acknowledged; retry mode selection."
-                        })
-                    ()
-                    (fun result -> Operator(OperatorParked(token, result)))
+                Cmd.OfTask.perform arms.ParkForOperatorAsync runtime (fun result ->
+                    Operator(OperatorParked(token, result)))
             | PrepareLiftBase binding ->
                 Cmd.ofMsg (Operator(OperatorBasePrepared(binding.Token, runtime.PrepareLift binding)))
             | PrepareOperatorBase binding ->

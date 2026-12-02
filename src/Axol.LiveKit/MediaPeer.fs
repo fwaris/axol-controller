@@ -7,7 +7,8 @@ open LiveKit.Rtc
 
 /// Standard native LiveKit Room + VideoStream. No custom SDP, RTP peer or
 /// encoded-video data channel. Native libwebrtc owns loss recovery and decoding.
-type MediaPeer(server: Uri, roomName: string, identity: string, token: string, remoteIdentity: string) =
+type MediaPeer
+    (server: Uri, roomName: string, identity: string, token: string, remoteIdentity: string, discoveryPort: int) =
     let room = new Room()
     let lifetime = new CancellationTokenSource()
     let frames = Event<byte array>()
@@ -147,7 +148,7 @@ type MediaPeer(server: Uri, roomName: string, identity: string, token: string, r
                 LiveKit.Proto.RtcConfig(IceTransportType = LiveKit.Proto.IceTransportType.TransportAll)
 
             let discovery = LiveKit.Proto.IceServer()
-            discovery.Urls.Add($"stun:{server.Host}:7882")
+            discovery.Urls.Add($"stun:{server.Host}:{discoveryPort}")
             rtc.IceServers.Add discovery
 
             do!

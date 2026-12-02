@@ -66,13 +66,13 @@ module ControllerView =
                               subPatchOptions = SubPatchOptions.OnChangeOf value
                           ) ] ] ]
 
-    let private remoteTimeoutSettings (settings: ConnectionSettings) offline dispatch : IView list =
+    let remoteTimeoutSettings (settings: ConnectionSettings) offline dispatch : IView list =
         let choices =
             settings.RemoteTimeoutMilliseconds :: [ 100..50..2000 ]
             |> List.distinct
             |> List.sort
 
-        [ label "Remote link timeout (ms)" text 14.
+        [ label "Movement authority timeout (ms)" text 14.
           ComboBox.create
               [ ComboBox.name "RemoteLinkTimeout"
                 ComboBox.dataItems choices
@@ -85,12 +85,96 @@ module ControllerView =
                         if value <> settings.RemoteTimeoutMilliseconds then
                             dispatch (RemoteTimeoutChanged value)) ]
           :> IView
-          label "Arms and Wheels · 100–2,000 ms · default 500 ms. Saved automatically; applies on reconnect." muted 12.
-          label "Arm input age and network delivery share this budget." muted 12.
           label
-              "Higher values tolerate longer delivery gaps and allow a longer interval before stopping on link loss."
+              "Maximum time arms and wheels can continue without fresh movement authority. Applies on reconnect."
               muted
               12. ]
+
+    let private connectionFields (model: Model) dispatch =
+        let settings = model.Settings
+        let offline = model.Session.Stage = Offline
+
+        [
+
+          if settings.Transport = TmoQuic then
+              Button.create
+                  [ Button.content "QUIC transport settings"
+                    Button.isEnabled offline
+                    Button.onClick (fun _ -> BackendSettingsWindow.showQuic ()) ]
+              :> IView
+          Button.create
+              [ Button.content "Controller backend settings"
+                Button.isEnabled offline
+                Button.onClick (fun _ -> BackendSettingsWindow.show settings.Transport) ]
+          :> IView
+          label "Live transport" muted 12.0
+          ComboBox.create
+              [ ComboBox.name "RealtimeTransport"
+                ComboBox.dataItems
+                    [ "SSH tunnels"
+                      "LiveKit · H.265 over Tailscale"
+                      "tmo-teleop · QUIC over Tailscale" ]
+                ComboBox.selectedIndex (
+                    match settings.Transport with
+                    | SshTunnels -> 0
+                    | LiveKit -> 1
+                    | TmoQuic -> 2
+                )
+                ComboBox.isEnabled offline
+                ComboBox.onSelectedIndexChanged (fun index ->
+                    match List.tryItem index [ SshTunnels; LiveKit; TmoQuic ] with
+                    | Some mode when mode <> settings.Transport ->
+                        dispatch (SettingsChanged { settings with Transport = mode })
+                    | _ -> ()) ]
+          :> IView
+          field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
+          field "User ID · existing Axol Linux username" settings.Username offline false (UsernameChanged >> dispatch)
+          field "SSH password" model.Secrets.Password offline true (PasswordChanged >> dispatch)
+          CheckBox.create
+              [ CheckBox.content "Use SSH password for sudo"
+                CheckBox.isChecked settings.SameSudoPassword
+                CheckBox.isEnabled offline
+                CheckBox.onIsCheckedChanged (fun args ->
+                    match args.Source with
+                    | :? CheckBox as box -> dispatch (UseSshPasswordForSudoChanged(box.IsChecked.GetValueOrDefault()))
+                    | _ -> ()) ]
+          if not settings.SameSudoPassword then
+              field "sudo password" model.Secrets.SudoPassword offline true (SudoPasswordChanged >> dispatch)
+          CheckBox.create
+              [ CheckBox.content "Remember password in Windows Credential Manager"
+                CheckBox.isChecked settings.RememberPassword
+                CheckBox.isEnabled offline
+                CheckBox.onIsCheckedChanged (fun args ->
+                    match args.Source with
+                    | :? CheckBox as box -> dispatch (RememberPasswordChanged(box.IsChecked.GetValueOrDefault()))
+                    | _ -> ()) ]
+          label
+              $"SSH {settings.SshPort} · local port {settings.LocalPort} → Axol loopback {settings.RemotePort}"
+              muted
+              12.0
+          if settings.HostKey <> "" then
+              label ("Trusted SSH key: " + settings.HostKey) muted 11.0
+          match model.Session.HostKey with
+          | Some challenge ->
+              label
+                  (if challenge.Changed then
+                       "SSH HOST KEY CHANGED. Verify this fingerprint on Axol before trusting it."
+                   else
+                       "First connection: verify this SSH fingerprint on Axol before trusting it.")
+                  (brush "#FFC77B")
+                  13.0
+
+              label challenge.Fingerprint text 13.0
+
+              label
+                  "On Axol: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 (use the matching host key if another algorithm is selected)."
+                  muted
+                  12.0
+
+              button "Trust this SSH host" offline TrustHostKey dispatch
+          | None -> ()
+          button "Save settings" offline SaveSettings dispatch ]
+
 
     let view model dispatch (cameras: Control) =
         let robot = model.Runtime.Robot
@@ -116,83 +200,6 @@ module ControllerView =
             |> List.distinct
 
         let settings = model.Settings
-
-        let settingsFields =
-            [ label "CONNECTION SETTINGS" accent 14.0
-              yield! remoteTimeoutSettings settings offline dispatch
-              label "Live transport" muted 12.0
-              ComboBox.create
-                  [ ComboBox.name "RealtimeTransport"
-                    ComboBox.dataItems
-                        [ "SSH tunnels"
-                          "LiveKit · H.265 over Tailscale"
-                          "tmo-teleop · QUIC over Tailscale" ]
-                    ComboBox.selectedIndex (
-                        match settings.Transport with
-                        | SshTunnels -> 0
-                        | LiveKit -> 1
-                        | TmoQuic -> 2
-                    )
-                    ComboBox.isEnabled offline
-                    ComboBox.onSelectedIndexChanged (fun index ->
-                        match List.tryItem index [ SshTunnels; LiveKit; TmoQuic ] with
-                        | Some mode when mode <> settings.Transport ->
-                            dispatch (SettingsChanged { settings with Transport = mode })
-                        | _ -> ()) ]
-              :> IView
-              field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
-              field
-                  "User ID · existing Axol Linux username"
-                  settings.Username
-                  offline
-                  false
-                  (UsernameChanged >> dispatch)
-              field "SSH password" model.Secrets.Password offline true (PasswordChanged >> dispatch)
-              CheckBox.create
-                  [ CheckBox.content "Use SSH password for sudo"
-                    CheckBox.isChecked settings.SameSudoPassword
-                    CheckBox.isEnabled offline
-                    CheckBox.onIsCheckedChanged (fun args ->
-                        match args.Source with
-                        | :? CheckBox as box ->
-                            dispatch (UseSshPasswordForSudoChanged(box.IsChecked.GetValueOrDefault()))
-                        | _ -> ()) ]
-              if not settings.SameSudoPassword then
-                  field "sudo password" model.Secrets.SudoPassword offline true (SudoPasswordChanged >> dispatch)
-              CheckBox.create
-                  [ CheckBox.content "Remember password in Windows Credential Manager"
-                    CheckBox.isChecked settings.RememberPassword
-                    CheckBox.isEnabled offline
-                    CheckBox.onIsCheckedChanged (fun args ->
-                        match args.Source with
-                        | :? CheckBox as box -> dispatch (RememberPasswordChanged(box.IsChecked.GetValueOrDefault()))
-                        | _ -> ()) ]
-              label
-                  $"SSH {settings.SshPort} · local port {settings.LocalPort} → Axol loopback {settings.RemotePort}"
-                  muted
-                  12.0
-              if settings.HostKey <> "" then
-                  label ("Trusted SSH key: " + settings.HostKey) muted 11.0
-              match model.Session.HostKey with
-              | Some challenge ->
-                  label
-                      (if challenge.Changed then
-                           "SSH HOST KEY CHANGED. Verify this fingerprint on Axol before trusting it."
-                       else
-                           "First connection: verify this SSH fingerprint on Axol before trusting it.")
-                      (brush "#FFC77B")
-                      13.0
-
-                  label challenge.Fingerprint text 13.0
-
-                  label
-                      "On Axol: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 (use the matching host key if another algorithm is selected)."
-                      muted
-                      12.0
-
-                  button "Trust this SSH host" offline TrustHostKey dispatch
-              | None -> ()
-              button "Save settings" offline SaveSettings dispatch ]
 
         let controls =
             Border.create
@@ -284,7 +291,9 @@ module ControllerView =
 
                                                       button "Copy errors" true (CopyErrorText details) dispatch ]
                                             if model.SettingsOpen && not model.Simulation then
-                                                card settingsFields
+                                                card
+                                                    [ yield! remoteTimeoutSettings settings offline dispatch
+                                                      yield! connectionFields model dispatch ]
                                             card
                                                 [ label "HOLD SHIFT +" accent 13.0
                                                   label
@@ -334,7 +343,36 @@ module ControllerView =
         StackPanel.create
             [ StackPanel.spacing 6.
               StackPanel.children
-                  [ label "Task endpoint joint tolerance (degrees)" text 14.
+                  [ label "Table Ready elbow speed limit (rad/s)" text 14.
+                    ComboBox.create
+                        [ ComboBox.name "TableReadyElbowSpeed"
+                          ComboBox.dataItems (Axol.Motion.TableReadyElbowSpeed.choices |> List.map (sprintf "%.3f"))
+                          ComboBox.selectedIndex (
+                              Axol.Motion.TableReadyElbowSpeed.choices
+                              |> List.tryFindIndex ((=) model.Settings.TableReadyElbowRadPerSec)
+                              |> Option.defaultValue -1
+                          )
+                          ComboBox.isEnabled (model.Session.Stage = Offline)
+                          ComboBox.onSelectedIndexChanged (fun index ->
+                              if index >= 0 then
+                                  match List.tryItem index Axol.Motion.TableReadyElbowSpeed.choices with
+                                  | Some value when value <> model.Settings.TableReadyElbowRadPerSec ->
+                                      dispatch (TableReadyElbowSpeedChanged value)
+                                  | _ -> ()) ]
+                    :> IView
+                    label "Applies to both elbows when planning Table Ready in the next session." muted 12.
+                    label "Live joint tracking tolerance (degrees)" text 14.
+                    ComboBox.create
+                        [ ComboBox.name "LiveTrackingTolerance"
+                          ComboBox.dataItems [ for tenths in 10..30 -> sprintf "%.1f°" (float tenths / 10.) ]
+                          ComboBox.selectedIndex (model.Settings.LiveTrackingTenths - 10)
+                          ComboBox.isEnabled (model.Session.Stage = Offline)
+                          ComboBox.onSelectedIndexChanged (fun i ->
+                              if i >= 0 && i <= 20 && i + 10 <> model.Settings.LiveTrackingTenths then
+                                  dispatch (LiveTrackingChanged(i + 10))) ]
+                    :> IView
+                    label "Pose, policy and single-arm tracking during movement. Applies at the next session." muted 12.
+                    label "Task endpoint joint tolerance (degrees)" text 14.
                     ComboBox.create
                         [ ComboBox.name "EndpointJointTolerance"
                           ComboBox.dataItems (
@@ -359,84 +397,7 @@ module ControllerView =
         :> IView
 
     let connectionSettings (model: Model) dispatch =
-        let settings = model.Settings
-        let offline = model.Session.Stage = Offline
-
-        let settingsFields =
-            [ label "CONNECTION SETTINGS" accent 14.0
-              yield! remoteTimeoutSettings settings offline dispatch
-              label "Live transport" muted 12.0
-              ComboBox.create
-                  [ ComboBox.name "RealtimeTransport"
-                    ComboBox.dataItems
-                        [ "SSH tunnels"
-                          "LiveKit · H.265 over Tailscale"
-                          "tmo-teleop · QUIC over Tailscale" ]
-                    ComboBox.selectedIndex (
-                        match settings.Transport with
-                        | SshTunnels -> 0
-                        | LiveKit -> 1
-                        | TmoQuic -> 2
-                    )
-                    ComboBox.isEnabled offline
-                    ComboBox.onSelectedIndexChanged (fun index ->
-                        match List.tryItem index [ SshTunnels; LiveKit; TmoQuic ] with
-                        | Some mode when mode <> settings.Transport ->
-                            dispatch (SettingsChanged { settings with Transport = mode })
-                        | _ -> ()) ]
-              :> IView
-              field "Tailscale host" settings.Host offline false (HostChanged >> dispatch)
-              field
-                  "User ID · existing Axol Linux username"
-                  settings.Username
-                  offline
-                  false
-                  (UsernameChanged >> dispatch)
-              field "SSH password" model.Secrets.Password offline true (PasswordChanged >> dispatch)
-              CheckBox.create
-                  [ CheckBox.content "Use SSH password for sudo"
-                    CheckBox.isChecked settings.SameSudoPassword
-                    CheckBox.isEnabled offline
-                    CheckBox.onIsCheckedChanged (fun args ->
-                        match args.Source with
-                        | :? CheckBox as box ->
-                            dispatch (UseSshPasswordForSudoChanged(box.IsChecked.GetValueOrDefault()))
-                        | _ -> ()) ]
-              if not settings.SameSudoPassword then
-                  field "sudo password" model.Secrets.SudoPassword offline true (SudoPasswordChanged >> dispatch)
-              CheckBox.create
-                  [ CheckBox.content "Remember password in Windows Credential Manager"
-                    CheckBox.isChecked settings.RememberPassword
-                    CheckBox.isEnabled offline
-                    CheckBox.onIsCheckedChanged (fun args ->
-                        match args.Source with
-                        | :? CheckBox as box -> dispatch (RememberPasswordChanged(box.IsChecked.GetValueOrDefault()))
-                        | _ -> ()) ]
-              label
-                  $"SSH {settings.SshPort} · local port {settings.LocalPort} → Axol loopback {settings.RemotePort}"
-                  muted
-                  12.0
-              if settings.HostKey <> "" then
-                  label ("Trusted SSH key: " + settings.HostKey) muted 11.0
-              match model.Session.HostKey with
-              | Some challenge ->
-                  label
-                      (if challenge.Changed then
-                           "SSH HOST KEY CHANGED. Verify this fingerprint on Axol before trusting it."
-                       else
-                           "First connection: verify this SSH fingerprint on Axol before trusting it.")
-                      (brush "#FFC77B")
-                      13.0
-
-                  label challenge.Fingerprint text 13.0
-
-                  label
-                      "On Axol: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 (use the matching host key if another algorithm is selected)."
-                      muted
-                      12.0
-
-                  button "Trust this SSH host" offline TrustHostKey dispatch
-              | None -> ()
-              button "Save settings" offline SaveSettings dispatch ]
-
-        StackPanel.create [ StackPanel.spacing 10.; StackPanel.children settingsFields ] :> IView
+        StackPanel.create
+            [ StackPanel.spacing 10.
+              StackPanel.children (connectionFields model dispatch) ]
+        :> IView

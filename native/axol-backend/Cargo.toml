@@ -1,0 +1,18 @@
+[package]
+name = "axol-backend"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+fsik = { path = "../../../FsIK/rust" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "multipart"] }
+
+[lib]
+name = "axol_camera"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies.nalgebra]
+version = "=0.34.1"

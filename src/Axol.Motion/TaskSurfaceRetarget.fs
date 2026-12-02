@@ -137,7 +137,7 @@ module TaskSurfaceRetarget =
                                 angles
                                 direction
 
-                        match Solver.solveNear options 0.15 chain target proposed with
+                        match NativeIk.solveNear options 0.15 chain target proposed with
                         | Solved solution when score solution.Angles > merit + 0.000001 -> Some solution.Angles
                         | _ -> None)
 
@@ -308,9 +308,9 @@ module TaskSurfaceRetarget =
                         // restarting a large elbow/wrist rearrangement each cycle.
                         // The same endpoint and complete approach checks follow.
                         let solution =
-                            match Solver.solveNear options 0.15 chain pose seed with
+                            match NativeIk.solveNear options 0.15 chain pose seed with
                             | Solved solution -> Solved solution
-                            | Failed _ -> Solver.solve options chain pose seed
+                            | Failed _ -> NativeIk.solve options chain pose seed
 
                         match solution with
                         | Failed _ -> None
@@ -666,7 +666,7 @@ module TaskSurfaceRetarget =
 
                                     for seed in seeds do
                                         if began.Elapsed.TotalSeconds < sideDeadline then
-                                            match Solver.solveNear localOptions approachJointChange chain pose seed with
+                                            match NativeIk.solveNear localOptions approachJointChange chain pose seed with
                                             | Failed _ -> ()
                                             | Solved solution ->
                                                 let q = inject initial target.Offset solution.Angles

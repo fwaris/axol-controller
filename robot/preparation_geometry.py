@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 import numpy as np
-from arm_model import RATE, vector
+from arm_model import RATE, rotation, vector
 MAX_TOTAL_SECONDS = 600.
 
 # SDK 0.2.37 adds IK primitives to this exact URDF revision. Its joints,
@@ -90,6 +90,146 @@ def gripper_bottoms(model, envelope, q):
     return {name: float((corners @ frames[name][:3, :3].T + frames[name][:3, 3])[:, 2].min())
             for name, corners in envelope.boxes
             if name in ("left_gripper", "right_gripper")}
+
+
+class ReleasedWristClearance:
+    """Cross-arm collision proof for an unresolved passive WRIST_3.
+
+    Inputs are seven active joints, six passive joints, and a stopping
+    excursion bound at each waypoint that covers every stop trigger until
+    the next waypoint. There is no passive wrist angle. This geometry check
+    grants no trajectory or motor authority.
+    """
+
+    def __init__(self, model, active_side):
+        if active_side not in ("left", "right"):
+            raise ValueError("Unknown active arm")
+        self.model = model
+        self.active = active_side
+        self.passive = "right" if active_side == "left" else "left"
+        self.boxes = dict(Envelope(model).boxes)
+        # Include the SDK hulls swept over jaw travel. The nominal gripper
+        # box alone misses the outer finger edges when fully open.
+        from tip_height import references
+        for _, link, points in references(model.id):
+            self.boxes[link] = np.concatenate((self.boxes[link], points))
+        links = ("s2", "s3", "e1", "e2", "w0", "w1", "w2", "gripper")
+        if not all(f"{side}_{link}" in self.boxes for side in ("left", "right") for link in links):
+            raise ValueError("Incomplete independent-arm collision geometry")
+        self.offset = 0 if active_side == "left" else 7
+        self.passive_offset = 7 - self.offset
+        # This overestimates the distance from any joint pivot to any box
+        # point, even when every inter-link translation points the same way.
+        self.reach = (sum(np.linalg.norm(origin[:3, 3]) for _, _, origin, _, _ in model.joints)
+                      + max(np.linalg.norm(corners, axis=1).max() for corners in self.boxes.values()))
+        wrist = self.passive_offset + 6
+        prerequisites = [joint for joint in model.joints if joint[-1] == wrist]
+        if (len(prerequisites) != 1
+                or prerequisites[0][1] != f"{self.passive}_w2"):
+            raise ValueError("Unqualified wrist geometry")
+        self.wrist = prerequisites[0]
+        descendants = {child for parent, child, _, _, _ in model.joints if parent == self.wrist[1]}
+        gripper = f"{self.passive}_gripper"
+        if descendants != {gripper} or any(parent == gripper for parent, *_ in model.joints):
+            raise ValueError("Unqualified wrist descendants")
+        self.distal = {self.wrist[1], gripper}
+        self.passive_parts = [self.passive + " wrist/gripper (all angles)", *(
+            name for name in self.boxes if name.startswith(self.passive + "_") and name not in self.distal)]
+
+    def _frames(self, active, passive):
+        # Skip the unresolved joint and its descendants rather than building
+        # a nominal passive posture. The wrist pivot comes from its parent.
+        angles = dict(zip(range(self.offset, self.offset + 7), active))
+        angles.update(zip(range(self.passive_offset, self.passive_offset + 6), passive))
+        result = {"root": np.eye(4)}
+        remaining = [joint for joint in self.model.joints if joint[1] not in self.distal]
+        while remaining:
+            ready = [joint for joint in remaining if joint[0] in result]
+            if not ready:
+                raise ValueError("Unqualified robot geometry")
+            for parent, child, origin, axis, index in ready:
+                frame = result[parent] @ origin
+                if index is not None:
+                    frame[:3, :3] = frame[:3, :3] @ rotation(axis.copy(), angles[index])
+                result[child] = frame
+            remaining = [joint for joint in remaining if joint[1] not in result]
+        return result
+
+    @staticmethod
+    def _bounds(frame, corners):
+        world = corners @ frame[:3, :3].T + frame[:3, 3]
+        return world.min(axis=0), world.max(axis=0)
+
+    def _passive_bounds(self, frames):
+        parent, wrist, origin, axis, _ = self.wrist
+        pivot = frames[parent] @ origin
+        axis = axis / np.linalg.norm(axis)
+        direction = pivot[:3, :3] @ axis
+        gripper = f"{self.passive}_gripper"
+        tool_origin = next(transform for _, child, transform, _, _ in self.model.joints if child == gripper)
+        corners = np.concatenate((self.boxes[wrist], self.boxes[gripper] @ tool_origin[:3, :3].T + tool_origin[:3, 3]))
+        axial = corners @ axis
+        radius = np.linalg.norm(corners - axial[:, None] * axis, axis=1).max()
+        radial_extent = radius * np.sqrt(np.maximum(0., 1. - direction ** 2))
+        ends = pivot[:3, 3] + axial[[int(axial.argmin()), int(axial.argmax())], None] * direction
+        distal = ends.min(axis=0) - radial_extent, ends.max(axis=0) + radial_extent
+        proximal = [self._bounds(frames[name], box) for name, box in self.boxes.items()
+                    if name.startswith(self.passive + "_") and name not in self.distal]
+        return [distal, *proximal]
+
+    def verify(self, active_path, passive_joints, stop_excursions, *, minimum_height=None, table=None):
+        path = np.asarray(active_path, dtype=float)
+        passive = np.asarray(passive_joints, dtype=float)
+        stops = np.asarray(stop_excursions, dtype=float)
+        if (path.ndim != 2 or path.shape[1] != 7 or not len(path)
+                or passive.shape != (6,) or stops.shape != (len(path),)
+                or not all(np.isfinite(values).all() for values in (path, passive, stops))
+                or (stops < 0).any()):
+            raise ValueError("Invalid independent-arm clearance input")
+        changed = np.flatnonzero(np.max(np.abs(path - path[0]), axis=0) > 1e-10)
+        if len(changed) > 1 or (not len(changed) and np.any(stops)):
+            raise ValueError("Independent clearance requires one joint and its bounded stop")
+        limits = self.model.limits[self.offset:self.offset + 7]
+        if np.any(path < limits[:, 0]) or np.any(path > limits[:, 1]):
+            raise ValueError("Active joint limit exceeded")
+        if len(changed):
+            joint = changed[0]
+            if np.any(path[:, joint] - stops < limits[joint, 0]) or np.any(path[:, joint] + stops > limits[joint, 1]):
+                raise ValueError("Stopping excursion exceeds active joint limits")
+        passive_limits = self.model.limits[self.passive_offset:self.passive_offset + 6]
+        if np.any(passive < passive_limits[:, 0]) or np.any(passive > passive_limits[:, 1]):
+            raise ValueError("Released upstream joint limits exceeded")
+        if minimum_height is not None and not np.isfinite(minimum_height):
+            raise ValueError("Invalid scene minimum height")
+        if table is not None:
+            from native_actions import workspace
+            table = workspace(table)
+        obstacles = self._passive_bounds(self._frames(path[0], passive))
+        # Account for the existing passive drift budget on all six measured
+        # axes and make separation conservative between trajectory samples.
+        margin = self.reach * 6 * np.deg2rad(.25) + .030
+        for index, active in enumerate(path):
+            frames = self._frames(active, passive)
+            step = np.abs(path[index + 1] - active).sum() if index + 1 < len(path) else 0.
+            stop = max(stops[index:index + 2])
+            motion = self.reach * (step + stop)
+            for name, corners in self.boxes.items():
+                if not name.startswith(self.active + "_"):
+                    continue
+                low, high = self._bounds(frames[name], corners)
+                separation = motion + margin
+                if (minimum_height is not None and name in (self.active + "_e2", self.active + "_gripper")
+                        and low[2] - motion < minimum_height):
+                    raise ValueError(f"Scene height blocks {name} over the trajectory or stopping sweep")
+                if (table is not None and high[0] + motion >= table["near"] - .035
+                        and low[0] - motion <= table["far"] + .035
+                        and high[1] + motion >= table["right"] - .035
+                        and low[1] - motion <= table["left"] + .035
+                        and low[2] - motion <= table["height"] + .035):
+                    raise ValueError(f"Measured table blocks {name} over the trajectory or stopping sweep")
+                for obstacle, (other_low, other_high) in zip(self.passive_parts, obstacles, strict=True):
+                    if np.all(high + separation >= other_low) and np.all(other_high + separation >= low):
+                        raise ValueError(f"No verified clearance between {name} and {obstacle} over the trajectory or stopping sweep")
 
 def normalization_reference(model, envelope, measured):
     # A near-boundary reading and its SDK-normalized value represent the same

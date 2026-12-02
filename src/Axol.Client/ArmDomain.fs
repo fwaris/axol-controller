@@ -85,7 +85,6 @@ type SavedArmPose =
 
 type ArmAction =
     | HoldCurrent
-    | ReturnToSdkRest
     | MoveToSavedPose of SavedArmPose
     | TranslateHand of ArmSide * HandTranslation
     | AdjustJoint of ArmSide * ArmJoint * deltaRadians: float
@@ -93,8 +92,7 @@ type ArmAction =
 module ArmAction =
     let validate host modelId =
         function
-        | HoldCurrent
-        | ReturnToSdkRest -> Ok()
+        | HoldCurrent -> Ok()
         | MoveToSavedPose pose when pose.RobotHost = host && pose.ModelId = modelId && ArmPose.valid pose.Pose -> Ok()
         | MoveToSavedPose _ -> Error "Saved pose belongs to a different robot/model or contains invalid joints."
         | AdjustJoint(_, _, delta) ->
@@ -114,7 +112,6 @@ module ArmAction =
     let describe =
         function
         | HoldCurrent -> "Hold both arms at their measured pose"
-        | ReturnToSdkRest -> "Return both arms to the settled VR startup baseline"
         | MoveToSavedPose pose -> "Move both arms to “" + pose.Name + "”"
         | AdjustJoint(side, joint, delta) ->
             sprintf
@@ -184,7 +181,13 @@ type ArmTelemetry =
       Reason: string
       MaxErrorRadians: float }
 
+type ArmStartupInspection =
+    { ActiveSide: ArmSide
+      Active: float list
+      PassiveProximal: float list }
+
 type ArmSnapshot =
+    | ArmsInspected of reason: string * ArmStartupInspection
     | ArmsOffline of reason: string
     | ArmsConnecting
     | ArmsConnected of ArmTelemetry

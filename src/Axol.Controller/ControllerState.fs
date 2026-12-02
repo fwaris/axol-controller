@@ -162,7 +162,6 @@ type OperatorIntent =
     | HoldForStereoReview of reducedMargin: bool
     | AdjustTableHeight
     | MoveReviewedStereo of planId: Guid
-    | FoldOperatorArms of execute: bool
     | LiftForClearance of execute: bool
     | PreviewElbowSplay
     | MoveReviewedElbowSplay of Guid
@@ -192,6 +191,7 @@ type OperatorState =
       Token: Guid option
       Intent: OperatorIntent option
       Request: Guid option
+      ExecutingPoseId: Guid option
       PreviewDestination: Axol.Motion.DefaultPose option
       DepthRequest: Guid option
       GrippersInitialized: bool
@@ -211,6 +211,7 @@ module OperatorStateDefaults =
           Token = None
           Intent = None
           Request = None
+          ExecutingPoseId = None
           PreviewDestination = None
           DepthRequest = None
           GrippersInitialized = false
@@ -259,11 +260,19 @@ type JointNudgeState =
         | StartingJointNudge(request, _)
         | MovingJointNudge(request, _) -> request
 
+type RobotSection =
+    | RobotJoints
+    | RobotPoses
+    | RobotBaseAndLift
+    | RobotRecovery
+
 type Model =
     { Operator: OperatorState
       Settings: ConnectionSettings
       Secrets: LoginSecrets
       PosePanel: PosePanelState
+      RobotSection: RobotSection
+      SelectedJointArm: ArmSide
       SettingsOpen: bool
       Mode: RobotConnectionMode
       Session: SessionSnapshot
@@ -274,7 +283,6 @@ type Model =
       Arms: ArmSnapshot
       ArmWorkspace: ArmWorkspaceState
       ArmText: string
-      PoseName: string
       JointStepDegrees: string
       JointNudge: JointNudgeState option
       AppPlanningProgress: Axol.Motion.PlanningUpdate option
@@ -306,6 +314,8 @@ module OperatorPolicy =
         && model.Operator.Intent.IsSome
 
 type Msg =
+    | OpenRobotSection of RobotSection
+    | SelectJointArm of ArmSide
     | Operator of OperatorMessage
     | PoseControls of PosePanelMessage
     | Work of WorkspaceMessage
@@ -328,6 +338,8 @@ type Msg =
     | PolicyServerStarted of Result<string, string>
     | SettingsChanged of ConnectionSettings
     | RemoteTimeoutChanged of int
+    | TableReadyElbowSpeedChanged of float
+    | LiveTrackingChanged of int
     | EndpointJointToleranceChanged of float
     | HostChanged of string
     | UsernameChanged of string
@@ -365,11 +377,9 @@ type Msg =
     | CopyCosmosChat
     | CopyArmDiagnostics
     | ClearCosmosChat
-    | PoseNameChanged of string
     | JointStepDegreesChanged of string
     | SelectHandPlanner of ArmPlanner
     | SelectFsIKChecks of FsIKChecks
-    | PlanSdkRestPose
     | PlanTrainingReadyPose
     | PlanJointStep of ArmSide * ArmJoint * JointStepDirection
     | NudgeJointStep of ArmSide * ArmJoint * JointStepDirection
@@ -377,9 +387,6 @@ type Msg =
     | SynchronizeJointNudge
     | CancelJointNudge
     | WorkspaceClearChanged of bool
-    | CapturePose
-    | SelectPose of Guid
-    | DeletePose of Guid
     | AskCosmos
     | CosmosFinished of Guid * Guid * Result<ArmChatReply, string>
     | EnableArms
@@ -731,6 +738,8 @@ module ControllerState =
           Settings = settings
           Secrets = secrets
           PosePanel = PosePanelState.empty
+          RobotSection = RobotJoints
+          SelectedJointArm = LeftArm
           SettingsOpen = needsSetup
           Mode = if simulation then SimulatedRobot else RealRobot
           Session = SessionSnapshot.offline
@@ -745,7 +754,6 @@ module ControllerState =
             { Chat = ArmChatSettings.defaults
               Poses = [] }
           ArmText = ""
-          PoseName = ""
           JointStepDegrees = "1"
           JointNudge = None
           AppPlanningProgress = None
@@ -837,6 +845,7 @@ module ControllerState =
 
     let canSelectHandPlanner (model: Model) =
         match model.Arms with
+        | ArmsInspected _
         | ArmsOffline _ -> true
         | ArmsConnected value ->
             value.Phase = ReadOnlyArms
@@ -955,6 +964,30 @@ module ControllerState =
 
     let rec updateCore message (model: Model) : Model * ControllerEffect list =
         match message with
+        | SelectJointArm side ->
+            { model with
+                SelectedJointArm = side
+                RobotSection = RobotJoints
+                Workspace =
+                    { model.Workspace with
+                        Page = ManualPage }
+                PosePanel =
+                    { model.PosePanel with
+                        IsOpen = false
+                        EditingTable = false } },
+            []
+        | OpenRobotSection section ->
+            { model with
+                RobotSection = section
+                Workspace =
+                    { model.Workspace with
+                        Page = ManualPage }
+                PosePanel =
+                    { model.PosePanel with
+                        IsOpen = false
+                        EditingTable = false
+                        ReturnPage = ManualPage } },
+            []
         | Work _ -> model, []
         | PoseControls action ->
             let ui = model.PosePanel
@@ -1393,6 +1426,27 @@ module ControllerState =
                         model
 
                 next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
+        | TableReadyElbowSpeedChanged value when
+            model.Session.Stage = Offline
+            && List.contains value Axol.Motion.TableReadyElbowSpeed.choices
+            ->
+            let next, effects =
+                updateCore
+                    (SettingsChanged
+                        { model.Settings with
+                            TableReadyElbowRadPerSec = value })
+                    model
+
+            next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
+        | LiveTrackingChanged value when model.Session.Stage = Offline && value >= 10 && value <= 30 ->
+            let next, effects =
+                updateCore
+                    (SettingsChanged
+                        { model.Settings with
+                            LiveTrackingTenths = value })
+                    model
+
+            next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
         | EndpointJointToleranceChanged value when model.Session.Stage = Offline ->
             match EndpointJointTolerance.create value with
             | Error reason -> { model with Error = Some reason }, []
@@ -1576,7 +1630,6 @@ module ControllerState =
                 ArmText = ""
                 ArmProposal = NoArmProposal },
             []
-        | PoseNameChanged value -> { model with PoseName = value }, []
         | JointStepDegreesChanged value -> { model with JointStepDegrees = value }, []
         | PlanTrainingReadyPose when model.Policy.Stage = PolicyDisconnected && model.Workspace.Run.IsNone ->
             let result =
@@ -1609,25 +1662,6 @@ module ControllerState =
             { model with
                 Error = Some "Finish the active task or policy operation before planning the ready pose." },
             []
-        | PlanSdkRestPose ->
-            let proposed =
-                { model with
-                    ArmProposal =
-                        ProposedArmAction(
-                            ReturnToSdkRest,
-                            "Operator requested settled VR startup baseline; review both arms before Start"
-                        ) }
-
-            match proposalForPlanning proposed with
-            | Ok action ->
-                { proposed with
-                    Error = None
-                    ArmHistory =
-                        model.ArmHistory
-                        @ [ "controller",
-                            "VR baseline planning requested; both arms move only after review and explicit Start." ] },
-                [ SendArmCommand(PlanArmAction action) ]
-            | Error error -> { model with Error = Some error }, []
         | NudgeJointStep(side, joint, direction) when model.JointNudge.IsNone && model.ReleasedArm <> Some side ->
             match model.Arms.Telemetry, jointNudgeStep model with
             | Some arm, Ok step ->
@@ -1712,58 +1746,6 @@ module ControllerState =
                                 Model = value } } },
             []
         | SaveArmSettings -> model, [ SaveArmWorkspace model.ArmWorkspace ]
-        | DeletePose id ->
-            let workspace =
-                { model.ArmWorkspace with
-                    Poses = model.ArmWorkspace.Poses |> List.filter (fun pose -> pose.Id <> id) }
-
-            { model with
-                ArmWorkspace = workspace
-                ArmProposal = NoArmProposal },
-            [ SaveArmWorkspace workspace ]
-        | CapturePose ->
-            match model.Arms.Telemetry with
-            | Some value when
-                Stopwatch.GetElapsedTime(value.CapturedAt).TotalMilliseconds < 200.0
-                && value.Phase <> MovingArms
-                && value.Phase <> EnablingArms
-                && value.Fault.IsNone
-                && not (String.IsNullOrWhiteSpace model.PoseName)
-                && model.PoseName.Length <= 80
-                && model.ArmWorkspace.Poses.Length < 100
-                ->
-                let pose =
-                    { Id = Guid.NewGuid()
-                      Name = model.PoseName.Trim()
-                      RobotHost = robotIdentity model
-                      ModelId = value.ModelId
-                      Pose = value.Measured }
-
-                let workspace =
-                    { model.ArmWorkspace with
-                        Poses = model.ArmWorkspace.Poses @ [ pose ] }
-
-                { model with
-                    ArmWorkspace = workspace
-                    PoseName = ""
-                    Error = None },
-                [ SaveArmWorkspace workspace ]
-            | _ ->
-                { model with
-                    Error = Some "A name and fresh stationary measured joints are required to capture a pose." },
-                []
-        | SelectPose id ->
-            match model.Arms.Telemetry, model.ArmWorkspace.Poses |> List.tryFind (fun pose -> pose.Id = id) with
-            | Some telemetry, Some pose when
-                ArmAction.validate (robotIdentity model) telemetry.ModelId (MoveToSavedPose pose) = Ok()
-                ->
-                { model with
-                    ArmProposal = ProposedArmAction(MoveToSavedPose pose, "Operator selected a saved measured pose") },
-                []
-            | _ ->
-                { model with
-                    Error = Some "This saved pose belongs to a different robot/model." },
-                []
         | AskCosmos ->
             match model.Arms.Telemetry, model.ArmProposal with
             | Some telemetry, proposal when
@@ -1859,6 +1841,15 @@ module ControllerState =
                 TorqueReleasePending = false
                 ArmScopeChange = None
                 ReleasedArm = if Result.isOk result then side else model.ReleasedArm
+                RobotSection =
+                    match result, side, model.RobotSection with
+                    | Ok(), Some _, RobotRecovery -> RobotJoints
+                    | _ -> model.RobotSection
+                SelectedJointArm =
+                    match result, side with
+                    | Ok(), Some LeftArm -> RightArm
+                    | Ok(), Some RightArm -> LeftArm
+                    | _ -> model.SelectedJointArm
                 ArmScopeVerified = Result.isOk result
                 Error =
                     match result, side with
@@ -2091,9 +2082,7 @@ module ControllerState =
                 | SelectRobotMode _
                 | PlanJointStep _
                 | ApplyArmProposal
-                | PlanSdkRestPose
                 | PlanTrainingReadyPose
-                | SelectPose _
                 | JointStepDegreesChanged _ -> true
                 | _ -> false
 
@@ -2195,6 +2184,7 @@ module ControllerState =
             match message with
             | Disconnect
             | SelectRobotMode _ -> true
+            | ArmsChanged(ArmsInspected _)
             | ArmsChanged(ArmsOffline _) -> true
             | ArmsChanged(ArmsConnected value) ->
                 model.Arms.Telemetry

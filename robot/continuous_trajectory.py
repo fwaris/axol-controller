@@ -48,13 +48,13 @@ def reconstruct(source,rows,spans,offset,blend,splice,duration):
     speed=1-3*u*u+2*u**3;accel=-6*u+6*u*u
     return q,v*speed[:,None],a*speed[:,None]**2+v*accel[:,None]
 
-def accept(model,source,predictions,action,plan):
+def accept(model,source,predictions,action,plan,*,sampled_tips=None):
     from sequential_cycle import strategy, ordered_rows, validate_bounds
     sequential = strategy(action)
     if sequential:
         if not strategy(plan): raise ValueError('Sequential strategy binding mismatch')
         predictions = ordered_rows(source, predictions)
-        validate_bounds(model, plan)
+        validate_bounds(model, plan, sampled_tips=sampled_tips)
     metadata=plan.get('task_trajectory')
     if not sequential and (type(action.get('continuity_version')) is not int or action['continuity_version']!=VERSION or type(plan.get('continuity_version')) is not int or plan.get('continuity_version')!=VERSION):
         raise ValueError('Matching continuous trajectory support required')
