@@ -1,5 +1,6 @@
 """Conservative preparation envelopes and measurement references; no route search."""
 import itertools
+import os
 import json
 import time
 from pathlib import Path
@@ -291,6 +292,11 @@ DEFAULT_DESTINATIONS = {
 DEFAULT_PROFILES = tuple(DEFAULT_DESTINATIONS.values())
 TABLE_DESTINATIONS = ("table_ready", "table_ready_splayed")
 
+def uses_table_goal(destination):
+    return destination == "table_ready_splayed" or (
+        destination == "table_ready" and "AXOL_JETSON_PREVIEW" in os.environ)
+
+
 def default_pose_target(profile, model_id=None):
     if profile == "preparation_default_vr":
         left = np.deg2rad([-9., -5., 0., 18., 0., 0., -9.])
@@ -318,12 +324,24 @@ def scene_default_pose_target(profile, model, action):
     from pose_scene_override import POLICY as OVERRIDE_POLICY
     bound = (action.get("pose_scene_override_policy") == OVERRIDE_POLICY if effective is None else
              type(tabletop) in (int, float) and (abs(tabletop - effective) <= 1e-9 or abs(tabletop - effective - .008) <= 1e-9))
-    if (profile != DEFAULT_DESTINATIONS["table_ready_splayed"] or action.get("operator_direct") is not True
+    on_jetson = "AXOL_JETSON_PREVIEW" in os.environ
+    if (profile not in (TABLE_PROFILES if on_jetson else TABLE_PROFILES[1:]) or action.get("operator_direct") is not True
             or type(tabletop) not in (int, float) or not np.isfinite(tabletop) or not -1. < tabletop < 2.
             or not bound):
         raise ValueError("Invalid tabletop binding for splayed Table ready")
 
-    levels = asset("training_ready_pose.json", model.id).get("table_ready_splayed_levels", [])
+    calibration = asset("training_ready_pose.json", model.id)
+    if on_jetson:
+        from tip_height import arm_surface_lows
+        minimum = tabletop + MARGIN + .015
+        levels = calibration["table_ready_full_arm_levels"][model.id][profile]
+        for candidate in [baseline] + [vector(level, 14) for level in levels]:
+            model.validate(candidate)
+            if min(z for _, z in arm_surface_lows(model, model.transforms(candidate))) >= minimum:
+                return candidate
+        raise ValueError(f"No Table Ready posture clears {minimum:.3f} m across both arms with settling reserve.")
+
+    levels = calibration.get("table_ready_splayed_levels", [])
     if not isinstance(levels, list) or len(levels) > 12:
         raise ValueError("Invalid splayed Table ready calibrations")
     minimum = tabletop + MARGIN + .015

@@ -17,7 +17,8 @@ def source(message):
     # Override applies to the route, not the requested splayed endpoint.
     # Derive the endpoint height only from the validated scene setting.
     from tip_height import height_floor
-    goal_height = height_floor(message) if message["destination"] == "table_ready_splayed" else None
+    from preparation_geometry import uses_table_goal
+    goal_height = height_floor(message) if uses_table_goal(message["destination"]) else None
     result = dict(message, minimum_tip_height=None, table_mode="model_led", workspace=None,
                   pose_depth_version=0, pose_depth_observation=False, pose_retraction_policy=None)
     result.pop("table_ready_goal_height", None)
@@ -30,11 +31,12 @@ def validate_action(action):
     marker = action.get("pose_scene_override_policy")
     if marker is None:
         return False
+    from preparation_geometry import uses_table_goal
     if (marker != POLICY or action.get("kind") not in PROFILES
             or action.get("operator_direct") is not True
             or any(action.get(name) is not None for name in
                    ("minimum_tip_height", "workspace", "pose_depth_grid", "pose_retraction_policy", "raised_ready_policy"))
-            or (action.get("table_ready_goal_height") is not None and action.get("kind") != PROFILES[2])):
+            or (action.get("table_ready_goal_height") is not None and not uses_table_goal(DESTINATIONS[PROFILES.index(action["kind"])]))):
         raise ValueError("Scene override requires an explicit default pose without estimated-scene constraints")
     return True
 

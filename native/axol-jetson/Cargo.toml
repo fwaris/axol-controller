@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+fsik = { path = "../../../FsIK/rust" }
+nalgebra = "=0.34.1"
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 
 [profile.release]

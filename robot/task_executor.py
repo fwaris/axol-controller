@@ -208,6 +208,12 @@ class TaskExecutor:
             desktop=message.get('desktop_plan_version')
             if desktop is not None and (type(desktop) is not int or desktop!=1 or intent is None):
                 raise ValueError('Matching desktop task planning support required')
+            local=message.get('jetson_cartesian_version')
+            if local is not None and (type(local) is not int or local!=1 or desktop is not None
+                    or 'AXOL_JETSON_PREVIEW' not in os.environ or os.environ.get('AXOL_JETSON_NAMED_EXECUTION')!='1'
+                    or intent!='continuous' or message.get('preview_first') is True or continuity!=1 or message.get('cartesian_execution_version')!=1
+                    or message.get('cartesian_continuity_version')!=1 or height_floor(message) is None):
+                raise ValueError('Jetson streaming requires local execution, Cartesian continuity and a bound table height')
             cartesian=message.get('cartesian_execution_version')
             observation_retry=message.get('observation_retry_version')
             if observation_retry is not None and (type(observation_retry) is not int or observation_retry!=1):
@@ -215,7 +221,7 @@ class TaskExecutor:
             if cartesian is not None:
                 from cartesian_preview import execution_mode
                 execution_mode(message)
-                if desktop!=1 or intent not in ('one_chunk','continuous'):
+                if (desktop!=1 and local!=1) or intent not in ('one_chunk','continuous'):
                     raise ValueError('Cartesian execution requires a matching explicit desktop task')
             elif message.get('cartesian_continuity_version') is not None:
                 raise ValueError('Unexpected Cartesian continuity support')
@@ -240,7 +246,7 @@ class TaskExecutor:
             c.state=replace(c.state,last_authority=now)
             self.run=dict(progress_guards=guards,id=run_id,deadline=now+limit,observation_after=now,observation_retry_version=observation_retry,mode=mode,table_mode=table_mode,workspace=table,execution_intent=intent,operator_token=message.get("operator_token"),
                           task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True,
-                          execution_strategy=STRATEGY if sequential else None,continuity_version=continuity,desktop_plan_version=desktop,cartesian_execution_version=cartesian,
+                          execution_strategy=STRATEGY if sequential else None,continuity_version=continuity,jetson_cartesian_version=local,desktop_plan_version=desktop,cartesian_execution_version=cartesian,
                           cartesian_continuity_version=message.get('cartesian_continuity_version'))
             bind_height(self.run,message)
             if kind=="task_return":
@@ -308,6 +314,13 @@ class TaskExecutor:
                 transfer_age_ms=(c.clock()-min(times))*1000)
             if self.sequential():
                 self.observation['execution_strategy']=STRATEGY
+            if self.run.get("jetson_cartesian_version")==1:
+                parent=c.state.plan if c.state.phase=="moving" else None
+                if parent is not None and seen<c.state.started:
+                    self.event("observation_retry",version=1,code="parent_changed",reason="Capture preceded the active trajectory")
+                    self.observation=None
+                    return
+                self.observation.update(jetson_cartesian_version=1,parent_plan_id=parent["id"] if parent else None)
             if self.run.get("desktop_plan_version")==1:
                 self.observation["desktop_plan_version"]=1
             if self.run.get('cartesian_execution_version')==1:
@@ -342,13 +355,22 @@ class TaskExecutor:
             c.check_policy_cameras(obs["cameras"],compare_sequence=False)
             if c.operation is not None and not c.operation.done() and not self.continuous():
                 raise ValueError("Only one task validation may be in flight")
-            action=dict(kind="task_policy",run_id=self.run["id"],state=obs["state"],actions=message["actions"],
+            if self.run.get("jetson_cartesian_version")==1:
+                from cartesian_preview import bind
+                binding=bind(message.get("cartesian"),obs,c.backend.model)
+                inputs=dict(actions=binding["actions"],cartesian=binding,tool_targets=message["tool_targets"],
+                            cartesian_execution_version=1,cartesian_continuity_version=1)
+            else:
+                inputs=dict(actions=message["actions"])
+            action=dict(kind="task_policy",run_id=self.run["id"],state=obs["state"],**inputs,
                         observation_id=obs["id"],workspace=self.run["workspace"],table_mode=self.run["table_mode"],supervised=True,latency_budget=message["latency_budget"]+self.planning_latency)
             bind_height(action,self.run)
             if self.run.get('execution_intent'):
                 action['latency_budget']=min(12.,action['latency_budget'])
                 action.pop('supervised',None)
                 action.update(operator_direct=True,operator_token=self.run['operator_token'],task_execution_policy=TASK_EXECUTION_POLICY,joint_target_policy=JOINT_TARGET_POLICY)
+                if self.run.get('jetson_cartesian_version')==1:
+                    bind_height(action,self.run)
                 if self.continuous():
                     action['continuity_version']=1
                     self.latest_prediction=(action,obs)
@@ -790,6 +812,10 @@ class TaskExecutor:
             if c.remote_authority.expired(c.state.last_authority):raise ValueError('Application movement authority expired')
             now=c.clock();age=now-observed['seen']
             if age<0 or age>=TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-2.:raise ValueError('Prediction no longer has enough observation lifetime')
+            if self.run.get("jetson_cartesian_version")==1:
+                current=c.state.plan["id"] if c.state.phase=="moving" else None
+                if observed["parent_plan_id"]!=current:
+                    raise ValueError("Observation parent changed before Jetson planning")
             requested=dict(action,observation_budget=dict(version=1,age_seconds=age,force_prefix=False))
             if desktop is not None:
                 request, request_text, payload, parent, began = desktop
@@ -822,6 +848,8 @@ class TaskExecutor:
             if c.operator.mode!='arms' or c.operator.token!=self.run.get('operator_token'):raise ValueError('Continuous operator binding changed')
             if c.remote_authority.expired(c.state.last_authority):raise ValueError('Application movement authority expired')
             plan=dict(result['plan'],id=str(uuid.uuid4()),epoch=epoch)
+            if self.run.get("jetson_cartesian_version")==1 and plan.get("planner")!="axol_jetson":
+                raise ValueError("Jetson task requires a locally accepted Cartesian trajectory")
             if plan.get('continuity_version')!=1 or plan.get('observation_budget')!=requested['observation_budget'] or plan.get('model_id')!=c.backend.model.id or plan.get('run_id')!=run_id or plan.get('observation_id')!=observed['id']:
                 raise ValueError('Continuous plan identity or observation budget mismatch')
             require_binding(plan,self.run)

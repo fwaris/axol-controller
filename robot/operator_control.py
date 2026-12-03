@@ -336,7 +336,7 @@ class OperatorControl:
         c.state=replace(c.state,phase='moving',plan=plan,started=now,reason='Executing requested pose')
 
     async def plan_pose(self,message,request,target,table,execute,context,depth_preview=False):
-        from preparation_geometry import CARRY_POLICY, DEFAULT_POSE_POLICY, DEFAULT_DESTINATIONS, TABLE_DESTINATIONS
+        from preparation_geometry import CARRY_POLICY, DEFAULT_POSE_POLICY, DEFAULT_DESTINATIONS, TABLE_DESTINATIONS, uses_table_goal
         c=self.c;token,epoch,generation=context
         if c.state.epoch!=epoch or c.state.generation!=generation or (execute and (self.token!=token or self.mode!='arms')):return
         observed = None
@@ -359,7 +359,7 @@ class OperatorControl:
         try:
             source = self.pose_margin_source(message, reduced_margin)
             illustration_action = dict(source, operator_direct=True)
-            if target == 'table_ready_splayed' and height_floor(message) is not None:
+            if uses_table_goal(target) and height_floor(message) is not None:
                 illustration_action['table_ready_goal_height'] = height_floor(message)
             if depth_preview or needs_depth:
                 from pose_depth import PoseExposureUnavailable, record_pose
@@ -425,7 +425,7 @@ class OperatorControl:
             if raised_ready:
                 from raised_ready import POLICY
                 action['raised_ready_policy'] = POLICY
-            if target == 'table_ready_splayed':
+            if uses_table_goal(target):
                 goal_height = message.get('table_ready_goal_height',height_floor(message))
                 if goal_height is not None:action['table_ready_goal_height'] = goal_height
             if message.get('pose_scene_override_policy') is not None:

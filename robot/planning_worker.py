@@ -9,6 +9,9 @@ from app_motion_bridge import plan_on_app, accept_desktop_task, MAX_TASK_UPLOAD
 
 def plan(request, simulate=False):
     if "AXOL_JETSON_PREVIEW" in os.environ:
+        if request["action"].get("kind") == "task_policy" and request["action"].get("cartesian") and os.environ.get("AXOL_JETSON_NAMED_EXECUTION") == "1":
+            from jetson_cartesian import cartesian_task
+            return cartesian_task(request, simulate, json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
         from jetson_pose import named_pose
         return named_pose(request, simulate, json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
     return plan_on_app(request, simulate)

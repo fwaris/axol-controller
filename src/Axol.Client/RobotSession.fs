@@ -634,6 +634,7 @@ type SshRobotSession
                       "continuous_trajectory.py"
                       "planning_worker.py"
                       "jetson_pose.py"
+                      "jetson_cartesian.py"
                       "planner_wire.py"
                       "preparation_kinematics.py"
                       "preparation.py"

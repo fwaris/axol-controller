@@ -1534,6 +1534,66 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(self.c.state.plan)
         finally:self.backend.simulation=True
 
+    async def test_jetson_cartesian_session_replaces_active_plan(self):
+        import os
+        from test_jetson_cartesian import fixture
+        from cartesian_preview import poses
+        request=fixture()
+        action=request["action"]
+        height={k:v for k,v in action.items() if k in ("minimum_tip_height","tip_height_version","gripper_surface_geometry","gripper_surface_margin")}
+        limits=json.dumps(dict(elbow=.015,velocity=.05,acceleration=.05,tip=.01))
+        with patch.dict(os.environ,AXOL_JETSON_PREVIEW=limits,AXOL_JETSON_NAMED_EXECUTION="1"):
+            await self.c.release()
+            await self.c.claim()
+            self.backend.q=np.array(request["start"])
+            await self.c.read_state()
+            token=str(uuid.uuid4())
+            prepared=await self.send("task_operator_prepare",mode="arms",initialize_grippers=True,
+                                     jetson_cartesian_version=1,token=token,**height)
+            self.assertTrue(prepared["ok"],prepared["error"])
+            await self.c.operation
+            run=action["run_id"]
+            begun=await self.send("task_begin",run_id=run,source_epoch=self.c.state.epoch,mode="continuous",
+                execution_intent="continuous",operator_token=token,table_mode="model_led",workspace=None,
+                task="Move both tools",continuity_version=1,cartesian_execution_version=1,cartesian_continuity_version=1,
+                jetson_cartesian_version=1,joint_target_policy=action["joint_target_policy"],
+                task_execution_policy=action["task_execution_policy"],**height)
+            self.assertTrue(begun["ok"],begun["error"])
+            for index in range(2):
+                await self.tick(1/120)
+                reply=await self.send("task_observe",run_id=run,cameras=self.refresh_task_cameras())
+                self.assertTrue(reply["ok"],reply["error"])
+                obs=self.c.tasks.observation
+                self.assertEqual(1,obs["jetson_cartesian_version"])
+                joints=np.delete(obs["state"],[7,15])
+                frames=self.backend.model.transforms(joints)
+                def encode(frame,jaw):
+                    return [*frame[:3,3],*frame[:3,0],*frame[:3,1],jaw]
+                anchor=encode(frames["left_gripper"],obs["state"][7])+encode(frames["right_gripper"],obs["state"][15])
+                binding=dict(action["cartesian"],capture_time_s=obs["seen"],observation_id=obs["id"],anchor=anchor)
+                rows=[row.copy() for row in binding["actions"]]
+                for row in rows:
+                    row[9],row[19]=obs["state"][7],obs["state"][15]
+                binding["actions"]=rows
+                targets=[encode(l,row[9])+encode(r,row[19]) for (l,r),row in zip(poses(anchor) @ poses(rows),rows)]
+                reply=await self.send("task_predict",run_id=run,observation_id=obs["id"],cartesian=binding,
+                                      tool_targets=targets,latency_budget=3.)
+                self.assertTrue(reply["ok"],reply["error"])
+                await self.c.operation
+                self.assertEqual("moving",self.c.state.phase,list(self.c.tasks.trace))
+                if index==0:
+                    parent=self.c.state.plan["id"]
+            pending=self.c.tasks.pending
+            self.assertIsNotNone(pending,list(self.c.tasks.trace))
+            while self.now<pending["start_at"]:
+                self.c.state=replace(self.c.state,last_authority=self.now)
+                self.refresh_task_cameras()
+                await self.tick(1/120)
+            self.assertEqual(parent,self.c.state.plan["task_trajectory"]["parent_plan_id"])
+            self.assertEqual(pending["id"],self.c.state.plan["id"])
+            self.assertTrue((await self.send("stop"))["ok"])
+            self.assertIsNone(self.c.tasks.pending)
+
     async def test_jetson_named_move_from_hold_to_verified_endpoint(self):
         from preparation_geometry import DEFAULT_DESTINATIONS, default_pose_target
         import os
@@ -1560,6 +1620,20 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
                     if self.c.state.phase!='moving':break
                 self.assertEqual('pose_complete',self.c.policy_delivery.get('stage'),self.c.state.reason)
                 np.testing.assert_allclose(self.backend.q,goal,atol=1e-8)
+                if destination == "table_ready":
+                    await self.prepare("wheels")
+                    binding = self.c.operator.binding
+                    self.assertTrue((await self.base_send("operator_prepare", **binding))["ok"])
+                    self.assertTrue((await self.base_send("operator_arm", neutral=True, **binding))["ok"])
+                    sample = await self.base_send("operator_sample", deadman=True, forward=.05,
+                        left=0., counterclockwise=0., input_deadline=self.now+.5, **binding)
+                    self.assertTrue(sample["ok"],sample["error"])
+                    self.assertGreater(self.base.motion.forward,0.)
+                    np.testing.assert_allclose(self.c.target,goal,atol=1e-8)
+                    self.assertTrue((await self.base_send("stop"))["ok"])
+                    self.base.tick()
+                    self.assertEqual(Motion(),self.base.motion)
+                    await self.prepare("arms")
 
     async def test_jetson_named_move_stop_and_preview_only(self):
         from preparation_geometry import default_pose_target

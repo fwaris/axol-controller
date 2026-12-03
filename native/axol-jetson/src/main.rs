@@ -142,7 +142,53 @@ impl Timing {
     }
 }
 
+// One chain per arm, seeded by measured joints and then by each accepted row.
+fn cartesian_chunk(model_path: &str) -> Result<()> {
+    use fsik::geometry::{Chain, Pose, Vec3};
+    use fsik::solver::{Options, Worker};
+    use nalgebra::{Quaternion, UnitQuaternion};
+    let xml = std::fs::read_to_string(model_path)?;
+    let mut input = io::stdin().lock();
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    let seed: Joints = serde_json::from_value(receive(&mut input)?)?;
+    let mut solutions = Vec::new();
+    for (index, side) in ["left", "right"].iter().enumerate() {
+        let chain = Chain::from_urdf(&xml, "root", &format!("{side}_gripper"))?;
+        let expected: Vec<_> = ["s1_0", "s2_0", "s3_0", "e1_0", "e2_0", "w1_0", "w2_0"]
+            .iter()
+            .map(|suffix| format!("{side}_{suffix}"))
+            .collect();
+        if chain.names() != expected {
+            return Err("Cartesian chain joint order mismatch".into());
+        }
+        let mut worker = Worker::new(&chain);
+        let mut q = seed[7 * index..7 * index + 7].to_vec();
+        let mut rows = Vec::new();
+        for row in 0..32 {
+            let p: [f64; 7] = serde_json::from_value(receive(&mut input)?)?;
+            let rotation = Quaternion::new(p[3], p[4], p[5], p[6]);
+            if (rotation.norm() - 1.).abs() > 1e-6 {
+                return Err("Invalid Cartesian rotation".into());
+            }
+            let target = Pose {
+                position: Vec3::new(p[0], p[1], p[2]),
+                orientation: UnitQuaternion::new_unchecked(rotation),
+            };
+            let solution = worker
+                .solve_near(Options::default(), 0.5, target, &q)
+                .map_err(|_| format!("{side} Cartesian IK failed at row {row}"))?;
+            q = solution.angles;
+            rows.push(q.clone());
+        }
+        solutions.push(rows);
+    }
+    send(&mut output, json!(solutions))
+}
+
 fn run() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--cartesian-chunk") {
+        return cartesian_chunk(&std::env::args().nth(2).ok_or("Missing local URDF")?);
+    }
     let mut input = io::stdin().lock();
     let mut out = io::BufWriter::new(io::stdout().lock());
     let setup = receive(&mut input)?;

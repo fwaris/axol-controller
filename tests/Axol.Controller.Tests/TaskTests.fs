@@ -2507,6 +2507,37 @@ module ContinuousInferenceTests =
         Assert.Empty effects
 
     [<Fact>]
+    let ``Axol task sends absolute tool alignments and jaw targets`` () =
+        let initial = running ()
+        let run = initial.Workspace.Run.Value
+        let observation = Guid.NewGuid()
+        let tool x jaw = [ x; 0.; 0.; 1.; 0.; 0.; 0.; 1.; 0.; jaw ]
+        let model =
+            { initial with
+                Operator = { initial.Operator with JetsonNamedPoses = true }
+                Workspace =
+                    { initial.Workspace with
+                        MotionReady = ServiceCartesianContinuous
+                        CartesianContinuitySupported = true
+                        Run = Some { run with Pipeline = PredictingTask(observation, "{}", Stopwatch.GetTimestamp()) } } }
+        let prediction =
+            { InputState = tool 0.2 0.5 @ tool -0.2 0.5
+              Actions = List.replicate 32 (tool 0.01 0.4 @ tool -0.02 0.6)
+              Cartesian = Some(JsonSerializer.SerializeToElement {| observation_id = string observation |}) }
+        let _, effects = TaskState.update (CartesianTaskInferenceReady(run.Id, observation, 1., Ok prediction)) model
+        match effects with
+        | [ SendTaskCommand(id, "task_predict", payload) ] ->
+            Assert.Equal(run.Id, id)
+            use doc = JsonDocument.Parse payload
+            let targets = doc.RootElement.GetProperty("tool_targets")
+            Assert.Equal(32, targets.GetArrayLength())
+            Assert.Equal(0.21, targets.[0].[0].GetDouble(), 10)
+            Assert.Equal(-0.22, targets.[0].[10].GetDouble(), 10)
+            Assert.Equal(0.4, targets.[0].[9].GetDouble())
+            Assert.Equal(0.6, targets.[0].[19].GetDouble())
+        | _ -> failwithf "Expected only a Jetson prediction command, got %A" effects
+
+    [<Fact>]
     let ``Prediction acknowledgement starts another capture while validation and motion survive`` () =
         let initial = running ()
         let run = initial.Workspace.Run.Value
@@ -2583,6 +2614,28 @@ module ContinuousInferenceTests =
         Assert.Equal(RunningMotion successor, next.Workspace.Run.Value.Motion)
         Assert.Equal(NoSuccessor, next.Workspace.Run.Value.Successor)
         Assert.Empty effects
+
+    [<Theory>]
+    [<InlineData(true)>]
+    [<InlineData(false)>]
+    let ``Three stationary streaming rejections respect the operator guard`` enabled =
+        let initial = running ()
+        let run = initial.Workspace.Run.Value
+        let observation = Guid.NewGuid()
+        let model =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        ProgressGuards = { initial.Workspace.ProgressGuards with Rejections = enabled }
+                        Run = Some { run with Motion = NoTaskMotion; PlanningRejections = 2; Successor = ValidatingSuccessor observation } } }
+        let payload =
+            JsonSerializer.Serialize
+                {| kind = "task_candidate_rejected"; run_id = string run.Id
+                   observation_id = string observation; reason = "left Cartesian IK failed at row 28" |}
+        let next, effects = TaskState.update (TaskWireReceived payload) model
+        Assert.Equal(enabled, next.Workspace.Run.IsNone)
+        Assert.Equal(enabled, List.contains FreezeTaskTransports effects)
+        Assert.Contains("row 28", next.Workspace.Notice)
 
     [<Fact>]
     let ``A rejected candidate retains the active trajectory and inference`` () =

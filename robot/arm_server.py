@@ -649,7 +649,7 @@ class ArmController:
         operation = "initialize_grippers" if policy else "enable_hold"
         began = self.clock()
         try:
-            if "AXOL_JETSON_PREVIEW" in os.environ and (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1" or policy):
+            if "AXOL_JETSON_PREVIEW" in os.environ and os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1":
                 raise ValueError("Jetson named-pose preview mode does not enable motors")
             deadline = self.clock() + 3
             while not self.interlock.stationary():
@@ -838,7 +838,14 @@ class ArmController:
                     elif plan.get('surface_recovery_policy') is not None:
                         from surface_recovery import complete
                         recovery_ready = complete(self.backend.model,self.state.measured,plan)
-                    if error <= math.radians(2) and recovery_ready:
+                    clearance_error = None
+                    if error <= math.radians(2) and plan.get('planner') == 'axol_jetson' and plan.get('table_ready_goal_height') is not None:
+                        try:
+                            from tip_height import arm_surface_lows
+                            check_rows(self.backend.model, [self.state.measured], plan['table_ready_goal_height'], surfaces=arm_surface_lows)
+                        except ValueError as failure:
+                            clearance_error = str(failure)
+                    if error <= math.radians(2) and recovery_ready and clearance_error is None:
                         elapsed = max(0., now-self.state.started)
                         timing = f" · move took {elapsed:.1f} s" if plan.get("operator_request_id") else ""
                         self.state = replace(self.state, phase="holding", plan=None,
@@ -854,7 +861,8 @@ class ArmController:
                                 endpoint_error_deg=math.degrees(error))
                         elif plan.get("preparation_profile"): self.preparation.completed(plan)
                     elif now-self.state.started > plan["duration"]+5:
-                        self.stop("Raised Table ready did not achieve measured clearance; hold retained; inspect locally"
+                        self.stop(clearance_error if clearance_error else
+                                  "Raised Table ready did not achieve measured clearance; hold retained; inspect locally"
                                   if plan.get('raised_ready_policy') is not None else
                                   "Elbow splay did not achieve measured clearance; hold retained; inspect locally"
                                   if plan.get('surface_recovery_policy') == 'elbow_splay_v1' else
@@ -991,9 +999,16 @@ class ArmController:
             if "AXOL_JETSON_PREVIEW" in os.environ:
                 read_only = kind in ("stop", "status", "task_capabilities", "task_operator_table", "task_operator_preview")
                 named_move = (kind in ("pulse", "task_freeze", "task_pause")
-                              or kind == "task_operator_prepare" and message.get("mode") == "arms" and message.get("initialize_grippers") is False
+                              or kind == "task_operator_prepare" and message.get("mode") in ("arms", "wheels") and message.get("initialize_grippers") is False
                               or kind == "task_operator_pose" and message.get("destination") in ("vr_ready", "table_ready", "table_ready_splayed"))
-                if not read_only and not (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") == "1" and named_move):
+                local_task = (
+                    kind == "task_operator_prepare" and message.get("mode") == "arms"
+                    and message.get("initialize_grippers") is True and message.get("jetson_cartesian_version") == 1
+                    and height_floor(message) is not None
+                    or kind == "task_begin" and message.get("jetson_cartesian_version") == 1
+                    or (self.tasks.run or {}).get("jetson_cartesian_version") == 1
+                    and kind in ("task_observe", "task_predict", "task_pulse"))
+                if not read_only and not (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") == "1" and (named_move or local_task)):
                     raise ValueError("Command unavailable in the selected Jetson named-pose mode")
             released = getattr(self.backend, "released_arm", None)
             if released is not None:

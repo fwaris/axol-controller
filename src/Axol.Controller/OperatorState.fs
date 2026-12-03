@@ -549,6 +549,10 @@ module OperatorControls =
                                         model.Workspace.VerifierReady } }
 
                 match motion, vision with
+                | _ when model.Operator.JetsonNamedPoses &&
+                         (model.Operator.NamedPosePreviewOnly || motion <> ServiceCartesianContinuous
+                          || card.Mode <> ContinuousTask || not model.Workspace.TipHeightEnabled) ->
+                    fail "Axol Cosmos tasks require an execution session, Continuous mode, a Cartesian streaming policy and a table height." checkedModel
                 | ServiceSingleChunk, _ when card.Mode <> ReviewInference ->
                     fail
                         "Select One chunk for the Cartesian model. Continuous execution is not enabled yet."
@@ -820,6 +824,10 @@ module OperatorControls =
                          tip_height_version = Axol.Motion.SurfacePolicy.Version
                          gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
                          gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId
+                         jetson_cartesian_version =
+                          (match intent with
+                           | StartOperatorTask _ when model.Operator.JetsonNamedPoses -> Some 1
+                           | _ -> None)
                          initialize_grippers =
                           (match intent with
                            | StartOperatorTask _ -> true

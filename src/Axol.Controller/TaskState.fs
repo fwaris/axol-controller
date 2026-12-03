@@ -167,7 +167,15 @@ module TaskState =
           PlanningRejections = 0 }
 
     let private beginTask previewFirst ids (model: Model) =
+        let jetson = model.Operator.JetsonNamedPoses
         match ids, model.Arms.Telemetry, TaskTableMode.workspace model.Workspace.TableMode model.Policy with
+        | _ :: _, _, _ when jetson && (previewFirst || not (OperatorPolicy.armsReady model)) ->
+            fail "Use the operator Start action to authorize a continuous Axol task." model
+        | id :: _, _, _ when jetson && (model.Workspace.MotionReady <> ServiceCartesianContinuous
+                                        || not model.Workspace.CartesianContinuitySupported
+                                        || not model.Workspace.TipHeightEnabled
+                                        || not (model.Workspace.Cards |> List.exists (fun c -> c.Id = id && c.Mode = ContinuousTask))) ->
+            fail "Axol Cosmos execution requires Continuous task mode, a streaming Cartesian policy and an enabled tabletop height." model
         | _ :: _, _, _ when
             model.Workspace.ProgressGuards <> TaskProgressGuards.defaults
             && not model.Workspace.ProgressGuardsSupported
@@ -249,13 +257,13 @@ module TaskState =
                             model.Workspace.MotionReady = ServiceCartesianContinuous
                             || model.Workspace.MotionReady = ServiceSingleChunk
                         then
-                            model.Workspace.CartesianStrategy
+                            if jetson then ExperimentalStreaming else model.Workspace.CartesianStrategy
                         else
                             ExperimentalStreaming
                     Stitching =
                         card.Mode = ContinuousTask
                         && OperatorPolicy.armsReady model
-                        && (model.Workspace.MotionReady = ServiceReady
+                        && (jetson || model.Workspace.MotionReady = ServiceReady
                             || model.Workspace.CartesianStrategy = ExperimentalStreaming) }
 
             let work = setCard id ActiveTask "" model.Workspace
@@ -322,7 +330,8 @@ module TaskState =
                        else
                            None)
                      continuity_version = (if run.Stitching then Some 1 else None)
-                     desktop_plan_version = (if OperatorPolicy.armsReady model then Some 1 else None)
+                     jetson_cartesian_version = (if jetson then Some 1 else None)
+                     desktop_plan_version = (if not jetson && OperatorPolicy.armsReady model then Some 1 else None)
                      cartesian_execution_version =
                       (if
                            work.MotionReady = ServiceSingleChunk
@@ -991,19 +1000,24 @@ module TaskState =
                         model,
                     []
                 | "task_candidate_rejected" when run.Stitching ->
+                    let reason = text "reason" value
+                    let stationary = run.Motion = NoTaskMotion
                     let next =
                         match run.Successor with
                         | ValidatingSuccessor id when text "observation_id" value = string id ->
-                            { run with Successor = NoSuccessor }
+                            { run with
+                                Successor = NoSuccessor
+                                PlanningRejections = if stationary then run.PlanningRejections + 1 else run.PlanningRejections }
                         | _ -> run
 
-                    let updated = updateRun next model
-
-                    { updated with
-                        Workspace =
-                            { updated.Workspace with
-                                Notice = "Waiting for a valid continuation: " + text "reason" value } },
-                    []
+                    if stationary && next.PlanningRejections >= 3 && model.Workspace.ProgressGuards.Rejections then
+                        fail ("No motion started. Three consecutive plans were rejected. " + reason) model
+                    else
+                        let updated = updateRun next model
+                        let notice =
+                            if stationary then $"Holding · plan rejected ({next.PlanningRejections}). {reason}"
+                            else "Waiting for a valid continuation: " + reason
+                        { updated with Workspace = { updated.Workspace with Notice = notice } }, []
                 | "task_planned" when run.Stitching ->
                     let raw = value.GetProperty "plan"
                     let plan = TaskWorkspace.preview raw
@@ -1734,12 +1748,29 @@ module TaskState =
                     next,
                     effects
                     |> List.map (function
+                        | SubmitDesktopTask(r, o, _, _, latency, elapsed) when model.Operator.JetsonNamedPoses ->
+                            let decode row = Axol.Motion.CartesianActions.decode row |> Result.defaultWith invalidOp
+                            let anchor = decode prediction.InputState
+                            let targets =
+                                prediction.Actions
+                                |> List.map (decode >> Axol.Motion.CartesianActions.absolute anchor >> Axol.Motion.CartesianActions.encode)
+                            command r "task_predict"
+                                {| run_id = string r
+                                   observation_id = string o
+                                   cartesian = prediction.Cartesian.Value
+                                   tool_targets = targets
+                                   latency_budget = latency
+                                   inference_seconds = elapsed |}
                         | SubmitDesktopTask(r, o, g, _, latency, elapsed) ->
                             SubmitCartesianTask(r, o, g, prediction, latency, elapsed)
                         | effect -> effect)
                 | Some run when run.Id = runId ->
                     fail "Cartesian execution mode was not negotiated with the adapter." model
                 | _ -> model, []
+            | Ok _ when model.Operator.JetsonNamedPoses ->
+                update
+                    (DesktopTaskInferenceReady(runId, observationId, seconds, Error "Axol requires a Cartesian tool prediction."))
+                    model
             | _ ->
                 update
                     (DesktopTaskInferenceReady(
@@ -2410,9 +2441,11 @@ module TaskEffects =
                 use observed = JsonDocument.Parse state
 
                 let desktop =
-                    match observed.RootElement.TryGetProperty "desktop_plan_version" with
-                    | true, value -> value.GetInt32() = 1
-                    | _ -> false
+                    [ "desktop_plan_version"; "jetson_cartesian_version" ]
+                    |> List.exists (fun name ->
+                        match observed.RootElement.TryGetProperty(name: string) with
+                        | true, value -> value.GetInt32() = 1
+                        | _ -> false)
 
                 Cmd.OfTask.perform
                     (fun () -> services.Predict(run, endpoint, instruction, state, cameras))

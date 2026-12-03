@@ -42,6 +42,36 @@ class JetsonPoseTests(unittest.TestCase):
                 plan(dict(action=dict(kind="task_policy")), True)
             remote.assert_not_called()
 
+    def test_table_ready_targets_clear_cosmos_floor_on_sdk_model(self):
+        from tempfile import TemporaryDirectory
+        from test_raised_ready import sdk_fixture
+        from test_tip_height import binding
+        from preparation_geometry import CARRY_POLICY, DEFAULT_POSE_POLICY
+        from pose_scene_override import POLICY, source
+        from tip_height import arm_surface_lows, check_rows
+        with TemporaryDirectory() as folder, patch.dict(os.environ, AXOL_JETSON_PREVIEW=json.dumps(self.limits)):
+            model, bundle = sdk_fixture(folder)
+            for destination in ("table_ready", "table_ready_splayed"):
+                profile = DEFAULT_DESTINATIONS[destination]
+                start = default_pose_target(profile,model.id)
+                with self.assertRaises(ValueError):
+                    check_rows(model,[start],.570,surfaces=arm_surface_lows)
+                command = source(dict(kind="task_operator_preview",destination=destination,
+                                      pose_scene_override_policy=POLICY,**binding(.570)))
+                action = dict(kind=profile, operator_direct=True,model_id=model.id,request_id="preview",
+                              default_pose_policy=DEFAULT_POSE_POLICY,carry_policy=CARRY_POLICY,
+                              preparation_binding=dict(carry_policy=CARRY_POLICY,default_pose_policy=DEFAULT_POSE_POLICY,location="unmodeled_scene"),
+                              pose_scene_override_policy=POLICY,table_ready_goal_height=command["table_ready_goal_height"])
+                with patch("app_motion_model.collision_context", return_value=(model,None,None,model.names)), \
+                     patch("app_motion_model.model_bundle", return_value=bundle):
+                    accepted = plan(dict(start=start.tolist(),action=action), True)
+                self.assertEqual(.570,accepted["table_ready_goal_height"])
+                check_rows(model,[accepted["target"]],.585,surfaces=arm_surface_lows)
+                np.testing.assert_allclose(accepted["target"],accepted["path"][-1])
+                from preparation_geometry import scene_default_pose_target
+                with self.assertRaisesRegex(ValueError,"No Table Ready posture"):
+                    scene_default_pose_target(profile,model,dict(action,table_ready_goal_height=1.5))
+
     def test_direct_clock_preserves_endpoints_and_elbow_limit(self):
         model = Model()
         goal = default_pose_target(DEFAULT_DESTINATIONS["vr_ready"], model.id)

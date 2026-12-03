@@ -403,7 +403,7 @@ module PolicyVllm =
                     if
                         not (
                             matches "cartesian_execution_version" "1"
-                            && matches "desktop_plan_version" "1"
+                            && (matches "desktop_plan_version" "1" || matches "jetson_cartesian_version" "1")
                             && (matches "execution_intent" "\"one_chunk\""
                                 || (contract.Execution = ContinuousChunks
                                     && matches "execution_intent" "\"continuous\""
@@ -436,6 +436,10 @@ module PolicyVllm =
                         input
                         prepared
                         token
+
+                if contract.Representation = AnchoredToolActions && fst (observation.TryGetProperty "jetson_cartesian_version") then
+                    for row in input :: rows do
+                        Axol.Motion.CartesianActions.decode row |> Result.defaultWith invalidOp |> ignore
 
                 let binding =
                     if contract.Representation = AnchoredToolActions then

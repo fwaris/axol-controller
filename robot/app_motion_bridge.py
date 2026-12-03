@@ -250,6 +250,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
             location=action['preparation_binding'].get('location')
             if (location=='unmodeled_scene' and action.get('operator_direct') is not True) or location not in ('away_from_table','at_table','unmodeled_scene') or (location=='at_table')!=('workspace' in action):raise ValueError('Confirm the current default-pose workspace')
             if not np.allclose(goal,scene_default_pose_target(kind, model, action),atol=1e-10,rtol=0.):raise ValueError('Default pose target changed')
+            if expected_planner == "axol_jetson" and plan.get("table_ready_goal_height") != action.get("table_ready_goal_height"):
+                raise ValueError("Jetson Table Ready completion height changed")
             minimum=None
             target_bottoms=gripper_bottoms(model,envelope,goal)
             bottoms={name:min(height,target_bottoms[name]) for name,height in bottoms.items()}

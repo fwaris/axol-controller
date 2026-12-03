@@ -13,13 +13,18 @@ from preparation_geometry import DEFAULT_PROFILES, scene_default_pose_target
 from preparation_kinematics import all_tips, transforms, tips
 
 
-def trajectory(model, start, goal, limits):
+def worker_path():
     worker = Path(__file__).with_name("axol-jetson")
     if os.name == "nt":
         worker = Path(os.environ.get("AXOL_JETSON_WORKER", str(
             Path(__file__).resolve().parents[1] / "native/axol-jetson/target/release/axol-jetson.exe")))
     if not worker.is_file():
         raise ValueError("Rust Jetson worker missing; build and deploy the matching controller")
+    return worker
+
+
+def trajectory(model, start, goal, limits):
+    worker = worker_path()
     with subprocess.Popen([str(worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         def send(message):
             process.stdin.write(json.dumps(message, allow_nan=False).encode() + b"\n")
@@ -107,6 +112,8 @@ def named_pose(request, simulate, limits):
     for key in ("minimum_tip_height", "tip_height_version", "gripper_surface_margin", "gripper_surface_geometry"):
         if key in action:
             plan[key] = action[key]
+    if "table_ready_goal_height" in action:
+        plan["table_ready_goal_height"] = action["table_ready_goal_height"]
     if "pose_depth_grid" in action:
         plan["depth_request"] = action["request_id"]
     request_text = json.dumps(request, separators=(",", ":"), allow_nan=False)

@@ -175,7 +175,7 @@ type private SshFixture(?readyDelay: float) =
 
 module SshTests =
     let private traceFactory (errors: System.Collections.Concurrent.ConcurrentQueue<string>) settings secrets progress =
-        let transport = SshRobotSession(settings, secrets, progress) :> IRobotSession
+        let transport = SshRobotSession(settings, secrets, progress, backendSettings = BackendSettings.defaults) :> IRobotSession
 
         { new IRobotSession with
             member _.StartAsync token =
@@ -221,7 +221,7 @@ module SshTests =
             let connection =
                 ManagedConnection(
                     runtime,
-                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress, backendSettings = BackendSettings.defaults)),
                     None
                 )
 
@@ -311,7 +311,7 @@ module SshTests =
             let connection =
                 ManagedConnection(
                     runtime,
-                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress, backendSettings = BackendSettings.defaults)),
                     None
                 )
 
@@ -331,7 +331,7 @@ module SshTests =
 
             do! connect ()
             let first = uploads ()
-            Assert.Equal(50, first)
+            Assert.Equal(51, first)
             do! connect ()
             Assert.Equal(first, uploads ())
 
@@ -403,7 +403,7 @@ module SshTests =
             let connection =
                 ManagedConnection(
                     runtime,
-                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress, backendSettings = BackendSettings.defaults)),
                     None
                 )
 
@@ -428,7 +428,7 @@ module SshTests =
             let connection =
                 ManagedConnection(
                     runtime,
-                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress)),
+                    (fun settings secrets progress -> SshRobotSession(settings, secrets, progress, backendSettings = BackendSettings.defaults)),
                     None
                 )
 
