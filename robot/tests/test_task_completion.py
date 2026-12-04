@@ -38,7 +38,7 @@ class TaskCompletionTests(unittest.TestCase):
         with patch('sequential_cycle.describe',return_value=errors),patch('tip_height.lows',return_value=[('finger',.588)]):
             self.assertTrue(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,.6)['settled'])
             self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,.5)['settled'])
-            for key,value in [('displacement_mm',[3.001,0.]),('rotation_deg',[.601,0.]),('jaw_change',[.011,0.])]:
+            for key,value in [('displacement_mm',[3.001,0.]),('rotation_deg',[.651,0.]),('jaw_change',[.011,0.])]:
                 with patch.dict(errors,{key:value}):self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,1.)['settled'])
             with patch('tip_height.lows',return_value=[('finger',.584)]):self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,1.)['settled'])
         response=dict(joint_error_deg=.7,position_error_mm=0.,orientation_error_deg=0.,jaw_error=0.,surface_clearance_m=.01)

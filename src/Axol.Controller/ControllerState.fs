@@ -843,7 +843,7 @@ module ControllerState =
                 |> Result.map (fun () -> action)
             | _ -> Error "Ask Cosmos or select a pose to create a proposal first."
 
-    let private recordArmEvent text (model: Model) =
+    let recordArmEvent text (model: Model) =
         { model with
             ArmJournal = (model.ArmJournal @ [ text ]) |> List.rev |> List.truncate 50 |> List.rev }
 

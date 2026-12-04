@@ -370,6 +370,7 @@ type WorkspaceMessage =
     | PreviewTrainingReadyPose
     | VisualizationCaptured of Guid * Result<string, string>
     | VisualizationPredicted of Guid * Result<float list * float list list, string>
+    | SolvedVisualizationPredicted of Guid * PolicyPreviewPrediction * JsonElement
     | VersionedVisualizationPredicted of Guid * Result<PolicyPreviewPrediction, string>
     | PauseTask
     | ResumeTask

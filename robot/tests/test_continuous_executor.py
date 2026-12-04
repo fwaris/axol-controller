@@ -14,10 +14,12 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
     prepare=fixtures.OperatorTests.prepare
     refresh_task_cameras=fixtures.OperatorTests.refresh_task_cameras
 
-    async def begin(self, *, desktop=False, continuous=True, cartesian=False, observation_retry=False, sequential=False):
+    async def begin(self, *, desktop=False, continuous=True, cartesian=False, observation_retry=False, sequential=False, solved=False):
         if desktop: await self.c.planner_warmup
         token=await self.prepare('arms',True);self.refresh_task_cameras();run=str(uuid.uuid4())
-        reply=await self.send('task_begin',run_id=run,source_epoch=self.c.state.epoch,
+        from tip_height import VERSION, MARGIN, GEOMETRY_ID
+        height=dict(minimum_tip_height=-.5,tip_height_version=VERSION,gripper_surface_margin=MARGIN,gripper_surface_geometry=GEOMETRY_ID) if solved else {}
+        reply=await self.send('task_begin',run_id=run,source_epoch=self.c.state.epoch,**height,
             mode='continuous' if continuous else 'reviewed',
             execution_intent='continuous' if continuous else 'one_chunk',
             execution_strategy='observe_move_hold_v1' if sequential else None,
@@ -26,8 +28,10 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             endpoint_tolerance_version=1 if sequential else None,
             endpoint_joint_tolerance_degrees=self.c.tasks.endpoint_joint_tolerance if sequential else None,
             continuity_version=1 if continuous and not sequential else None, desktop_plan_version=1 if desktop else None,
-            cartesian_execution_version=1 if cartesian else None,
-            cartesian_continuity_version=1 if cartesian and continuous and not sequential else None,
+            solved_joint_version=1 if solved else None,
+            solved_joint_limits=dict(elbow=.025,velocity=.05,acceleration=.1,tip=.02) if solved else None,
+            cartesian_execution_version=1 if cartesian or solved else None,
+            cartesian_continuity_version=1 if (cartesian or solved) and continuous and not sequential else None,
             observation_retry_version=1 if observation_retry else None,
             task_execution_policy='bounded_prefix_v1',
             joint_target_policy='range_margin_10pct_v1',operator_token=token,table_mode='model_led',workspace=None,
@@ -77,6 +81,14 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
                          geometry_id=self.backend.model.id,observation_id=obs['id'],capture_time_s=obs['seen'],
                          anchor=encode(anchor,obs['state']),actions=actions)
             hello.update(actions=actions,cartesian=binding)
+        solved=(self.c.tasks.run or {}).get("solved_joint_version")==1
+        if solved:hello.update(actions=[],solved_joint_version=1)
+        async def payload(request):
+            if not solved:return await asyncio.to_thread(numerical_plan,request)
+            return dict(solved_joint_version=1,run_id=run,observation_id=obs["id"],
+                profile_id=self.c.desktop_profile["profile_id"],model_id=self.c.backend.model.id,
+                parent_plan_id=(request["action"].get("splice") or {}).get("parent_plan_id"),
+                joint_order=self.c.backend.model.names[:7]+["left_gripper"]+self.c.backend.model.names[7:]+["right_gripper"],source_count=32,solved_count=29,rows=rows[:29])
         sent = []
 
         if self.c.quic_policy:
@@ -85,9 +97,10 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             request = copy.deepcopy(offer['request'])
             request['action'].update(actions=hello['actions'],
                 latency_budget=min(12.,hello['latency_budget']+offer['planning_latency']))
+            if solved:del request['action']['actions']
             if cartesian: request['action']['cartesian']=binding
             text=json.dumps(request,separators=(',',':'),allow_nan=False)
-            plan=await asyncio.to_thread(numerical_plan,request)
+            plan=await payload(request)
             if change is not None: change(plan)
             # The fixture and the runtime use the exact serialized request as digest input.
             header=json.dumps(dict(version=2,token="simulation",generation=self.c.state.generation,
@@ -116,7 +129,7 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
                 context = sent[0]
                 assert context["ok"], context
                 assert 0 < context['planning_budget_seconds'] <= 20., context
-                plan = await asyncio.to_thread(numerical_plan, json.loads(context["request"]))
+                plan = await payload(json.loads(context["request"]))
                 if change is not None:
                     change(plan)
                 if before_upload is not None:
@@ -144,6 +157,66 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
         env=patch.dict(os.environ,{"AXOL_QUIC_GUARD":str(library)})
         env.start()
         self.addCleanup(env.stop)
+
+    async def solved_cycle(self,continuous,sequential=False):
+        run=await self.begin(desktop=True,continuous=continuous,sequential=sequential,solved=True)
+        obs=await self.capture(run)
+        response=await self.submit_desktop(run,obs)
+        self.assertTrue(response["ok"],response)
+        await self.c.operation
+        self.assertEqual("moving",self.c.state.phase,list(self.c.tasks.trace))
+        parent=self.c.state.plan
+        self.assertEqual(29,parent["solved_count"])
+        self.assertNotIn("cartesian_ik",parent)
+        self.assertFalse((await self.submit_desktop(run,obs))["ok"])
+        if not continuous or sequential:return
+        await self.ticks(60)
+        next_obs=await self.capture(run)
+        self.assertTrue((await self.submit_desktop(run,next_obs))["ok"])
+        await self.c.operation
+        self.assertIsNotNone(self.c.tasks.pending,list(self.c.tasks.trace))
+        self.assertEqual(parent["id"],self.c.tasks.pending["task_trajectory"]["parent_plan_id"])
+        await self.send("task_pause",run_id=run)
+        self.assertIsNone(self.c.tasks.pending)
+        self.assertFalse((await self.submit_desktop(run,next_obs))["ok"])
+
+    async def test_solved_livekit_overlap(self): await self.solved_cycle(True)
+    async def test_solved_quic_overlap(self):
+        self.enable_quic_fixture()
+        await self.solved_cycle(True)
+    async def test_solved_stop_before_upload(self):
+        run=await self.begin(desktop=True,cartesian=True,solved=True)
+        obs=await self.capture(run)
+        async def stop(): await self.send("task_pause",run_id=run)
+        response=await self.submit_desktop(run,obs,before_upload=stop)
+        self.assertFalse(response["ok"])
+        self.assertIsNone(self.c.state.plan)
+
+    async def test_solved_quic_stale_observation(self):
+        self.enable_quic_fixture()
+        run=await self.begin(desktop=True,solved=True)
+        first=await self.capture(run)
+        await self.capture(run)
+        self.assertFalse((await self.submit_desktop(run,first))["ok"])
+        self.assertIsNone(self.c.state.plan)
+
+    async def test_solved_partial_approach_holds_jaws_and_consumes_no_source_rows(self):
+        run = await self.begin(desktop=True, continuous=True, sequential=True, solved=True)
+        obs = await self.capture(run)
+        def partial(chunk):
+            chunk.update(rows=chunk["rows"][:1], solved_count=1, approach_fraction=.125)
+            for slot in (7, 15):
+                chunk["rows"][0][slot] = obs["state"][slot]
+        receipt = await self.submit_desktop(run, obs, change=partial)
+        self.assertTrue(receipt["ok"], receipt)
+        await self.c.operation
+        self.assertEqual("moving", self.c.state.phase, list(self.c.tasks.trace))
+        plan = self.c.state.plan
+        self.assertEqual([], plan["source_row_samples"])
+        np.testing.assert_allclose(np.asarray(plan["path16"])[:,[7,15]], np.tile(np.asarray(obs["state"])[[7,15]], (len(plan["path16"]),1)))
+
+    async def test_solved_one_chunk(self): await self.solved_cycle(False)
+    async def test_solved_sequential(self): await self.solved_cycle(True,True)
 
     async def test_quic_transfer_outlasts_legacy_handshake(self):
         self.enable_quic_fixture()

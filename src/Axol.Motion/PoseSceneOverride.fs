@@ -30,7 +30,8 @@ module PoseSceneOverride =
                 || destination.IsNone
                 || conflicting
                 || ((MotionJson.optional "table_ready_goal_height" action).IsSome
-                    && destination <> Some TableReadySplayed)
+                    && destination <> Some TableReadySplayed
+                    && destination <> Some TableReady)
             then
                 invalidOp "Scene override requires an explicit default pose with no estimated-scene constraints"
 

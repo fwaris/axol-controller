@@ -26,6 +26,7 @@
     <Compile Include="TaskPlanner.fs" />
     <Compile Include="SurfacePreview.fs" />
     <Compile Include="CartesianPlanner.fs" />
+    <Compile Include="WorkstationPreflight.fs" />
     <Compile Include="MotionPlanning.fs" />
     <Compile Include="AppPlanningHost.fs" />
     <PackageReference Include="MathNet.Numerics" />
@@ -37,6 +38,8 @@
     <BackendRoot>$(MSBuildProjectDirectory)/../../native/axol-backend</BackendRoot>
   </PropertyGroup>
   <ItemGroup>
+    <Content Include="../../robot/app_motion_bridge.py;../../robot/arm_model.py;../../robot/arm_validation.py;../../robot/cartesian_preview.py;../../robot/continuous_trajectory.py;../../robot/jetson_cartesian.py;../../robot/native_actions.py;../../robot/pose_scene_override.py;../../robot/preparation_geometry.json;../../robot/preparation_geometry.py;../../robot/preparation_kinematics.py;../../robot/sdk_collision.py;../../robot/sequential_cycle.py;../../robot/task_surface_retarget.py;../../robot/task_trajectory.py;../../robot/tip_height.py;../../robot/task_completion.py;../../robot/workstation_preflight.py;../../robot/jetson_pose.py;../../robot/pose_depth.py;../../robot/pose_obstacles.py;../../robot/pose_self_filter.py;../../robot/pose_retraction.py;../../robot/raised_ready.py;../../robot/surface_recovery.py;../../robot/sdk_reset.py;../../robot/wrist_reference.py;../../robot/center_lift.py" Link="preflight/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Axol.Client/Assets/training-ready-pose.json" Link="preflight/training_ready_pose.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Condition="$([MSBuild]::IsOSPlatform('Windows'))" Include="$(BackendRoot)/target/release/axol_camera.dll" Link="axol_camera.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Condition="$([MSBuild]::IsOSPlatform('OSX'))" Include="$(BackendRoot)/target/release/libaxol_camera.dylib" Link="libaxol_camera.dylib" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Condition="$([MSBuild]::IsOSPlatform('Linux'))" Include="$(BackendRoot)/target/release/libaxol_camera.so" Link="libaxol_camera.so" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

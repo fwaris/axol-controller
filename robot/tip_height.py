@@ -122,11 +122,12 @@ def lowest_arm_parts(model, measured):
     return result
 
 
-def _check_heights(heights, minimum):
+def _check_heights(heights, minimum, offset=0):
     floor = minimum + MARGIN
     name, low = min(((name, float(np.min(values))) for name, values in heights), key=lambda item: item[1])
     if low < floor - 1e-9:
-        raise ValueError(f'Scene height clearance: {name} reaches {low:.4f} m; requires {floor:.4f} m including 10 mm clearance. Hold retained; supervised recovery required if already below the floor')
+        index=offset+next(int(np.argmin(values)) for part,values in heights if part==name)
+        raise ValueError(f'Scene height clearance: {name} reaches {low:.4f} m; requires {floor:.4f} m including 10 mm clearance (sample {index}). Hold retained; supervised recovery required if already below the floor')
 
 
 def check_frames(model, frames, minimum):
@@ -147,7 +148,7 @@ def check_rows(model, rows, minimum, *, surfaces=lows):
     if rows.ndim != 2 or rows.shape[1] != 14 or not len(rows) or not np.isfinite(rows).all():
         raise ValueError('Invalid joint rows for gripper surface check')
     for index in range(0, len(rows), 512):
-        _check_heights(surfaces(model, transforms(model, rows[index:index + 512])), minimum)
+        _check_heights(surfaces(model, transforms(model, rows[index:index + 512])), minimum, index)
 
 
 def _check_path(model, rows, minimum, part_lows):
@@ -165,22 +166,22 @@ def _check_path(model, rows, minimum, part_lows):
     floor = minimum + MARGIN
     values = np.min(np.stack([height for _, height in heights]), axis=0)
 
-    def interval(a, ha, b, hb, depth):
+    def interval(a, ha, b, hb, depth, edge):
         displacement = radius * np.abs(a - b).sum() * .5
         if min(ha, hb) - displacement >= floor:
             return
         if depth >= 16:
-            raise ValueError('Cannot certify scene height clearance between trajectory samples')
+            raise ValueError(f'Cannot certify scene height clearance between samples {edge} and {edge+1}')
         middle = (a + b) * .5
         frames = transforms(model, middle[None, :])
         middle_heights = part_lows(model, frames)
-        _check_heights(middle_heights, minimum)
+        _check_heights(middle_heights, minimum, edge)
         hm = min(float(value[0]) for _, value in middle_heights)
-        interval(a, ha, middle, hm, depth + 1)
-        interval(middle, hm, b, hb, depth + 1)
+        interval(a, ha, middle, hm, depth + 1, edge)
+        interval(middle, hm, b, hb, depth + 1, edge)
 
-    for a, ha, b, hb in zip(rows[:-1], values[:-1], rows[1:], values[1:]):
-        interval(a, ha, b, hb, 0)
+    for edge, (a, ha, b, hb) in enumerate(zip(rows[:-1], values[:-1], rows[1:], values[1:])):
+        interval(a, ha, b, hb, 0, edge)
 
 
 

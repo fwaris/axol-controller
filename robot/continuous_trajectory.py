@@ -56,12 +56,16 @@ def accept(model,source,predictions,action,plan,*,sampled_tips=None):
         predictions = ordered_rows(source, predictions)
         validate_bounds(model, plan, sampled_tips=sampled_tips)
     metadata=plan.get('task_trajectory')
-    if not sequential and (type(action.get('continuity_version')) is not int or action['continuity_version']!=VERSION or type(plan.get('continuity_version')) is not int or plan.get('continuity_version')!=VERSION):
+    solved=action.get('solved_joint_version')==1
+    if not sequential and not solved and (type(action.get('continuity_version')) is not int or action['continuity_version']!=VERSION or type(plan.get('continuity_version')) is not int or plan.get('continuity_version')!=VERSION):
         raise ValueError('Matching continuous trajectory support required')
     if not isinstance(metadata,dict) or type(metadata.get('version')) is not int or metadata['version']!=VERSION:
         raise ValueError('Invalid continuous trajectory metadata')
     rows=np.asarray(metadata.get('rows'));spans=np.asarray(metadata.get('segment_seconds'))
-    if rows.shape!=((64 if sequential else 32),16) or spans.shape!=((64 if sequential else 32),) or not np.isfinite(rows).all() or not np.isfinite(spans).all() or np.any(spans<=0) or spans.sum()>3600:
+    expected_count=len(predictions) if solved else (64 if sequential else 32)
+    if solved and not np.array_equal(rows,predictions):
+        raise ValueError("Solved joint reference changed")
+    if rows.shape!=(expected_count,16) or spans.shape!=(expected_count,) or not np.isfinite(rows).all() or not np.isfinite(spans).all() or np.any(spans<=0) or spans.sum()>3600:
         raise ValueError('Invalid continuous waypoint clock')
     if not np.array_equal(rows[[0,-1]],predictions[[0,-1]]) or not np.array_equal(rows[:,GRIP_SLOTS],predictions[:,GRIP_SLOTS]):
         raise ValueError('Continuous smoothing changed endpoints or grippers')

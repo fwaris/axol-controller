@@ -39,7 +39,7 @@ def trajectory(model, start, goal, limits):
             return json.loads(line)
 
         try:
-            send(dict(limits, version=1, mode="named_pose", rate=RATE, stage_ticks=150*RATE, total_ticks=600*RATE))
+            send(dict({k: limits[k] for k in ('elbow', 'velocity', 'acceleration', 'tip')}, version=1, mode="named_pose", rate=RATE, stage_ticks=150*RATE, total_ticks=600*RATE))
             if receive() != dict(ready="named_pose", version=1):
                 raise ValueError("Incompatible Jetson worker")
             send(dict(start=start.tolist(), goal=goal.tolist()))

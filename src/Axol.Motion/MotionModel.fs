@@ -32,7 +32,8 @@ module SurfacePolicy =
     let GeometryId = "b671d9f0ffdd49342019ab4b5882f5cf2cf6cbd7c923db82cfec72bd7ca72e01"
 
 type MotionModel =
-    { RustNumerics: bool
+    { UrdfPath: string
+      RustNumerics: bool
       Id: string
       ProfileId: string
       Simulation: bool
@@ -55,9 +56,11 @@ type MotionModel =
       MinimumTipHeight: float option
       TableReady: float list option
       TableReadySplayed: float list option
+      FullArmTableLevels: Map<string, float list list>
       TableReadySplayedLevels: float list list
       TrainingReady: float list
       TrainingBaseline: float list
+      RepairGap: (string -> Map<string, Pose> -> float) option
       FrameProvider: (float list -> Map<string, Pose>) option }
 
 module MotionJson =
@@ -157,7 +160,7 @@ module MotionModel =
         | Ok value -> value
         | Error error -> invalidOp error
 
-    let private measureCollisions allowBroadPhase (model: MotionModel) (frames: Map<string, Pose>) =
+    let private measureCollisions allowBroadPhase reserve (model: MotionModel) (frames: Map<string, Pose>) =
         let capsules =
             model.Shapes
             |> List.map (fun shape -> Model.transformShape frames[shape.Link] shape.Shape)
@@ -185,7 +188,7 @@ module MotionModel =
                       && CollisionBounds.separated
                           bounds[rule.First]
                           bounds[rule.Second]
-                          (first.Radius + second.Radius + rule.MinimumDistance)
+                          (first.Radius + second.Radius + rule.MinimumDistance + reserve)
 
                   if not clear then
                       struct (labels[rule.First],
@@ -213,7 +216,7 @@ module MotionModel =
                               capsule
                               pose
                               box.HalfExtent
-                              rule.MinimumDistance
+                              (rule.MinimumDistance + reserve)
                       else
                           ValueSome(SdkBodyCollision.distance model.RustNumerics capsule pose box.HalfExtent)
 
@@ -223,9 +226,17 @@ module MotionModel =
 
         capsulePairs @ boxPairs
 
-    let collisionMeasurements model frames = measureCollisions false model frames
+    let collisionMeasurements model frames = measureCollisions false 0. model frames
 
-    let internal collisionCandidates model frames = measureCollisions true model frames
+    let internal collisionCandidates model frames = measureCollisions true 0. model frames
+
+    let timedBodyViolation model q reserve =
+        measureCollisions true reserve model (frames model q)
+        |> List.tryPick (fun struct (first, second, distance, minimum) ->
+            if not (Double.IsFinite distance) || distance < minimum + reserve then
+                Some(first, second, distance, minimum + reserve)
+            else
+                None)
 
     let withCollisionRules (model: MotionModel) rules boxRules =
         let capsuleChecker =
@@ -281,6 +292,74 @@ module MotionModel =
                     { capsuleChecker with
                         Configuration = report
                         Edge = SdkBodyCollision.edge reach searchError model.NativeJoints report } }
+
+    /// Keep a moving pair clear of the observed sweep allowance while fitting
+    /// another posture. The measured start remains eligible for a departure.
+    let reserveBodyPair model state first second reserve =
+        let measurements = collisionMeasurements model (frames model state)
+
+        let room =
+            measurements
+            |> List.choose (fun struct (a, b, d, floor) -> if a = first && b = second then Some(d - floor) else None)
+
+        match room with
+        | [] -> model
+        | available ->
+            let searchError =
+                model.Shapes
+                |> List.map (fun shape -> SdkBodyCollision.searchError shape.Shape)
+                |> List.fold max 0.
+            // Leave room to certify departure from the measured start.
+            // The IK target still requests the full moving clearance.
+            let extra = min reserve (max 0. (List.min available - 2. * searchError - 0.000002))
+
+            let active box (rule: CollisionPairRule) =
+                let name =
+                    if box then
+                        model.BoxShapes[rule.Second].Name
+                    else
+                        model.ShapeNames[rule.Second]
+
+                model.ShapeNames[rule.First] = first && name = second
+
+            let raiseRule box (rule: CollisionPairRule) =
+                if active box rule then
+                    { rule with
+                        MinimumDistance = rule.MinimumDistance + extra }
+                else
+                    rule
+
+            let configured =
+                withCollisionRules
+                    model
+                    (List.map (raiseRule false) model.PairRules)
+                    (List.map (raiseRule true) model.BoxRules)
+
+            let pairModel =
+                { configured with
+                    PairRules = List.filter (active false) configured.PairRules
+                    BoxRules = List.filter (active true) configured.BoxRules }
+
+            let movingLinks =
+                [ for rule in pairModel.PairRules do
+                      yield model.Shapes[rule.First].Link
+                      yield model.Shapes[rule.Second].Link
+                  for rule in pairModel.BoxRules do
+                      yield model.Shapes[rule.First].Link
+                      yield model.BoxShapes[rule.Second].Link ]
+
+            let gap (side: string) frames =
+                if
+                    movingLinks
+                    |> List.exists (fun link -> link.StartsWith(side + "_", StringComparison.Ordinal))
+                then
+                    collisionMeasurements pairModel frames
+                    |> List.map (fun struct (_, _, d, f) -> d - f - (reserve - extra))
+                    |> List.min
+                else
+                    1.
+
+            { configured with RepairGap = Some gap }
 
     /// Authenticate the immutable model definition by its exact serialized bytes;
     /// all geometry and per-pair rules participate in this fingerprint.
@@ -459,7 +538,8 @@ module MotionModel =
             else
                 chain
 
-        { RustNumerics = useRust
+        { UrdfPath = path
+          RustNumerics = useRust
           Id = id
           ProfileId = fingerprint
           Simulation = simulation
@@ -570,6 +650,15 @@ module MotionModel =
           TableReadySplayed =
             MotionJson.optional "table_ready_splayed_joints" training
             |> Option.map (MotionJson.numbers 14)
+          FullArmTableLevels =
+            MotionJson.optional "table_ready_full_arm_levels" training
+            |> Option.bind (MotionJson.optional id)
+            |> Option.map (fun levels ->
+                levels.EnumerateObject()
+                |> Seq.map (fun field ->
+                    field.Name, (field.Value.EnumerateArray() |> Seq.map (MotionJson.numbers 14) |> Seq.toList))
+                |> Map.ofSeq)
+            |> Option.defaultValue Map.empty
           TableReadySplayedLevels =
             MotionJson.optional "table_ready_splayed_levels" training
             |> Option.map (fun value ->
@@ -580,6 +669,7 @@ module MotionModel =
             |> Option.defaultValue []
           TrainingReady = arms (training.GetProperty "native_state")
           TrainingBaseline = arms (training.GetProperty "baseline_state")
+          RepairGap = None
           FrameProvider =
             if useRust then
                 Some(NativeFrames.provider robot names)

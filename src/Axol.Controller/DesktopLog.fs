@@ -226,6 +226,8 @@ module DesktopDiagnostics =
               "worker_seconds"
               "wire_decode_seconds"
               "inference_seconds"
+              "jetson_plan_seconds"
+              "observation_to_accept_s"
               "observation_age_ms"
               "age_ms"
               "elapsed_s"
@@ -242,6 +244,10 @@ module DesktopDiagnostics =
               "sequence"
               "deadline_remaining_ms"
               "last_renewal_age_ms"
+              "sender_unix_ms"
+              "bridge_received_s"
+              "rust_received_s"
+              "rust_checked_s"
               "loop_gap_ms"
               "receive_gap_ms"
               "budget_seconds"
@@ -283,7 +289,13 @@ module DesktopDiagnostics =
                 | _ -> None)
 
         let stageFields =
-            [ "stage"; "outcome"; "joint"; "measured_part"; "target_part"; "code" ]
+            [ "stage"
+              "outcome"
+              "renewal_source"
+              "joint"
+              "measured_part"
+              "target_part"
+              "code" ]
             |> List.choose (fun key -> name key root |> Option.map (fun v -> key, box v))
 
         let timingFields =

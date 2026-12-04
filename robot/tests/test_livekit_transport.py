@@ -112,13 +112,13 @@ class EncodedMediaDataTests(unittest.IsolatedAsyncioTestCase):
         for fragment in encode(stream,1,2,packet,True):result=reader.accept(fragment)
         self.assertEqual((stream,2,True,packet),result)
 
-    async def test_video_data_does_not_change_reliable_handshake_or_lossy_authority(self):
+    async def test_video_data_does_not_change_reliable_handshake_or_reliable_authority(self):
         bridge=self.bridge();bridge.send=AsyncMock()
         stream=str(uuid.uuid4())
         await bridge.forward_payload(stream,'/authority','hello',True)
         await bridge.forward_payload(stream,'/authority','renew',False)
         self.assertEqual((stream,2,b'hello',False,False),bridge.send.await_args_list[0].args)
-        self.assertEqual((stream,2,b'renew',False,True),bridge.send.await_args_list[1].args)
+        self.assertEqual((stream,2,b'renew',False,False),bridge.send.await_args_list[1].args)
 
 
 class NativeMediaTests(unittest.IsolatedAsyncioTestCase):

@@ -20,6 +20,17 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual('Robot did not follow the target', progress_outcome([stalled]*3))
         self.assertIn('No feasible movement', progress_outcome([self.outcome([0.], [0.])]*3))
 
+    def test_solved_endpoint_checks_measured_right_elbow_even_with_zero_tracking_error(self):
+        from pathlib import Path
+        from arm_model import Model
+        model = Model(Path(__file__).resolve().parents[2] / "training/geometry/axol-runtime-sdk-0.2.37.urdf")
+        state = [-.5509054661,-.8533661962,-.7077639103,2.586739302,-.1421165466,.8522871733,-.1204754114,.5,
+                 .542468667,.8380267024,.7073132992,-2.591341257,.1408989429,-.8572463393,.1113200188,.5]
+        result = endpoint_response(model, state, state, .570, full_arm=True)
+        self.assertEqual(result["joint_error_deg"], 0.)
+        self.assertFalse(result["settled"])
+        self.assertAlmostEqual(result["surface_clearance_m"], -.00292308, places=7)
+
     def test_progress_settings_apply_independently_and_keep_tracking(self):
         from sequential_cycle import progress_guards
         defaults = progress_guards(None)
@@ -379,7 +390,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1.5,plan['endpoint_hold']['seconds'])
         self.assertLessEqual(endpoint_hold(plan),6.5)
         started=self.c.state.started
-        def response(*args):
+        def response(*args, full_arm=False):
             ready=self.now-started >= endpoint_hold(plan)+1.05
             return dict(settled=ready,joint_error_deg=.4,position_error_mm=1.,
                 orientation_error_deg=.55 if ready else .6557,jaw_error=0.,surface_clearance_m=.009)
@@ -395,7 +406,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
     async def test_entering_tolerance_too_late_still_rejects_with_stability_and_last_blocker(self):
         _,plan=await self.planned_cycle(continuous=False)
         started=self.c.state.started
-        def response(*args):
+        def response(*args, full_arm=False):
             ready=self.now-started >= plan['duration']-.10
             return dict(settled=ready,joint_error_deg=.494,position_error_mm=1.68,
                 orientation_error_deg=.587 if ready else .6557,jaw_error=0.,surface_clearance_m=.0094)

@@ -120,6 +120,7 @@ pub unsafe extern "C" fn axol_pose_heartbeat(
     let data = serde_json::json!({
         "version": 1, "kind": "authority", "authority_id": wire_uuid(wire_request),
         "generation": wire_uuid(generation), "authority_epoch": epoch, "sequence": sequence,
+        "sender_unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "authority_deadline": deadline, "can_move": true, "age_ms": 0, "sender_gap_ms": gap_ms
     })
     .to_string();

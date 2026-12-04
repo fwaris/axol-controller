@@ -13,9 +13,10 @@ import math
 from task_completion import configured_joint_degrees, VERSION as ENDPOINT_TOLERANCE_VERSION
 import uuid
 import numpy as np
+from app_motion_bridge import solved_validator_revision
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS, task_workspace, TASK_EXECUTION_POLICY, JOINT_TARGET_POLICY, TASK_OBSERVATION_TIMEOUT, TASK_OBSERVATION_RESERVE
 from task_trajectory import sample, braking_samples, STOP_TIME
-from tip_height import task_surface_lows, height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
+from tip_height import arm_surface_lows, task_surface_lows, height_floor, bind_height, check_rows, require_binding, VERSION as SURFACE_VERSION, MARGIN as SURFACE_MARGIN, GEOMETRY_ID as SURFACE_GEOMETRY
 from pose_history import at_exposure, PoseHistoryUnavailable
 from sequential_cycle import (STRATEGY, strategy, describe, progress_outcome, progress_guards,
                               endpoint_hold, endpoint_response, endpoint_failure_summary, BUDGET_VERSION, MAX_SECONDS, MAX_TRAVEL, ENDPOINT_HOLD_VERSION, SETTLED_SECONDS, SETTLED_POSITION_MM, EndpointSettling, advance_settling)
@@ -166,7 +167,7 @@ class TaskExecutor:
             return
         if fresh and not c.remote_authority.required: c.state=replace(c.state,last_authority=now)
         if kind=="task_capabilities":
-            self.event("capabilities",version=1,progress_guards_version=2,sequential_cycle_version=BUDGET_VERSION,sequential_max_seconds=MAX_SECONDS,sequential_max_travel_m=MAX_TRAVEL,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,endpoint_position_tolerance_mm=SETTLED_POSITION_MM,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,named_pose_preview_only="AXOL_JETSON_PREVIEW" in os.environ and os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1",named_pose_backend="AXOL_JETSON_PREVIEW" in os.environ,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
+            self.event("capabilities",version=1,progress_guards_version=2,sequential_cycle_version=BUDGET_VERSION,sequential_max_seconds=MAX_SECONDS,sequential_max_travel_m=MAX_TRAVEL,endpoint_hold_version=ENDPOINT_HOLD_VERSION,endpoint_tolerance_version=ENDPOINT_TOLERANCE_VERSION,endpoint_joint_tolerance_degrees=self.endpoint_joint_tolerance,endpoint_position_tolerance_mm=SETTLED_POSITION_MM,solved_joint_version=1,cartesian_execution_version=1,cartesian_continuity_version=1,continuous=True,return_to_start=True,model_led_workspace=True,operator_modes_version=1,surface_recovery_version=1,named_pose_preview_only="AXOL_JETSON_PREVIEW" in os.environ and os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1",named_pose_backend="AXOL_JETSON_PREVIEW" in os.environ,elbow_splay_version=1,pose_retraction_version=1,splayed_table_ready_version=1,pose_scene_override_version=2,pose_depth_version=1,stereo_review_version=1,bounded_task_prefix_version=1,observation_budget_version=1,joint_target_policy=JOINT_TARGET_POLICY,continuity_version=1,tip_height_version=SURFACE_VERSION,gripper_surface_margin=SURFACE_MARGIN,gripper_surface_geometry=SURFACE_GEOMETRY)
             return
         if kind in ("task_begin","task_return"):
             self.require_ready()
@@ -214,6 +215,12 @@ class TaskExecutor:
                     or intent!='continuous' or message.get('preview_first') is True or continuity!=1 or message.get('cartesian_execution_version')!=1
                     or message.get('cartesian_continuity_version')!=1 or height_floor(message) is None):
                 raise ValueError('Jetson streaming requires local execution, Cartesian continuity and a bound table height')
+            solved=message.get('solved_joint_version')
+            if solved is not None:
+                if type(solved) is not int or solved!=1 or desktop!=1 or local is not None or message.get('cartesian_execution_version')!=1:
+                    raise ValueError('Reconnect with matching workstation solved-joint support')
+                from jetson_cartesian import validate_limits
+                validate_limits(message.get('solved_joint_limits'))
             cartesian=message.get('cartesian_execution_version')
             observation_retry=message.get('observation_retry_version')
             if observation_retry is not None and (type(observation_retry) is not int or observation_retry!=1):
@@ -226,7 +233,8 @@ class TaskExecutor:
             elif message.get('cartesian_continuity_version') is not None:
                 raise ValueError('Unexpected Cartesian continuity support')
             floor=height_floor(message)
-            check_rows(c.backend.model,[c.state.measured],floor,surfaces=task_surface_lows)
+            if solved==1 and floor is None: raise ValueError("Set the table height before starting a workstation joint task")
+            check_rows(c.backend.model,[c.state.measured],floor,surfaces=arm_surface_lows if solved==1 else task_surface_lows)
             run_id=str(uuid.UUID(message["run_id"]))
             limit=message.get("max_seconds",120)
             if type(limit) not in (float,int) or not math.isfinite(limit) or not 1<=limit<=600:
@@ -246,7 +254,7 @@ class TaskExecutor:
             c.state=replace(c.state,last_authority=now)
             self.run=dict(progress_guards=guards,id=run_id,deadline=now+limit,observation_after=now,observation_retry_version=observation_retry,mode=mode,table_mode=table_mode,workspace=table,execution_intent=intent,operator_token=message.get("operator_token"),
                           task=message.get("task","Return to saved start"),returning=kind=="task_return",preview_first=message.get("preview_first") is True,
-                          execution_strategy=STRATEGY if sequential else None,continuity_version=continuity,jetson_cartesian_version=local,desktop_plan_version=desktop,cartesian_execution_version=cartesian,
+                          solved_joint_version=solved,solved_joint_limits=message.get("solved_joint_limits"),execution_strategy=STRATEGY if sequential else None,continuity_version=continuity,jetson_cartesian_version=local,desktop_plan_version=desktop,cartesian_execution_version=cartesian,
                           cartesian_continuity_version=message.get('cartesian_continuity_version'))
             bind_height(self.run,message)
             if kind=="task_return":
@@ -314,13 +322,14 @@ class TaskExecutor:
                 transfer_age_ms=(c.clock()-min(times))*1000)
             if self.sequential():
                 self.observation['execution_strategy']=STRATEGY
-            if self.run.get("jetson_cartesian_version")==1:
+            if self.run.get("jetson_cartesian_version")==1 or self.run.get("solved_joint_version")==1:
                 parent=c.state.plan if c.state.phase=="moving" else None
                 if parent is not None and seen<c.state.started:
                     self.event("observation_retry",version=1,code="parent_changed",reason="Capture preceded the active trajectory")
                     self.observation=None
                     return
-                self.observation.update(jetson_cartesian_version=1,parent_plan_id=parent["id"] if parent else None)
+                self.observation["parent_plan_id"]=parent["id"] if parent else None
+                if self.run.get("jetson_cartesian_version")==1: self.observation["jetson_cartesian_version"]=1
             if self.run.get("desktop_plan_version")==1:
                 self.observation["desktop_plan_version"]=1
             if self.run.get('cartesian_execution_version')==1:
@@ -455,6 +464,11 @@ class TaskExecutor:
             strategy=message.get('preview_strategy','streaming')
             if strategy not in ('streaming',STRATEGY): raise ValueError('Unknown preview strategy')
             obs['preview_strategy']=strategy
+            if message.get("solved_joint_version")==1 and c.desktop_profile:
+                from jetson_cartesian import validate_limits
+                validate_limits(message.get("solved_joint_limits"))
+                obs.update(age_seconds=c.clock()-seen,solved_joint_version=1,solved_validator_revision=solved_validator_revision(),profile_id=c.desktop_profile["profile_id"],solved_preview_profile=c.desktop_profile,
+                           solved_joint_limits=message["solved_joint_limits"])
             bind_height(obs,message)
             # Preview is read-only, but measured geometry must still belong to
             # this parked base frame. Legacy previews have no table model.
@@ -478,12 +492,18 @@ class TaskExecutor:
                 if message.get('actions') != cartesian['actions']:
                     raise ValueError('Cartesian preview values changed')
             current["consumed"]=True
-            self.visualization_job=asyncio.create_task(self.render_visualization(current,message["actions"],cartesian))
+            self.visualization_job=asyncio.create_task(self.render_visualization(current,message.get("actions"),cartesian,message.get("solved_chunk")))
 
-    async def render_visualization(self,current,actions,cartesian=None):
+    async def render_visualization(self,current,actions,cartesian=None,solved=None):
         c=self.owner;obs=current["observation"]
         try:
             action=bind_height(dict(kind="task_visualization",state=obs["state"],actions=actions),obs)
+            if solved is not None:
+                if obs.get("solved_joint_version")!=1 or actions is not None or cartesian is not None:
+                    raise ValueError("Unexpected solved preview format")
+                from jetson_cartesian import solved_preview_action
+                measured=native(np.asarray(c.state.measured), c.backend.grippers).tolist()
+                action=solved_preview_action(obs, measured, current["request_id"], solved, c.clock()-obs["seen"])
             action.update(table_mode=obs.get('table_mode','model_led'),workspace=obs.get('workspace'))
             if cartesian is not None:
                 action['cartesian']=cartesian
@@ -543,6 +563,7 @@ class TaskExecutor:
                for name in ("s2","s3","e1","e2","w0","w1","w2","gripper")]
         links=links[:8]+[tips[0].tolist()]+links[8:]+[tips[1].tolist()]
         return dict(kind="task_feedback",run_id=self.run["id"],links=links,diagnostics=list(self.trace)[-24:],
+                    solved_progress=self.run.get("solved_progress"),
                     state=native(q,c.backend.grippers).tolist())
 
     def desktop_observation(self, message):
@@ -569,13 +590,18 @@ class TaskExecutor:
         action = dict(
             kind="task_policy", run_id=run["id"], state=obs["state"],
             observation_id=obs["id"], workspace=run["workspace"], table_mode=run["table_mode"],
+            validator_revision=solved_validator_revision(),
              operator_direct=True,
             operator_token=run["operator_token"], task_execution_policy=TASK_EXECUTION_POLICY,
             joint_target_policy=JOINT_TARGET_POLICY)
         bind_height(action, run)
+        if run.get("solved_joint_version")==1:
+            action.update(solved_joint_version=1, solved_validator_revision=solved_validator_revision(), solved_joint_limits=run["solved_joint_limits"])
         if self.sequential():
             action['execution_strategy']=STRATEGY
             action['reserve_entry_version']=1
+            action['preflight_progress'] = dict(guards=progress_guards(run.get('progress_guards')),
+                                                history=self.cycle_history[-2:])
         if run.get("cartesian_execution_version") is not None:
             action.update(cartesian_execution_version=1)
             if self.continuous():
@@ -583,6 +609,8 @@ class TaskExecutor:
         if self.continuous():
             action["continuity_version"] = 1
         parent = c.state.plan if c.state.phase == "moving" else None
+        if run.get("solved_joint_version")==1 and obs.get("parent_plan_id")!=(parent["id"] if parent else None):
+            raise ValueError("Solved observation belongs to another parent")
         if parent is not None:
             if not self.continuous():
                 raise ValueError("Wait for task hold before planning a single chunk")
@@ -607,6 +635,10 @@ class TaskExecutor:
         latency = message.get("latency_budget")
         if type(latency) not in (int, float) or not 0.1 <= latency <= 120.:
             raise ValueError("Invalid desktop task latency budget")
+        if self.run.get("solved_joint_version")==1:
+            if message.get("solved_joint_version")!=1 or message.get("actions") or message.get("cartesian") is not None:
+                raise ValueError("Expected workstation solved-joint submission")
+            return dict(template,action=dict(template["action"],latency_budget=min(12.,latency+self.planning_latency)))
         rows = message.get("actions")
         cartesian = message.get('cartesian')
         width = 20 if cartesian is not None else 16
@@ -746,7 +778,7 @@ class TaskExecutor:
         if not isinstance(text,str):raise ValueError('Missing submitted planning request')
         submitted=json.loads(text)
         evidence=submitted['action']
-        prediction=dict(message,actions=evidence['actions'],cartesian=evidence.get('cartesian'))
+        prediction=dict(message,actions=evidence.get('actions'),cartesian=evidence.get('cartesian'),solved_joint_version=evidence.get('solved_joint_version'))
         requested=self.bind_prediction(prediction,obs,context['request'])
         # The desktop uses the planning latency captured with the offer.
         requested['action']['latency_budget']=min(12.,message['latency_budget']+context['planning_latency'])
@@ -763,13 +795,22 @@ class TaskExecutor:
     def schedule_desktop_upload(self,requested,request_text,payload,parent,now,obs,run,message):
         c=self.owner
         self.require_desktop_parent(parent, requested["action"])
+        if run.get("solved_joint_version")==1:
+            action = dict(requested["action"])
+            action["observation_budget"] = dict(action["observation_budget"], age_seconds=c.clock()-obs["seen"])
+            requested = dict(requested, start=list(c.state.measured), action=action)
+            if parent is None:
+                # Keep the issued observation immutable for action-intent checks.
+                requested["measured_grippers"] = np.asarray(c.backend.grippers).tolist()
+            request_text = json.dumps(requested, allow_nan=False, separators=(",", ":"))
         obs["consumed"] = True
         upload = (requested, request_text, payload, parent, now)
         action = requested["action"]
-        if self.continuous():
+        if self.continuous() or run.get("solved_joint_version")==1:
             self.diagnostic("prediction_received", observation_id=obs["id"],
                             inference_seconds=message.get("inference_seconds"), observation_age_ms=(c.clock()-obs["seen"])*1000)
             self.event("prediction_received", observation_id=obs["id"])
+        if self.continuous():
             c.operation = self.validation_task = asyncio.create_task(self.plan_continuous(action, obs, upload))
         else:
             if self.sequential():
@@ -873,7 +914,7 @@ class TaskExecutor:
                 self.active_observation=observed
                 c.state=replace(c.state,phase='ready',plan=plan,reason='Continuous trajectory ready')
                 self.start(plan,None)
-            self.diagnostic('validated',plan_id=plan['id'],seconds=c.clock()-began,worker_seconds=result.get('worker_seconds'),wire_decode_seconds=result.get('wire_decode_seconds'),stages=result.get('timings'))
+            self.diagnostic('validated',plan_id=plan['id'],seconds=c.clock()-began,observation_to_accept_s=c.clock()-observed['seen'],worker_seconds=result.get('worker_seconds'),wire_decode_seconds=result.get('wire_decode_seconds'),stages=result.get('timings'))
             self.event('planned',plan=self.public_plan(plan),automatic=True)
         except asyncio.CancelledError:raise
         except Exception as error:
@@ -985,7 +1026,7 @@ class TaskExecutor:
                     if automatic:self.start(plan,None)
                     self.event('planned',plan=self.public_plan(plan),automatic=automatic)
             if desktop is not None:
-                self.diagnostic('validated',plan_id=plan['id'],seconds=c.clock()-began,
+                self.diagnostic('validated',plan_id=plan['id'],seconds=c.clock()-began,observation_to_accept_s=c.clock()-observed['seen'],
                                 worker_seconds=result.get('worker_seconds'),wire_decode_seconds=result.get('wire_decode_seconds'),
                                 stages=result.get('timings'))
         except asyncio.CancelledError:
@@ -1008,7 +1049,7 @@ class TaskExecutor:
         self.require_ready()
         if c.clock()>self.run["deadline"]: raise ValueError("Task time limit reached")
         require_binding(plan,self.run)
-        check_rows(c.backend.model,[c.state.measured],height_floor(plan),surfaces=task_surface_lows)
+        check_rows(c.backend.model,[c.state.measured],height_floor(plan),surfaces=arm_surface_lows if self.run.get("solved_joint_version")==1 else task_surface_lows)
         if plan.get("table_mode","measured")!=self.run["table_mode"] or plan.get("workspace")!=self.run["workspace"]:
             raise ValueError("Task plan environment changed; start a new task")
         # Authority is separate from model output; continuous/return was granted by task_begin.
@@ -1044,7 +1085,7 @@ class TaskExecutor:
         if c.state.phase!='holding' or c.remote_authority.expired(c.state.last_authority):
             self.pause('Cycle verification lost holding authority',failed=True);return
         measured=native(np.asarray(c.state.measured),c.backend.grippers).tolist()
-        response=endpoint_response(c.backend.model,measured,cycle['target'],height_floor(self.run),self.endpoint_joint_tolerance)
+        response=endpoint_response(c.backend.model,measured,cycle['target'],height_floor(self.run),self.endpoint_joint_tolerance, full_arm=self.run.get('solved_joint_version')==1)
         if not cycle.get('settled') or not response['settled']:
             self.pause('Cycle endpoint lost settling before verification: '+endpoint_failure_summary(response,self.endpoint_joint_tolerance)+'; hold retained',failed=True)
             return
@@ -1124,7 +1165,7 @@ class TaskExecutor:
             candidate=self.pending;self.pending=None
             try:
                 require_binding(candidate,self.run)
-                check_rows(c.backend.model,[c.state.measured],height_floor(candidate),surfaces=task_surface_lows)
+                check_rows(c.backend.model,[c.state.measured],height_floor(candidate),surfaces=arm_surface_lows if candidate.get("solved_joint_version")==1 else task_surface_lows)
             except ValueError as error:
                 c.stop(str(error));return
             if self.continuous():
@@ -1153,13 +1194,13 @@ class TaskExecutor:
         elapsed=now-c.state.started
         q,velocity,_=sample(plan,elapsed)
         arm_target=q[ARM_SLOTS]
-        errors=np.abs(np.asarray(c.state.measured)-arm_target)
-        if errors.max()>math.radians(c.live_tracking_degrees):
-            joint=int(np.argmax(errors))
+        joint, jaw_error = c.remote_authority.tracking(c.state.measured, arm_target, c.live_tracking_degrees,
+                                                     (c.backend.grippers, q[GRIP_SLOTS]))
+        if joint is not None:
             name=c.backend.model.names[joint]
             measured=math.degrees(c.state.measured[joint])
             target=math.degrees(arm_target[joint])
-            error=math.degrees(errors[joint])
+            error=math.degrees(abs(c.state.measured[joint]-arm_target[joint]))
             feedback_age=(now-c.state.seen)*1000
             sdk_target=getattr(c.backend,'commanded_target',lambda:None)()
             self.diagnostic('joint_tracking_failure',plan_id=plan['id'],joint=name,joint_index=joint,
@@ -1171,7 +1212,7 @@ class TaskExecutor:
             c.stop(f"Task joint tracking error exceeds {c.live_tracking_degrees:g} degrees: {name} {error:.2f} deg "
                    f"(measured {measured:.2f}, target {target:.2f}; feedback {feedback_age:.1f} ms)")
             return
-        if np.max(np.abs(c.backend.grippers-q[GRIP_SLOTS]))>.03:
+        if jaw_error:
             c.stop("Task gripper tracking error exceeds native tolerance");return
         c.target=arm_target;c.backend.gripper_target=q[GRIP_SLOTS]
         if self.sequential() and not self.braking and not self.run['returning']:
@@ -1183,7 +1224,7 @@ class TaskExecutor:
                     cycle['settling_started']=now
                     self.event('cycle_receipt',stage='verifying',plan_id=plan['id'])
                 response=endpoint_response(c.backend.model,native(np.asarray(c.state.measured),c.backend.grippers),
-                                           cycle['target'],height_floor(self.run),self.endpoint_joint_tolerance)
+                                           cycle['target'],height_floor(self.run),self.endpoint_joint_tolerance, full_arm=self.run.get('solved_joint_version')==1)
                 cycle['endpoint_error']=response
                 evidence=advance_settling(cycle.get('settling_evidence',EndpointSettling()),response,
                                          c.state.seen,c.state.started+cycle['settling_at'])
@@ -1194,6 +1235,11 @@ class TaskExecutor:
                     longest_stable_seconds=evidence.longest_seconds,
                     stationary_seconds=elapsed-cycle['settling_at'],
                     last_unsettled_error=evidence.last_failure)
+        if plan.get("solved_joint_version")==1 and not self.braking:
+            import bisect
+            count=bisect.bisect_right(plan["source_row_samples"],int(max(0.,elapsed)*120))
+            self.run["solved_progress"]=dict(plan_id=plan["id"],observation_id=plan["observation_id"],
+                source_count=32,solved_count=plan["solved_count"],first_source_index=plan["source_row_start"],consumed_count=count)
         if elapsed>=plan["duration"]:
             run_id=self.run["id"];returning=self.run["returning"];mode=self.run["mode"]
             stopped=self.braking;reason=self.run.get("stop_reason","")
@@ -1218,10 +1264,12 @@ class TaskExecutor:
                 self.cycle['stopped']=now
                 return
             if self.run.get('execution_intent')=='one_chunk' and not stopped and not returning:
+                progress=self.run.get('solved_progress')
                 self.cancel();c.remote_authority.revoke()
                 c.target=np.asarray(c.state.measured).copy();c.backend.gripper_target=c.backend.grippers.copy()
                 c.state=replace(c.state,phase='holding',plan=None,last_authority=0,reason='Chunk complete; holding')
                 c.policy_delivery=dict(kind='task_chunk_complete',run_id=run_id)
+                if progress is not None: c.policy_delivery['solved_progress']=progress
                 return
             if self.run.get('execution_intent')=='continuous' and not stopped and not returning:
                 # The endpoint has zero velocity/acceleration. Retain this explicit

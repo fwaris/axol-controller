@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <InternalsVisibleTo Include="Axol.Client.Tests" />
     <Compile Include="Domain.fs" />
     <Compile Include="Protocol.fs" />
     <Compile Include="Runtime.fs" />
@@ -31,6 +32,7 @@
     <Compile Include="RustPolicy.fs" />
     <Compile Include="PolicyVllm.fs" />
     <Compile Include="PolicyClient.fs" />
+    <Compile Include="SolvedPreflight.fs" />
     <Compile Include="TaskServices.fs" />
     <Compile Include="Navigation.fs" />
   </ItemGroup>
@@ -85,6 +87,7 @@
     <EmbeddedResource Include="../../robot/arm_interlock.py" LogicalName="Axol.Robot.arm_interlock.py" />
     <EmbeddedResource Include="../../robot/remote_link.py" LogicalName="Axol.Robot.remote_link.py" />
     <EmbeddedResource Include="../../robot/task_completion.py" LogicalName="Axol.Robot.task_completion.py" />
+    <EmbeddedResource Include="../../robot/native_authority.py" LogicalName="Axol.Robot.native_authority.py" />
     <EmbeddedResource Include="../../robot/arm_authority.py" LogicalName="Axol.Robot.arm_authority.py" />
     <EmbeddedResource Include="../../robot/arm_server.py" LogicalName="Axol.Robot.arm_server.py" />
     <EmbeddedResource Include="../../robot/operator_control.py" LogicalName="Axol.Robot.operator_control.py" />
@@ -96,6 +99,7 @@
     <EmbeddedResource Include="../../robot/AXOL_SDK_LICENSE" LogicalName="Axol.Robot.AXOL_SDK_LICENSE" />
   </ItemGroup>
 <ItemGroup>
+
     <Content Include="../../training/geometry/axol-recording-v1.urdf" Link="policy/axol-recording-v1.urdf" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../../training/geometry/axol-runtime-sdk-0.2.37.urdf" Link="policy/axol-runtime-sdk-0.2.37.urdf" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../../artifacts/video/runtime/**/bin/*.dll" Link="video/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

@@ -9,15 +9,26 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 
+module ControlWindow =
+    // Includes the slot reserved for an immediate Stop.
+    [<Literal>]
+    let Capacity = 32
+
+    [<Literal>]
+    let MaximumReplyBytes = 65536
+
+exception internal ReceiveBacklog of path: string
+
 type internal LogicalChannel
     (send: StreamMessage -> bool -> CancellationToken -> Task, path: string, released: unit -> unit) =
     // Planner TCP forwarding uses 8 KiB reads. A normal reliable SCTP burst
     // (e.g. a 100 KiB trajectory response) must fit while its consumer wakes.
-    // Keep that stream bounded to 1 MiB; other channels retain their old limit.
+    // Wheel replies can arrive together for every request already in flight.
     let incoming =
         let options =
             BoundedChannelOptions(
                 (if path = "/planner" then 128
+                 elif path = "/control" then ControlWindow.Capacity
                  elif path = "/authority" then 1
                  else 4),
                 FullMode =
@@ -30,7 +41,6 @@ type internal LogicalChannel
         Channel.CreateBounded<WebSocketMessageType * byte array>(options)
 
     let mutable ended = 0
-    let mutable firstSent = 0
     let videoGate = obj ()
     let mutable needsKeyframe = false
     member _.Path = path
@@ -42,7 +52,13 @@ type internal LogicalChannel
             WebSocketState.Closed
 
     member this.Post(binary, bytes) =
-        if path = "/planner" && (bytes: byte array).Length > 8192 then
+        if
+            path = "/control"
+            && (bytes: byte array).Length > ControlWindow.MaximumReplyBytes
+        then
+            invalidOp "Base reply exceeded 64 KiB"
+
+        if path = "/planner" && bytes.Length > 8192 then
             invalidOp "LiveKit planner forwarding block exceeds 8 KiB"
 
         if path = "/stream" && binary then
@@ -69,7 +85,7 @@ type internal LogicalChannel
                 )
             )
         then
-            invalidOp $"LiveKit receive backlog exceeded: {path}"
+            raise (ReceiveBacklog path)
 
     member _.PostVideo(keyframe, bytes) =
         lock videoGate (fun () ->
@@ -87,8 +103,7 @@ type internal LogicalChannel
         }
 
     member _.Write(bytes, binary, token) =
-        let number = Interlocked.Increment(&firstSent)
-        send (StreamData(bytes, binary)) (path = "/authority" && number > 1) token
+        send (StreamData(bytes, binary)) false token
 
     member _.End() =
         if Interlocked.Exchange(&ended, 1) = 0 then
@@ -409,8 +424,11 @@ type RealtimeSession
                         match channels.TryRemove stream with
                         | true, channel -> channel.End()
                         | _ -> ()
-                with error ->
-                    fail error.Message)
+                with
+                | ReceiveBacklog path ->
+                    let transport = if scheme = "tmows" then "QUIC" else "LiveKit"
+                    fail $"{transport} receive backlog exceeded: {path}"
+                | error -> fail error.Message)
 
         media
         |> Option.iter (fun media ->

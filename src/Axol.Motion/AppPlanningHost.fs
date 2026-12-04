@@ -269,6 +269,7 @@ type AppPlanningHost(?options: PlanningOptions, ?cacheRoot: string, ?useRustIk: 
                                         operation.Token
                                     |> fun work -> Async.StartAsTask(work, cancellationToken = operation.Token)
 
+                                let plan = WorkstationPreflight.desktop model text context plan operation.Token
                                 compute.Stop()
 
                                 let kind =

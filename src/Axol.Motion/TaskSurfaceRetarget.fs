@@ -34,7 +34,7 @@ module TaskSurfaceRetarget =
     let private native (q: float list) (jaws: float list) =
         List.take 7 q @ [ jaws[0] ] @ List.skip 7 q @ [ jaws[1] ]
 
-    let private mixPose fraction (a: Pose) (b: Pose) : Pose =
+    let internal mixPose fraction (a: Pose) (b: Pose) : Pose =
         let qa, qb = a.Orientation, b.Orientation
 
         let sign =
@@ -68,6 +68,103 @@ module TaskSurfaceRetarget =
             MaxIterations = 120
             PositionTolerance = 0.0001
             OrientationTolerance = Math.PI / 1800. }
+
+    /// Find a nearby corrected wrist pose while keeping the limiting link above
+    /// the planning floor. XY and orientation are checked again after native IK.
+    let fitClearWrist
+        (model: MotionModel)
+        side
+        offset
+        chain
+        (start: float list)
+        (goal: Pose)
+        floor
+        (token: CancellationToken)
+        =
+        let initial = start[offset .. offset + 6] |> List.toArray
+
+        let evaluate (q: float[]) =
+            let arm = Array.toList q
+            let both = if offset = 0 then arm @ start[7..] else start[..6] @ arm
+            let frames = MotionModel.frames model both
+            let _, low = SurfaceClearance.armLowest model frames side
+
+            let gap =
+                model.RepairGap
+                |> Option.map (fun measure -> measure side frames)
+                |> Option.defaultValue 1.
+
+            let pose = Geometry.forward chain arm
+            let dp = Geometry.subtract pose.Position goal.Position
+            let dr = Geometry.rotationError goal.Orientation pose.Orientation
+            // Soft costs within the permitted upward lift and small orientation
+            // adjustment leave redundancy available for clearing the elbow.
+            let wz = if dp.Z > 0. then 0.01 else 1.
+            let wr = 0.25 * max 0.005 (1. - 0.080 / max 1e-10 (Geometry.norm dr))
+
+            let residual =
+                Vector<float>.Build.DenseOfArray
+                    [| dp.X
+                       dp.Y
+                       wz * dp.Z
+                       wr * dr.X
+                       wr * dr.Y
+                       wr * dr.Z
+                       3. * min 0. (low - floor - 0.002)
+                       3. * min 0. (gap - 0.002) |]
+
+            residual, pose, dp, Geometry.norm dr, min (low - floor) gap
+
+        let rec refine remaining q =
+            token.ThrowIfCancellationRequested()
+            let residual, pose, dp, rotation, clearanceReserve = evaluate q
+
+            if
+                sqrt (dp.X * dp.X + dp.Y * dp.Y) <= 0.0008
+                && dp.Z >= -0.0002
+                && dp.Z <= maximumLift - 0.0002
+                && rotation <= 0.084
+                && clearanceReserve >= 0.0002
+            then
+                match NativeIk.solveNear options 0.15 chain pose (Array.toList q) with
+                | Solved solution -> Some solution.Angles
+                | Failed _ -> None
+            elif remaining = 0 then
+                None
+            else
+                let jacobian = Matrix<float>.Build.Dense(residual.Count, 7)
+
+                for i in 0..6 do
+                    let probe = Array.copy q
+                    probe[i] <- probe[i] + 0.00001
+                    let sample, _, _, _, _ = evaluate probe
+                    jacobian.SetColumn(i, (sample - residual) / 0.00001)
+
+                let normal =
+                    jacobian.TransposeThisAndMultiply(jacobian)
+                    + 0.00001 * Matrix<float>.Build.DenseIdentity(7)
+
+                let delta = normal.Cholesky().Solve(-jacobian.TransposeThisAndMultiply(residual))
+                let scale = min 1. (0.15 / max 1e-12 (delta.InfinityNorm()))
+
+                [ 1.; 0.5; 0.25; 0.125; 0.0625 ]
+                |> List.tryPick (fun k ->
+                    let candidate =
+                        Array.mapi
+                            (fun i x ->
+                                let limit = model.Limits[offset + i] in
+                                Math.Clamp(x + k * scale * delta[i], limit.Lower, limit.Upper))
+                            q
+
+                    let sample, _, _, _, _ = evaluate candidate
+
+                    if sample.L2Norm() < residual.L2Norm() - 1e-10 then
+                        Some candidate
+                    else
+                        None)
+                |> Option.bind (refine (remaining - 1))
+
+        refine 80 initial
 
     /// Advance along the wrist Jacobian's one-dimensional null space, restoring
     /// the wrist with the library solver after every bounded numerical step.
@@ -666,7 +763,9 @@ module TaskSurfaceRetarget =
 
                                     for seed in seeds do
                                         if began.Elapsed.TotalSeconds < sideDeadline then
-                                            match NativeIk.solveNear localOptions approachJointChange chain pose seed with
+                                            match
+                                                NativeIk.solveNear localOptions approachJointChange chain pose seed
+                                            with
                                             | Failed _ -> ()
                                             | Solved solution ->
                                                 let q = inject initial target.Offset solution.Angles

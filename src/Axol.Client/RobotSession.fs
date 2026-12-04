@@ -58,7 +58,16 @@ module RobotTransportDiagnostics =
         $"LiveKit transport failure: component={source} code={code}"
 
     let sessionFailure (reason: string) =
-        if reason.StartsWith("LiveKit ", StringComparison.Ordinal) then
+        let backlog =
+            System.Text.RegularExpressions.Regex.Match(
+                reason,
+                @"\A(QUIC|LiveKit) receive backlog exceeded: /(control|arms|authority|stream|task-plan|planner|policy|depth)\z"
+            )
+
+        if backlog.Success then
+            Some
+                $"{backlog.Groups[1].Value} transport failure: component={backlog.Groups[2].Value} code=receive_backlog"
+        elif reason.StartsWith("LiveKit ", StringComparison.Ordinal) then
             Some(transportFailure reason)
         elif reason.Contains("Base acknowledgement timed out", StringComparison.Ordinal) then
             Some "Base transport failure: code=acknowledgement_timeout"
@@ -647,6 +656,7 @@ type SshRobotSession
                       "arm_interlock.py"
                       "arm_server.py"
                       "arm_authority.py"
+                      "native_authority.py"
                       "remote_link.py"
                       "task_completion.py"
                       "task_executor.py"
@@ -673,7 +683,7 @@ type SshRobotSession
                             |> Option.defaultWith (fun () -> raise (IOException "Bundled robot adapter is missing."))))
 
                 let artifacts =
-                    if selectedBackend.Value.JetsonMotion then
+                    if selectedBackend.Value.JetsonMotion || settings.Transport <> SshTunnels then
                         let path = Path.Combine(AppContext.BaseDirectory, "jetson", "axol-jetson")
 
                         if not (File.Exists path) then

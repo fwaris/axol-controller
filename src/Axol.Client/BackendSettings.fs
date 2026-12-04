@@ -6,6 +6,7 @@ open System.Text.Json
 
 type BackendSettings =
     { JetsonMotion: bool
+      UseMinkTaskIk: bool
       PoseVelocity: float
       PoseAcceleration: float
       PoseTipSpeed: float
@@ -34,6 +35,7 @@ type BackendSettings =
 module BackendSettings =
     let defaults =
         { JetsonMotion = false
+          UseMinkTaskIk = true
           PoseVelocity = 0.05
           PoseAcceleration = 0.05
           PoseTipSpeed = 0.01
@@ -62,6 +64,7 @@ module BackendSettings =
     let jetsonPoseConfiguration settings elbow =
         {| version = 1
            elbow = elbow
+           mink_task_ik = settings.UseMinkTaskIk
            velocity = settings.PoseVelocity
            acceleration = settings.PoseAcceleration
            tip = settings.PoseTipSpeed |}

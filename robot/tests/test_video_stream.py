@@ -1,4 +1,5 @@
 import unittest
+import threading
 import sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -146,7 +147,7 @@ class StreamOwnershipTests(unittest.IsolatedAsyncioTestCase):
         import video_stream as video
         specs=[dict(slot=s,status='opening',serial=str(i)) for i,s in enumerate(('overhead','left_arm','right_arm'))]
         class Capture:
-            def __init__(self,spec):self.spec=spec;self.error=None;self.stops=0
+            def __init__(self,spec):self.spec=spec;self.gate=threading.Lock();self.error=None;self.stops=0
             def snapshot(self):
                 now=time.monotonic()
                 return dict(source_id='source',sequence=1,seen=now,latest_seen=now,timestamp_basis='fixture'),np.zeros((2 if self.spec['slot']=='overhead' else 1,600,960,4),np.uint8)
@@ -173,7 +174,7 @@ class DeliveryWindowTests(unittest.IsolatedAsyncioTestCase):
         import video_stream as video
         specs=[dict(slot=s,status='opening',serial=str(i)) for i,s in enumerate(('overhead','left_arm','right_arm'))]
         class Capture:
-            def __init__(self,spec):self.spec=spec;self.error=None
+            def __init__(self,spec):self.spec=spec;self.gate=threading.Lock();self.error=None
             def snapshot(self):
                 now=time.monotonic()
                 return dict(source_id='source',sequence=1,seen=now,latest_seen=now,timestamp_basis='fixture'),np.zeros((2 if self.spec['slot']=='overhead' else 1,600,960,4),np.uint8)

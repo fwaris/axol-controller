@@ -185,7 +185,16 @@ fn cartesian_chunk(model_path: &str) -> Result<()> {
     send(&mut output, json!(solutions))
 }
 
+#[cfg(any(test, target_os = "linux"))]
+mod motion_guard;
+#[cfg(target_os = "linux")]
+mod authority;
+
 fn run() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--authority") {
+        return authority::run();
+    }
     if std::env::args().nth(1).as_deref() == Some("--cartesian-chunk") {
         return cartesian_chunk(&std::env::args().nth(2).ok_or("Missing local URDF")?);
     }

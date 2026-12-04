@@ -39,6 +39,50 @@ class JetsonCartesianTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_recorded_solved_prefix_rejects_right_elbow_below_table(self):
+        from jetson_cartesian import solved_task
+        record = json.loads(Path(__file__).with_name("solved_right_elbow.json").read_text())
+        chunk, state = record["chunk"], record["state"]
+        model = Model(Path(__file__).resolve().parents[2] / "training/geometry/axol-runtime-sdk-0.2.37.urdf")
+        request = fixture()
+        action = request["action"]
+        for key in ("cartesian", "tool_targets", "actions"):
+            action.pop(key)
+        action.update(run_id=chunk["run_id"], observation_id=chunk["observation_id"],
+                      state=state, minimum_tip_height=.57, solved_joint_version=1,
+                      solved_joint_limits=dict(velocity=.1, acceleration=.2, tip=.02, elbow=.025))
+        request["start"] = state[:7] + state[8:15]
+        self.assertEqual((32, 29, 29), (chunk["source_count"], chunk["solved_count"], len(chunk["rows"])))
+        reversed_order = dict(chunk, joint_order=chunk["joint_order"][::-1])
+        with self.assertRaisesRegex(ValueError, "joint order"):
+            solved_task(model, None, chunk["profile_id"], request, reversed_order)
+        with self.assertRaisesRegex(ValueError, r"right_e1.*0\.5850"):
+            solved_task(model, None, chunk["profile_id"], request, chunk)
+
+    def test_sequential_gripper_row_finishes_on_a_servo_tick(self):
+        from jetson_cartesian import solved_task
+        from sequential_cycle import STRATEGY
+        record = json.loads(Path(__file__).with_name("solved_right_elbow.json").read_text())
+        model = Model(Path(__file__).resolve().parents[2] / "training/geometry/axol-runtime-sdk-0.2.37.urdf")
+        request = fixture()
+        action = request["action"]
+        for key in ("cartesian", "tool_targets", "actions", "continuity_version"):
+            action.pop(key)
+        chunk = record["chunk"].copy()
+        state = record["state"].copy()
+        state[7] = .5
+        row = state.copy()
+        row[7] += .08123
+        chunk.update(rows=[row], solved_count=1)
+        action.update(state=state, observation_id=chunk["observation_id"], run_id=chunk["run_id"],
+                      execution_strategy=STRATEGY, latency_budget=4., solved_joint_version=1,
+                      solved_joint_limits=dict(velocity=.1, acceleration=.2, tip=.02, elbow=.025))
+        request["start"] = state[:7] + state[8:15]
+        plan = solved_task(model, None, chunk["profile_id"], request, chunk)
+        self.assertEqual(len(plan["source_row_samples"]), 1)
+        self.assertAlmostEqual(plan["native_target"][7], row[7])
+        self.assertLess(plan["endpoint_hold"]["motion_seconds"], action["latency_budget"])
+
     def test_overlap_with_validated_stop(self):
         request=fixture()
         parent=local_plan(request,True)

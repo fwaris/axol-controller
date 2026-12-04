@@ -1642,7 +1642,7 @@ module PoseHeartbeatTests =
                                budget_ms = 500
                                server_time = now () |}
                     else
-                        Assert.True(lossy)
+                        Assert.False(lossy)
                         packets.Enqueue(Stopwatch.GetTimestamp(), root.Clone())
 
                         reply
@@ -1796,17 +1796,26 @@ module PoseHeartbeatTests =
                 remote.ControlFeedback(feedback, renewal)
                 let confirmedAt = Stopwatch.GetTimestamp()
                 Assert.True(remote.ControlRenewal().IsNone)
-                do! Task.Delay 85
+                // Healthy status replies used to suppress the independent sender indefinitely.
+                for _ in 1..10 do
+                    do! Task.Delay 80
+                    let candidate = remote.ControlRenewal()
 
-                Assert.DoesNotContain(
-                    packets.ToArray(),
-                    fun (at, packet) ->
+                    remote.ControlFeedback(
+                        { feedback with
+                            ControlClock = Some(now ()) },
+                        candidate
+                    )
+
+                let independent =
+                    packets.ToArray()
+                    |> Array.filter (fun (at, packet) ->
                         at > confirmedAt
                         && (packet.TryGetProperty("authority_id") |> fst)
-                        && packet.GetProperty("can_move").GetBoolean()
-                )
+                        && packet.GetProperty("authority_id").GetGuid() = pose.Id
+                        && packet.GetProperty("can_move").GetBoolean())
 
-                let! _ = waitPacket pose.Id (fun at p -> at > confirmedAt && p.GetProperty("can_move").GetBoolean())
+                Assert.True(independent.Length >= 2, "Dedicated renewals stopped during status traffic")
                 remote.Observe moving
                 Assert.True(remote.HasPoseGrant(generation, 1L))
 

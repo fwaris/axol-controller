@@ -1192,6 +1192,23 @@ module TaskUiTests =
         Assert.False old.Workspace.ModelLedSupported
 
     [<Fact>]
+    let workstationCartesianRequiresSolvedJointCapability () =
+        let ready = TaskFixtures.ready ReviewInference
+
+        for version in [ None; Some 2; Some 1 ] do
+            let wire =
+                JsonSerializer.Serialize
+                    {| kind = "task_capabilities"
+                       version = 1
+                       continuous = true
+                       return_to_start = true
+                       cartesian_execution_version = 1
+                       solved_joint_version = version |}
+
+            let negotiated, _ = TaskState.update (TaskWireReceived wire) ready
+            Assert.Equal<bool>((version = Some 1), negotiated.Workspace.CartesianSupported)
+
+    [<Fact>]
     let taskTableChoiceCannotChangeDuringARunOrGrantAuthority () =
         let ready = TaskFixtures.ready ReviewInference
         let changed, effects = TaskState.update (TaskTableModeChanged ModelLed) ready
@@ -2511,20 +2528,32 @@ module ContinuousInferenceTests =
         let initial = running ()
         let run = initial.Workspace.Run.Value
         let observation = Guid.NewGuid()
-        let tool x jaw = [ x; 0.; 0.; 1.; 0.; 0.; 0.; 1.; 0.; jaw ]
+
+        let tool x jaw =
+            [ x; 0.; 0.; 1.; 0.; 0.; 0.; 1.; 0.; jaw ]
+
         let model =
             { initial with
-                Operator = { initial.Operator with JetsonNamedPoses = true }
+                Operator =
+                    { initial.Operator with
+                        JetsonNamedPoses = true }
                 Workspace =
                     { initial.Workspace with
                         MotionReady = ServiceCartesianContinuous
                         CartesianContinuitySupported = true
-                        Run = Some { run with Pipeline = PredictingTask(observation, "{}", Stopwatch.GetTimestamp()) } } }
+                        Run =
+                            Some
+                                { run with
+                                    Pipeline = PredictingTask(observation, "{}", Stopwatch.GetTimestamp()) } } }
+
         let prediction =
             { InputState = tool 0.2 0.5 @ tool -0.2 0.5
               Actions = List.replicate 32 (tool 0.01 0.4 @ tool -0.02 0.6)
               Cartesian = Some(JsonSerializer.SerializeToElement {| observation_id = string observation |}) }
-        let _, effects = TaskState.update (CartesianTaskInferenceReady(run.Id, observation, 1., Ok prediction)) model
+
+        let _, effects =
+            TaskState.update (CartesianTaskInferenceReady(run.Id, observation, 1., Ok prediction)) model
+
         match effects with
         | [ SendTaskCommand(id, "task_predict", payload) ] ->
             Assert.Equal(run.Id, id)
@@ -2622,16 +2651,28 @@ module ContinuousInferenceTests =
         let initial = running ()
         let run = initial.Workspace.Run.Value
         let observation = Guid.NewGuid()
+
         let model =
             { initial with
                 Workspace =
                     { initial.Workspace with
-                        ProgressGuards = { initial.Workspace.ProgressGuards with Rejections = enabled }
-                        Run = Some { run with Motion = NoTaskMotion; PlanningRejections = 2; Successor = ValidatingSuccessor observation } } }
+                        ProgressGuards =
+                            { initial.Workspace.ProgressGuards with
+                                Rejections = enabled }
+                        Run =
+                            Some
+                                { run with
+                                    Motion = NoTaskMotion
+                                    PlanningRejections = 2
+                                    Successor = ValidatingSuccessor observation } } }
+
         let payload =
             JsonSerializer.Serialize
-                {| kind = "task_candidate_rejected"; run_id = string run.Id
-                   observation_id = string observation; reason = "left Cartesian IK failed at row 28" |}
+                {| kind = "task_candidate_rejected"
+                   run_id = string run.Id
+                   observation_id = string observation
+                   reason = "left Cartesian IK failed at row 28" |}
+
         let next, effects = TaskState.update (TaskWireReceived payload) model
         Assert.Equal(enabled, next.Workspace.Run.IsNone)
         Assert.Equal(enabled, List.contains FreezeTaskTransports effects)
@@ -2713,6 +2754,50 @@ module ContinuousInferenceTests =
             )
         | _ -> failwith "Expected bounded inference retry"
 
+
+    [<Fact>]
+    let sequentialPlanningRejectionWakesForFreshCapture () =
+        let initial = TaskFixtures.started ReviewInference
+        let id = Guid.NewGuid()
+
+        let run =
+            { initial.Workspace.Run.Value with
+                Strategy = ObserveMoveHold
+                Stitching = false
+                Pipeline = ValidatingTask id
+                Motion = NoTaskMotion }
+
+        let initial =
+            { initial with
+                Workspace =
+                    { initial.Workspace with
+                        Run = Some run } }
+
+        let reason = "Desktop task planning failed. Cosmos row 0: insufficient clearance"
+
+        let waiting, _ =
+            TaskState.update (DesktopTaskSubmissionFinished(run.Id, id, Error reason)) initial
+
+        Assert.Contains(waiting.ArmJournal, fun entry -> entry.Contains(reason))
+
+        let deadline =
+            TaskDeadlines.pending waiting.Workspace
+            |> List.find (fun (_, kind) -> kind = ObservationRetry)
+            |> fst
+
+        let _, effects = TaskState.update (ScheduledTaskWake(run.Id, deadline + 1L)) waiting
+
+        Assert.Contains(
+            effects,
+            function
+            | CaptureTaskObservation(r, _) -> r = run.Id
+            | _ -> false
+        )
+
+        let _, stale =
+            TaskState.update (ScheduledTaskWake(Guid.NewGuid(), deadline + 1L)) waiting
+
+        Assert.Empty stale
 
 module PoseDispatchTests =
     let private preparing () =

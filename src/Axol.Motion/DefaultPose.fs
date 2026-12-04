@@ -87,7 +87,7 @@ module DefaultPose =
                     abs offset <= 1e-9 || abs (offset - 0.008) <= 1e-9
 
             if
-                pose <> TableReadySplayed
+                not (isTable pose)
                 || (MotionJson.optional "operator_direct" action |> Option.map _.ValueKind)
                    <> Some JsonValueKind.True
                 || not (Double.IsFinite tabletop && tabletop > -1. && tabletop < 2.)
@@ -98,8 +98,17 @@ module DefaultPose =
             // Leave room for measured settling and the task planner's 5 mm path reserve.
             let settledFloor = tabletop + SurfacePolicy.Margin + 0.015
 
-            baseline :: model.TableReadySplayedLevels
-            |> List.tryFind (fun q -> snd (SurfaceClearance.lowest model (MotionModel.frames model q)) >= settledFloor)
+            // The separately reviewed upward recovery has a fixed monotonic route.
+            let recovery = MotionJson.optional "raised_ready_policy" action |> Option.isSome
+
+            let levels, lowest =
+                if recovery then
+                    model.TableReadySplayedLevels, SurfaceClearance.lowest
+                else
+                    model.FullArmTableLevels |> Map.tryFind (profile pose) |> Option.defaultValue [],
+                    SurfaceClearance.fullArmLowest
+
+            baseline :: levels
+            |> List.tryFind (fun q -> snd (lowest model (MotionModel.frames model q)) >= settledFloor)
             |> Option.defaultWith (fun () ->
-                invalidOp
-                    $"No calibrated splayed Table ready posture clears {settledFloor:F3} m with settling reserve.")
+                invalidOp $"No calibrated Table ready posture clears {settledFloor:F3} m with settling reserve.")

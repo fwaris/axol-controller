@@ -4,6 +4,7 @@
   <ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /><PackageReference Include="xunit" /><PackageReference Include="xunit.runner.visualstudio"><PrivateAssets>all</PrivateAssets></PackageReference></ItemGroup>
   <ItemGroup><ProjectReference Include="../../src/Axol.Motion/Axol.Motion.fsproj" /></ItemGroup>
   <ItemGroup><None Include="reserve-entry-task-request.json" CopyToOutputDirectory="PreserveNewest" /><None Include="clearance-prefix-request.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="sequential-elbow-target.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="cartesian-fk-fixture.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="live-clearance-task-request.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="splayed-task-entry-request.json" CopyToOutputDirectory="PreserveNewest" />

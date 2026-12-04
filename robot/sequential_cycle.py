@@ -104,7 +104,7 @@ def advance_settling(previous, response, feedback_time, hold_started):
                             previous.last_failure if response['settled'] else dict(response))
 
 
-def endpoint_response(model, measured, target, minimum, joint_tolerance=SETTLED_JOINT_DEGREES):
+def endpoint_response(model, measured, target, minimum, joint_tolerance=SETTLED_JOINT_DEGREES, *, full_arm=False):
     """Completion evidence, separate from the unchanged two-degree live stop."""
     joint_tolerance=validate_joint_degrees(joint_tolerance)
     measured,target=np.asarray(measured),np.asarray(target)
@@ -115,8 +115,9 @@ def endpoint_response(model, measured, target, minimum, joint_tolerance=SETTLED_
     jaw=float(np.max(np.abs(error['jaw_change'])))
     clearance=None
     if minimum is not None:
-        from tip_height import lows,MARGIN
-        values=lows(model,model.transforms(measured[np.r_[0:7,8:15]]))
+        from tip_height import arm_surface_lows,lows,MARGIN
+        surfaces=arm_surface_lows if full_arm else lows
+        values=surfaces(model,model.transforms(measured[np.r_[0:7,8:15]]))
         clearance=min(float(height) for _,height in values)-(minimum+MARGIN)
     return dict(settled=(joint<=joint_tolerance and position<=SETTLED_POSITION_MM
                         and orientation<=SETTLED_ORIENTATION_DEGREES and jaw<=SETTLED_JAW_ERROR
@@ -189,6 +190,20 @@ def progress_guards(value):
             or any(type(value[key]) is not bool for key in expected)):
         raise ValueError("Invalid task progress guard settings")
     return value.copy()
+
+
+def forecast_progress(model, action, plan):
+    context = action.get("preflight_progress")
+    if context is None or len(context["history"]) < 2:
+        return
+    guards = progress_guards(context["guards"])
+    command = describe(model, plan["native_start"], plan["native_target"])
+    # Predict perfect tracking for this candidate. Jetson still verifies measured response.
+    history = context["history"] + [dict(commanded=command, achieved=command)]
+    reason = progress_outcome(history, measured_response=False, negligible=guards["negligible"],
+                              reversing=guards["reversing"])
+    if reason:
+        raise ValueError(f"Predicted task progress guard: {reason}; request a fresh observation")
 
 
 def progress_outcome(history, *, measured_response=True, negligible=True, reversing=True):

@@ -404,8 +404,8 @@ type ArmRemoteAuthority(access: ArmAccess, ?remoteTimeoutMilliseconds: int) =
 
                                     Some state, None
                                 | AuthorityOnline(_, input, Some(LiveAuthority(id, _)), _) when
-                                    (recentlyConfirmed confirmed id now 0.5
-                                     || recentlyConfirmed fallbackConfirmed id now 0.25)
+                                    // A status acknowledgement must not silence the dedicated sender.
+                                    recentlyConfirmed fallbackConfirmed id now 0.25
                                     && (NativeAuthority.matches pose id
                                         || ArmAuthority.freshForRemoteLink timeout now input)
                                     ->
@@ -483,6 +483,7 @@ type ArmRemoteAuthority(access: ArmAccess, ?remoteTimeoutMilliseconds: int) =
                                                authority_epoch = epoch
                                                authority_deadline = deadline
                                                can_move = fresh
+                                               sender_unix_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
                                                sender_gap_ms = sendGap
                                                age_ms = min 60000. (ArmAuthority.age now input) |}
                                             budget.Token

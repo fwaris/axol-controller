@@ -3,6 +3,7 @@
 Existing loopback controllers still authenticate and validate every command.
 Configuration and participant tokens arrive on stdin, not command-line arguments.
 """
+import os
 import argparse,asyncio,json,signal,struct,sys,time,uuid,threading
 from pathlib import Path
 from collections import deque
@@ -152,6 +153,16 @@ class Bridge:
         from websockets.asyncio.client import connect
         from websockets.exceptions import ConnectionClosed
         try:
+            if path == '/authority' and os.environ.get('AXOL_AUTHORITY_SOCKET'):
+                reader, writer = await asyncio.open_unix_connection(os.environ['AXOL_AUTHORITY_SOCKET'], limit=8192)
+                self.streams[stream] = (path, writer)
+                try:
+                    while reply := await reader.readline():
+                        await self.send(stream, 2, reply.rstrip(b'\n'), False, False)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                return
             async with connect(route(path,self.purpose,self.base_port),max_size=MAX_MESSAGE,max_queue=2,compression=None) as socket:
                 self.streams[stream]=(path,socket)
                 first=True
@@ -177,7 +188,7 @@ class Bridge:
         else:
             # Preserve the exact length-prefixed HEVC access unit and metadata.
             # Its existing camera-server receipt window bounds frames in flight.
-            await self.send(stream,2,payload if binary else payload.encode(),binary,path=='/authority' and not first)
+            await self.send(stream,2,payload if binary else payload.encode(),binary,False)
             if path=='/stream' and binary:
                 self.frame_count+=1
                 if self.frame_count==1 or self.frame_count%100==0:self.status('frames_sent')
@@ -200,6 +211,7 @@ class Bridge:
             completed=self.assembler.accept(await self.next_fragment())
             if completed is None:continue
             stream,kind,binary,data=completed
+            arrived=time.monotonic()
             if kind==1:
                 path=data.decode('utf-8');route(path,self.purpose,self.base_port)
                 if len(self.streams)>=16 or stream in self.streams:raise ValueError('LiveKit stream capacity exceeded')
@@ -223,7 +235,14 @@ class Bridge:
                 if current is None:
                     continue
                 if socket is None:raise ValueError('LiveKit local stream did not open')
-                if path=='/planner':
+                if path == '/authority' and os.environ.get('AXOL_AUTHORITY_SOCKET'):
+                    if binary or len(data) > 2048:
+                        raise ValueError('Invalid authority frame')
+                    packet = json.loads(data)
+                    packet['bridge_received_s'] = arrived
+                    socket.write(json.dumps(packet, allow_nan=False).encode() + b'\n')
+                    await socket.drain()
+                elif path=='/planner':
                     if not binary:raise ValueError('Binary planning stream required')
                     socket.write(data);await socket.drain()
                 else:
@@ -244,7 +263,7 @@ class Bridge:
                 if current:
                     path,socket=current
                     if socket is not None:
-                        if path=='/planner':socket.close()
+                        if isinstance(socket, asyncio.StreamWriter):socket.close()
                         else:await socket.close()
 
     async def run(self):
@@ -275,7 +294,7 @@ class Bridge:
             await asyncio.gather(*self.tasks,return_exceptions=True)
             for path,socket in list(self.streams.values()):
                 if socket is not None:
-                    if path=='/planner':socket.close()
+                    if isinstance(socket, asyncio.StreamWriter):socket.close()
                     else:await socket.close()
             await self.room.disconnect()
 

@@ -43,7 +43,7 @@ module LiveKitTests =
             for _ in 1..4 do
                 commands.Post(false, [| 1uy |])
 
-            Assert.Throws<InvalidOperationException>(fun () -> commands.Post(false, [| 2uy |]))
+            Assert.Throws<ReceiveBacklog>(fun () -> commands.Post(false, [| 2uy |]))
             |> ignore
         }
 
@@ -92,8 +92,7 @@ module LiveKitTests =
                 let bytes = Array.create 8192 (byte index)
                 channel.Post(true, bytes)
 
-            Assert.Throws<InvalidOperationException>(fun () -> channel.Post(true, [| 1uy |]))
-            |> ignore
+            Assert.Throws<ReceiveBacklog>(fun () -> channel.Post(true, [| 1uy |])) |> ignore
 
             for index in 0..127 do
                 let! _, bytes = channel.Read CancellationToken.None
@@ -103,12 +102,25 @@ module LiveKitTests =
             Assert.Throws<InvalidOperationException>(fun () -> channel.Post(true, Array.zeroCreate 8193))
             |> ignore
 
+        }
+
+    [<Fact>]
+    let ``Base replies buffered during a stall drain in order including the Stop slot`` () =
+        task {
             let control = LogicalChannel((fun _ _ _ -> Task.CompletedTask), "/control", ignore)
 
-            for _ in 1..4 do
-                control.Post(false, [| 1uy |])
+            for sequence in 1 .. ControlWindow.Capacity do
+                control.Post(false, [| byte sequence |])
 
-            Assert.Throws<InvalidOperationException>(fun () -> control.Post(false, [| 1uy |]))
+            Assert.Throws<ReceiveBacklog>(fun () -> control.Post(false, [| 0uy |]))
+            |> ignore
+
+            for sequence in 1 .. ControlWindow.Capacity do
+                let! _, bytes = control.Read CancellationToken.None
+                Assert.Equal(byte sequence, bytes[0])
+
+            Assert.Throws<InvalidOperationException>(fun () ->
+                control.Post(false, Array.zeroCreate (ControlWindow.MaximumReplyBytes + 1)))
             |> ignore
         }
 
@@ -321,3 +333,65 @@ module LiveKitTests =
 
         Assert.NotEqual<string>(RoomNames.name binding Control, RoomNames.name next Control)
         Assert.Equal("single_room_separate_links_v1", RoomNames.topology)
+
+    [<Theory>]
+    [<InlineData("tmows", "QUIC")>]
+    [<InlineData("lkws", "LiveKit")>]
+    let ``Delayed base replies survive a full sender window on both transports`` (scheme, transport: string) =
+        task {
+            let messages = Event<Guid * StreamMessage>()
+            let failures = Event<string>()
+            let mutable stream = Guid.Empty
+
+            let link =
+                { Messages = messages.Publish
+                  Failed = failures.Publish
+                  StartAsync = fun _ -> Task.CompletedTask
+                  StopAsync = fun () -> Task.CompletedTask
+                  Send =
+                    fun _ id _ message _ _ ->
+                        if message = OpenStream "/control" then
+                            stream <- id
+
+                        Task.CompletedTask }
+
+            let binding =
+                { Session = Guid.NewGuid()
+                  RobotIdentity = "robot"
+                  DesktopIdentity = "desktop"
+                  Server = Uri "http://localhost"
+                  RoomPrefix = "offline" }
+
+            let session =
+                RealtimeSession(binding, Map.ofList [ Control, link ], None, 0, scheme = scheme)
+
+            let mutable failure = None
+            session.Failed.Add(fun reason -> failure <- Some reason)
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+            do! session.StartAsync timeout.Token
+            use socket = new SessionSocket()
+            do! socket.ConnectAsync(session.Endpoint "/control", timeout.Token)
+
+            let post i =
+                messages.Trigger(stream, StreamData([| byte i |], false))
+
+            for i in 1 .. ControlWindow.Capacity do
+                post i
+
+            Assert.True(failure.IsNone)
+            let buffer = Array.zeroCreate<byte> 1
+
+            for i in 1 .. ControlWindow.Capacity do
+                let! _ = socket.ReceiveAsync(ArraySegment<byte>(buffer), timeout.Token)
+                Assert.Equal(byte i, buffer[0])
+
+            for i in 1 .. ControlWindow.Capacity + 1 do
+                post i
+
+            Assert.Equal(
+                Some $"{transport} transport failure: component=control code=receive_backlog",
+                failure |> Option.bind Axol.Client.RobotTransportDiagnostics.sessionFailure
+            )
+
+            do! session.StopAsync()
+        }

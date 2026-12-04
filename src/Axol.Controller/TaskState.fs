@@ -168,14 +168,23 @@ module TaskState =
 
     let private beginTask previewFirst ids (model: Model) =
         let jetson = model.Operator.JetsonNamedPoses
+
         match ids, model.Arms.Telemetry, TaskTableMode.workspace model.Workspace.TableMode model.Policy with
         | _ :: _, _, _ when jetson && (previewFirst || not (OperatorPolicy.armsReady model)) ->
             fail "Use the operator Start action to authorize a continuous Axol task." model
-        | id :: _, _, _ when jetson && (model.Workspace.MotionReady <> ServiceCartesianContinuous
-                                        || not model.Workspace.CartesianContinuitySupported
-                                        || not model.Workspace.TipHeightEnabled
-                                        || not (model.Workspace.Cards |> List.exists (fun c -> c.Id = id && c.Mode = ContinuousTask))) ->
-            fail "Axol Cosmos execution requires Continuous task mode, a streaming Cartesian policy and an enabled tabletop height." model
+        | id :: _, _, _ when
+            jetson
+            && (model.Workspace.MotionReady <> ServiceCartesianContinuous
+                || not model.Workspace.CartesianContinuitySupported
+                || not model.Workspace.TipHeightEnabled
+                || not (
+                    model.Workspace.Cards
+                    |> List.exists (fun c -> c.Id = id && c.Mode = ContinuousTask)
+                ))
+            ->
+            fail
+                "Axol Cosmos execution requires Continuous task mode, a streaming Cartesian policy and an enabled tabletop height."
+                model
         | _ :: _, _, _ when
             model.Workspace.ProgressGuards <> TaskProgressGuards.defaults
             && not model.Workspace.ProgressGuardsSupported
@@ -257,13 +266,17 @@ module TaskState =
                             model.Workspace.MotionReady = ServiceCartesianContinuous
                             || model.Workspace.MotionReady = ServiceSingleChunk
                         then
-                            if jetson then ExperimentalStreaming else model.Workspace.CartesianStrategy
+                            if jetson then
+                                ExperimentalStreaming
+                            else
+                                model.Workspace.CartesianStrategy
                         else
                             ExperimentalStreaming
                     Stitching =
                         card.Mode = ContinuousTask
                         && OperatorPolicy.armsReady model
-                        && (jetson || model.Workspace.MotionReady = ServiceReady
+                        && (jetson
+                            || model.Workspace.MotionReady = ServiceReady
                             || model.Workspace.CartesianStrategy = ExperimentalStreaming) }
 
             let work = setCard id ActiveTask "" model.Workspace
@@ -330,8 +343,36 @@ module TaskState =
                        else
                            None)
                      continuity_version = (if run.Stitching then Some 1 else None)
+                     solved_joint_version =
+                      (if
+                           not jetson
+                           && (work.MotionReady = ServiceCartesianContinuous
+                               || work.MotionReady = ServiceSingleChunk)
+                       then
+                           Some 1
+                       else
+                           None)
+                     solved_joint_limits =
+                      (if
+                           not jetson
+                           && (work.MotionReady = ServiceCartesianContinuous
+                               || work.MotionReady = ServiceSingleChunk)
+                       then
+                           let settings = BackendSettings.load ()
+
+                           Some
+                               {| velocity = settings.JointVelocity
+                                  acceleration = settings.JointAcceleration
+                                  tip = settings.TipSpeed
+                                  elbow = model.Settings.TableReadyElbowRadPerSec |}
+                       else
+                           None)
                      jetson_cartesian_version = (if jetson then Some 1 else None)
-                     desktop_plan_version = (if not jetson && OperatorPolicy.armsReady model then Some 1 else None)
+                     desktop_plan_version =
+                      (if not jetson && OperatorPolicy.armsReady model then
+                           Some 1
+                       else
+                           None)
                      cartesian_execution_version =
                       (if
                            work.MotionReady = ServiceSingleChunk
@@ -711,6 +752,14 @@ module TaskState =
                                 RobotReady = supported
                                 CartesianSupported =
                                     supported
+                                    && (match
+                                            value.TryGetProperty "named_pose_backend",
+                                            value.TryGetProperty "solved_joint_version"
+                                        with
+                                        | (true, backend), _ when backend.ValueKind = JsonValueKind.True -> true
+                                        | _, (true, version) ->
+                                            version.ValueKind = JsonValueKind.Number && version.GetInt32() = 1
+                                        | _ -> false)
                                     && (match value.TryGetProperty "cartesian_execution_version" with
                                         | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
                                         | _ -> false)
@@ -1002,22 +1051,39 @@ module TaskState =
                 | "task_candidate_rejected" when run.Stitching ->
                     let reason = text "reason" value
                     let stationary = run.Motion = NoTaskMotion
+
                     let next =
                         match run.Successor with
                         | ValidatingSuccessor id when text "observation_id" value = string id ->
                             { run with
                                 Successor = NoSuccessor
-                                PlanningRejections = if stationary then run.PlanningRejections + 1 else run.PlanningRejections }
+                                PlanningRejections =
+                                    if stationary then
+                                        run.PlanningRejections + 1
+                                    else
+                                        run.PlanningRejections }
                         | _ -> run
 
-                    if stationary && next.PlanningRejections >= 3 && model.Workspace.ProgressGuards.Rejections then
+                    if
+                        stationary
+                        && next.PlanningRejections >= 3
+                        && model.Workspace.ProgressGuards.Rejections
+                    then
                         fail ("No motion started. Three consecutive plans were rejected. " + reason) model
                     else
                         let updated = updateRun next model
+
                         let notice =
-                            if stationary then $"Holding · plan rejected ({next.PlanningRejections}). {reason}"
-                            else "Waiting for a valid continuation: " + reason
-                        { updated with Workspace = { updated.Workspace with Notice = notice } }, []
+                            if stationary then
+                                $"Holding · plan rejected ({next.PlanningRejections}). {reason}"
+                            else
+                                "Waiting for a valid continuation: " + reason
+
+                        { updated with
+                            Workspace =
+                                { updated.Workspace with
+                                    Notice = notice } },
+                        []
                 | "task_planned" when run.Stitching ->
                     let raw = value.GetProperty "plan"
                     let plan = TaskWorkspace.preview raw
@@ -1485,6 +1551,18 @@ module TaskState =
                           "task_visualize_observe"
                           {| request_id = string id
                              cameras = metadata.RootElement.Clone()
+                             solved_joint_version = (if model.Operator.JetsonNamedPoses then None else Some 1)
+                             solved_joint_limits =
+                              (if model.Operator.JetsonNamedPoses then
+                                   None
+                               else
+                                   let settings = BackendSettings.load ()
+
+                                   Some
+                                       {| velocity = settings.JointVelocity
+                                          acceleration = settings.JointAcceleration
+                                          tip = settings.TipSpeed
+                                          elbow = model.Settings.TableReadyElbowRadPerSec |})
                              preview_strategy =
                               (if request.Strategy = ObserveMoveHold then
                                    "observe_move_hold_v1"
@@ -1497,6 +1575,20 @@ module TaskState =
                              gripper_surface_margin = Axol.Motion.SurfacePolicy.Margin
                              gripper_surface_geometry = Axol.Motion.SurfacePolicy.GeometryId |} ]
             | _ -> model, []
+        | SolvedVisualizationPredicted(id, prediction, chunk) ->
+            let updated, effects =
+                update (VersionedVisualizationPredicted(id, Ok prediction)) model
+
+            match updated.Workspace.Visualization with
+            | RenderingVisualization request when request.Id = id && not effects.IsEmpty ->
+                updated,
+                [ command
+                      id
+                      "task_visualize_predict"
+                      {| request_id = id
+                         observation_id = chunk.GetProperty("observation_id").GetGuid()
+                         solved_chunk = chunk |} ]
+            | _ -> updated, effects
         | VersionedVisualizationPredicted(id, result) ->
             match work.Visualization with
             | PredictingVisualization(request, observation) when request.Id = id && visualizationCurrent request model ->
@@ -1689,9 +1781,21 @@ module TaskState =
         | DesktopTaskSubmissionFinished(runId, observationId, Error error) ->
             match work.Run with
             | Some run when active model && run.Id = runId ->
+                let model =
+                    match run.Pipeline with
+                    | SubmittingPrediction id
+                    | ValidatingTask id when id = observationId ->
+                        ControllerState.recordArmEvent
+                            $"Workstation planning for observation {observationId}: {error}"
+                            model
+                    | _ -> model
+
                 match run.Pipeline with
                 | (SubmittingPrediction id | ValidatingTask id) when
-                    id = observationId && (run.Stitching || run.Strategy = ObserveMoveHold)
+                    id = observationId
+                    && (run.Stitching
+                        || run.Strategy = ObserveMoveHold
+                        || error.Contains("Cosmos row 0:"))
                     ->
                     let count =
                         if
@@ -1718,7 +1822,7 @@ module TaskState =
                                 { next.Workspace with
                                     Notice = "Holding · " + error } },
                         []
-                | ValidatingTask id when id = observationId -> fail error model
+                | (SubmittingPrediction id | ValidatingTask id) when id = observationId -> fail error model
                 | _ -> model, []
             | _ -> model, []
         | DesktopTaskSubmissionFinished(_, _, Ok()) -> model, []
@@ -1749,12 +1853,22 @@ module TaskState =
                     effects
                     |> List.map (function
                         | SubmitDesktopTask(r, o, _, _, latency, elapsed) when model.Operator.JetsonNamedPoses ->
-                            let decode row = Axol.Motion.CartesianActions.decode row |> Result.defaultWith invalidOp
+                            let decode row =
+                                Axol.Motion.CartesianActions.decode row |> Result.defaultWith invalidOp
+
                             let anchor = decode prediction.InputState
+
                             let targets =
                                 prediction.Actions
-                                |> List.map (decode >> Axol.Motion.CartesianActions.absolute anchor >> Axol.Motion.CartesianActions.encode)
-                            command r "task_predict"
+                                |> List.map (
+                                    decode
+                                    >> Axol.Motion.CartesianActions.absolute anchor
+                                    >> Axol.Motion.CartesianActions.encode
+                                )
+
+                            command
+                                r
+                                "task_predict"
                                 {| run_id = string r
                                    observation_id = string o
                                    cartesian = prediction.Cartesian.Value
@@ -1769,7 +1883,12 @@ module TaskState =
                 | _ -> model, []
             | Ok _ when model.Operator.JetsonNamedPoses ->
                 update
-                    (DesktopTaskInferenceReady(runId, observationId, seconds, Error "Axol requires a Cartesian tool prediction."))
+                    (DesktopTaskInferenceReady(
+                        runId,
+                        observationId,
+                        seconds,
+                        Error "Axol requires a Cartesian tool prediction."
+                    ))
                     model
             | _ ->
                 update
@@ -2434,9 +2553,25 @@ module TaskEffects =
                     (fun result -> Work(VisualizationCaptured(id, result)))
             | InferVisualization(id, endpoint, instruction, observation, cameras) ->
                 Cmd.OfTask.perform
-                    (fun () -> services.PredictPreview(id, endpoint, instruction, observation, cameras))
+                    (fun () ->
+                        task {
+                            let observedAt = System.Diagnostics.Stopwatch.GetTimestamp()
+                            let! result = services.PredictPreview(id, endpoint, instruction, observation, cameras)
+
+                            match result with
+                            | Ok p when p.Cartesian.IsSome && not next.Operator.JetsonNamedPoses ->
+                                try
+                                    let! chunk =
+                                        System.Threading.Tasks.Task.Run(fun () ->
+                                            services.SolvedPreview(id, observation, p.Cartesian.Value, observedAt))
+
+                                    return SolvedVisualizationPredicted(id, p, chunk)
+                                with e ->
+                                    return VersionedVisualizationPredicted(id, Error e.Message)
+                            | _ -> return VersionedVisualizationPredicted(id, result)
+                        })
                     ()
-                    (fun result -> Work(VersionedVisualizationPredicted(id, result)))
+                    Work
             | InferTask(run, observation, endpoint, instruction, state, cameras) ->
                 use observed = JsonDocument.Parse state
 

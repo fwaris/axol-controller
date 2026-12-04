@@ -23,7 +23,7 @@ module private Wire =
 
                 stream.Write(buffer, 0, frame.Count)
 
-                if stream.Length > 65536L then
+                if stream.Length > int64 Axol.LiveKit.ControlWindow.MaximumReplyBytes then
                     raise (IOException "Robot reply exceeded 64 KiB")
 
                 finished <- frame.EndOfMessage
@@ -455,7 +455,7 @@ type ControllerRuntime(?diagnosticPath: string) =
                         let stopPending = lock gate (fun () -> pendingStop)
                         // Reserve the final slot for Stop, including while an
                         // acknowledgement stall keeps the input window full.
-                        if outstanding.Length >= 31 && not stopPending then
+                        if outstanding.Length >= Axol.LiveKit.ControlWindow.Capacity - 1 && not stopPending then
                             let! _ = Task.WhenAny(outstanding.Head :> Task, Task.Delay(20, cancellation.Token))
                             ()
                         else

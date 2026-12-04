@@ -20,11 +20,11 @@ import uuid
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
-from arm_authority import clock_lower_bound
+from arm_authority import RemoteAuthority, clock_lower_bound
 from arm_interlock import Interlock
 from native_actions import native, ARM_SLOTS, GRIP_SLOTS
 from task_executor import TaskExecutor
-from tip_height import task_surface_lows, lows, height_floor, bind_height, check_rows, require_binding, lowest_arm_parts
+from tip_height import arm_surface_lows, task_surface_lows, lows, height_floor, bind_height, check_rows, require_binding, lowest_arm_parts
 from arm_model import Model, RATE, vector, MEASURED_LIMIT_TOLERANCE
 from sdk_reset import reset_profile, validate_reset_config
 
@@ -508,7 +508,6 @@ class ArmController:
         self.backend = backend
         self.interlock = interlock
         self.clock = clock
-        from arm_authority import RemoteAuthority
         self.remote_authority=RemoteAuthority(clock,remote_authority_required,remote_timeout_ms)
         self.state = State()
         # Hardware receives its operating threshold from the managing desktop.
@@ -746,19 +745,16 @@ class ArmController:
             self.state = replace(self.state, fault=self.backend.fault)
             self.stop("SDK fault/limp; operator intervention required")
         if self.state.phase == "moving":
-            authority_expired = self.remote_authority.expired(self.state.last_authority)
-            paused = ("Native SDK reset exceeded its 30-second playback limit" if self.state.plan.get("native_reset") and now-self.state.started >= 30 else
-                      f"Control-loop gap {gap*1000:.1f} ms exceeds 50 ms" if gap > .05 else
-                      self.remote_authority.failure_reason() if authority_expired else
-                      f"Arm telemetry age {(now-self.state.seen)*1000:.1f} ms exceeds 100 ms" if now-self.state.seen > .100 else
-                      self.interlock.stationary_error())
+            paused, expiry = self.remote_authority.motion_tick(
+                gap, now-self.state.seen, now-self.state.started,
+                bool(self.state.plan.get("native_reset")), self.state.last_authority)
+            if paused is None:
+                paused = self.interlock.stationary_error()
             if paused is not None:
-                if authority_expired:
+                if expiry is not None:
                     self.tasks.diagnostic("authority_deadline_missed",
                         plan_id=self.state.plan["id"], budget_ms=self.remote_authority.timeout_ms,
-                        last_renewal_age_ms=(now-self.state.last_authority)*1000,
-                        feedback_age_ms=(now-self.state.seen)*1000, loop_gap_ms=gap*1000,
-                        channel_connected=self.remote_authority.connected, **self.remote_authority.last_received)
+                        feedback_age_ms=(now-self.state.seen)*1000, loop_gap_ms=gap*1000, **expiry)
                 self.stop("Motion paused: " + paused)
             else:
                 plan = self.state.plan
@@ -801,8 +797,10 @@ class ArmController:
                                 target_deg=np.rad2deg(self.target).tolist(),
                                 sdk_target_deg=np.rad2deg(sdk_target).tolist() if sdk_target is not None else None,
                                 feedback_age_ms=(now-self.state.seen)*1000)
-                    if (plan.get("policy") or plan.get("preparation_profile") or plan.get("single_arm")) and np.max(np.abs(np.asarray(self.state.measured)-self.target))>math.radians(self.live_tracking_degrees):
-                        joint = int(np.argmax(np.abs(np.asarray(self.state.measured)-self.target)))
+                    joint = None
+                    if plan.get("policy") or plan.get("preparation_profile") or plan.get("single_arm"):
+                        joint, _ = self.remote_authority.tracking(self.state.measured, self.target, self.live_tracking_degrees)
+                    if joint is not None:
                         measured = math.degrees(self.state.measured[joint])
                         target = math.degrees(self.target[joint])
                         name = self.backend.model.names[joint]
@@ -839,10 +837,10 @@ class ArmController:
                         from surface_recovery import complete
                         recovery_ready = complete(self.backend.model,self.state.measured,plan)
                     clearance_error = None
-                    if error <= math.radians(2) and plan.get('planner') == 'axol_jetson' and plan.get('table_ready_goal_height') is not None:
+                    if error <= math.radians(2) and plan.get('table_ready_goal_height') is not None:
                         try:
-                            from tip_height import arm_surface_lows
-                            check_rows(self.backend.model, [self.state.measured], plan['table_ready_goal_height'], surfaces=arm_surface_lows)
+                            from task_surface_retarget import PATH_RESERVE
+                            check_rows(self.backend.model, [self.state.measured], plan['table_ready_goal_height'] + PATH_RESERVE, surfaces=arm_surface_lows)
                         except ValueError as failure:
                             clearance_error = str(failure)
                     if error <= math.radians(2) and recovery_ready and clearance_error is None:
@@ -879,7 +877,7 @@ class ArmController:
         if self.backend.enabled and self.target is not None and not self.command_faulted:
             if self.state.phase == "moving":
                 self.backend.model.validate(self.target)
-                surfaces = task_surface_lows if (self.state.plan or {}).get("task") or (self.state.plan or {}).get("planner") == "axol_jetson" else lows
+                surfaces = arm_surface_lows if (self.tasks.run or {}).get("solved_joint_version")==1 else task_surface_lows if (self.state.plan or {}).get("task") or (self.state.plan or {}).get("planner") == "axol_jetson" else lows
                 try:
                     if (self.state.plan or {}).get('raised_ready_policy') is not None:
                         from raised_ready import check_live
@@ -1256,20 +1254,12 @@ class ArmController:
         if plan and plan.get("policy") and self.state.phase=="ready" and plan["id"]!=self.policy_sent_plan:
             self.policy_sent_plan=plan["id"]
             payload={"kind":"plan","plan":{k:v for k,v in plan.items() if k!="path"}}
-        renewed=False
-        if (error is None and kind in ('status','task_predict','task_observe')
-                and message.get('generation')==self.state.generation and type(message.get('epoch')) is int
-                and message['epoch']==self.state.epoch and self.remote_authority.required
-                and self.remote_authority.connected and self.remote_authority.lease is not None):
-            renewal=message.get('lease_renewal')
-            if isinstance(renewal,dict) and renewal.get('can_move') is True:
-                try:
-                    self.remote_authority.deadline(renewal)
-                    outcome=self.remote_authority.renew(renewal)
-                    renewed=outcome in ('renewed','superseded')
-                    if outcome=='renewed':self.state=replace(self.state,last_authority=self.clock())
-                except (ValueError,TypeError):
-                    pass
+        renewed = False
+        if error is None and isinstance(message.get("lease_renewal"), dict):
+            outcome = self.remote_authority.control_renewal(message, self.state.generation, self.state.epoch)
+            renewed = outcome in ("renewed", "superseded")
+            if outcome == "renewed":
+                self.state = replace(self.state, last_authority=self.clock())
         return {"version": 1, "kind": "ack", "sequence": sequence, "ok": error is None,
                 "server_time":clock_lower_bound(self.clock),"renewed_control":renewed,
                 "error": error, "status": self.status(), "policy":payload}
@@ -1358,6 +1348,11 @@ async def serve(backend, interlock, port, token, stopped):
     from websockets.protocol import State as SocketState
     from remote_link import configured_timeout_ms
     controller = ArmController(backend, interlock, remote_authority_required=True,remote_timeout_ms=configured_timeout_ms())
+    native = None
+    if os.environ.get("AXOL_AUTHORITY_SOCKET"):
+        from native_authority import NativeRemoteAuthority
+        native = NativeRemoteAuthority(token, controller.remote_authority.timeout_ms)
+        controller.remote_authority = native
     owner = None
     owner_released = asyncio.Event()
     owner_released.set()
@@ -1375,6 +1370,8 @@ async def serve(backend, interlock, port, token, stopped):
         claimed = False
         try:
             if socket.request.path == "/authority":
+                if native is not None:
+                    raise ValueError('Use the negotiated Rust authority receiver')
                 from arm_authority import serve_authority
                 await serve_authority(socket,controller,token,lambda:owner is not None and owner.state==SocketState.OPEN,controller.tasks.diagnostic)
                 return
@@ -1430,6 +1427,8 @@ async def serve(backend, interlock, port, token, stopped):
                 return
             claimed = True
             await controller.claim()
+            if native is not None:
+                native.owner(controller.state.generation)
             await socket.send(json.dumps({"version": 1, "kind": "hello", "sequence": 0, "ok": controller.state.fault is None,
                                           "error": controller.state.fault, "status": controller.status(),
                                           "startup_inspection": getattr(backend, "startup_inspection", None) if controller.state.fault else None,
@@ -1486,6 +1485,8 @@ async def serve(backend, interlock, port, token, stopped):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if native is not None:
+                native.close()
 
 
 async def main(args):

@@ -3,6 +3,9 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="solved-camera-replay.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Axol.Motion.Tests/sdk-0237-motion-profile.json" Link="sdk-0237-motion-profile.json" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="SolvedPreflightTests.fs" />
     <Compile Include="PolicyTests.fs" />
     <Compile Include="CycleRecordingTests.fs" />
     <Compile Include="LiveKitTests.fs" />

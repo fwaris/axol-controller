@@ -128,7 +128,28 @@ def _task_prefix(model,source,predictions,plan,native):
     return expected[0][-1]
 
 
-def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=None,expected_planner="fsharp"):
+from functools import lru_cache
+
+@lru_cache(maxsize=1)
+def solved_validator_revision():
+    """Identify the common numerical acceptance code and calibrated surface data."""
+    from pathlib import Path
+    import hashlib
+    source = Path(__file__).parent
+    digest = hashlib.sha256()
+    for name in "app_motion_bridge.py arm_model.py arm_validation.py cartesian_preview.py continuous_trajectory.py jetson_cartesian.py native_actions.py pose_scene_override.py preparation_geometry.json preparation_geometry.py preparation_kinematics.py sdk_collision.py sequential_cycle.py task_surface_retarget.py task_trajectory.py tip_height.py task_completion.py".split():
+        data = (source / name).read_bytes().replace(b"\r\n", b"\n")
+        digest.update(name.encode("ascii") + b"\0" + data + b"\0")
+    return digest.hexdigest()
+
+
+def solved_sweep_margins(model, path):
+    radius = .5 + sum(np.linalg.norm(origin[:3, 3]) for _, _, origin, _, _ in model.joints)
+    edges = radius * np.abs(np.diff(path, axis=0)).sum(axis=1)
+    return np.maximum(np.r_[0., edges], np.r_[edges, 0.])
+
+
+def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=None,expected_planner="fsharp",sdk_checks=None):
     last = time.perf_counter()
     def mark(name):
         nonlocal last
@@ -141,6 +162,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
     from sdk_collision import sdk_validate
     from preparation_kinematics import validate,validate_measurement_span,all_tips,check_sampled_cross_arm_path
     from native_actions import ARM_SLOTS,GRIP_SLOTS,LINKS,workspace,check_table,task_workspace,policy_target,policy_commands,projected_task_target,GRIPPER_TARGET_POLICY,TASK_EXECUTION_POLICY,JOINT_TARGET_POLICY,TASK_OBSERVATION_TIMEOUT,TASK_OBSERVATION_RESERVE
+    check_body, check_rest = (sdk_validate, sdk_validate_rest) if sdk_checks is None else sdk_checks
     action=request['action'];kind=action['kind']
     from pose_scene_override import validate_plan
     validate_plan(action,plan,context)
@@ -206,6 +228,11 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
     elif plan.get('pose_retraction') is not None:
         from pose_retraction import validate as validate_retraction
         validate_retraction(model,path,action,plan)
+    elif kind=='task_policy' and action.get('solved_joint_version')==1:
+        from tip_height import check_arm_surface_path
+        from task_surface_retarget import PATH_RESERVE
+        floor=height_floor(action)
+        if floor is not None: check_arm_surface_path(model,path,floor+PATH_RESERVE)
     elif kind=='task_policy' and action.get('surface_retarget_policy') is not None and height_floor(action) is not None:
         from task_surface_retarget import check_task_path
         check_task_path(model,path,height_floor(action),action,plan)
@@ -273,7 +300,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
         from pose_scene_override import route_constraints
         limits,bottoms=route_constraints(action,limits,bottoms)
         validate_measurement_span(model,envelope,span,limits,minimum,table,minimum_grippers=bottoms)
-        sdk_validate(solver,span)
+        check_body(solver,span)
         bounds=validate(model,envelope,path,limits,minimum,table,minimum_grippers=bottoms)
         if 'pose_depth_grid' in action:
             from pose_obstacles import check_path as check_depth_path
@@ -323,7 +350,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
             expected_end=source.copy();expected_end[ARM_SLOTS]=vector(action['target'],14)
         else:
             raw_predictions=np.asarray([vector(row,16) for row in action['actions']])
-            if raw_predictions.shape!=(32,16):raise ValueError('Invalid original prediction dimensions')
+            solved=action.get('solved_joint_version')==1
+            if raw_predictions.shape!=((action['solved_count'] if solved else 32),16):raise ValueError('Invalid original prediction dimensions')
             projection=plan.get('gripper_target_policy')
             if projection not in (None,GRIPPER_TARGET_POLICY):raise ValueError('Unsupported gripper target policy')
             if np.any((raw_predictions[:,GRIP_SLOTS]<0)|(raw_predictions[:,GRIP_SLOTS]>1)) and projection!=GRIPPER_TARGET_POLICY:
@@ -346,7 +374,11 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
                     raise ValueError('Unexpected task joint projection metadata')
                 predictions=np.asarray([policy_commands(row) if bounded and 'task_prefix' in plan else policy_target(model,row) for row in action['actions']])
             approach_start = source if bounded and action.get('splice') is None else None
-            predictions=verify_repair(model,predictions,plan,height_floor(action),approach_start,action)
+            if solved:
+                if not np.array_equal(predictions,raw_predictions) or plan.get("surface_repair") is not None:
+                    raise ValueError("Solved angles or grippers changed")
+            else:
+                predictions=verify_repair(model,predictions,plan,height_floor(action),approach_start,action)
             if cartesian is not None:
                 from cartesian_preview import audit_rows
                 repair=plan.get('surface_repair',{})
@@ -388,8 +420,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
                 if plan['duration']>window+1e-9:
                     raise ValueError('Trajectory exceeds the observation planning window')
             elif 'observation_budget' in plan:raise ValueError('Unexpected observation execution budget')
-            if continuous or sequential:
-                if plan.get('fresh_after_hold') is not sequential:raise ValueError('Continuous handoff metadata required')
+            if continuous or sequential or solved:
+                if plan.get('fresh_after_hold') is not (not continuous):raise ValueError('Continuous handoff metadata required')
                 from continuous_trajectory import accept
                 expected_end=accept(model,source,predictions,action,plan,sampled_tips=tips)
             else:
@@ -476,14 +508,31 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
             from arm_validation import validate_translation_path
             validate_translation_path(plan['path'],model,start,action,request.get('extra_checks',True))
     mark('action_and_trajectory_checks_seconds')
-    if kind=='rest':sdk_validate_rest(solver,path)
-    else:sdk_validate(solver,path)
+    if action.get("solved_joint_version")==1:
+        if expected_planner!="axol_jetson": raise ValueError("Solved motion requires local trajectory acceptance")
+        # Each link moves at most radius * sum(|delta q|). At the nearest
+        # endpoint (half interval), two moving links can close twice that gap.
+        margins=solved_sweep_margins(model,path)
+        from preparation_kinematics import transforms,cross_arm_distances
+        for i in range(0,len(path),256):
+            section=path[i:i+256]
+            gap=cross_arm_distances(transforms(model,section),tips[i:i+len(section)])
+            required=.100+margins[i:i+len(section)]
+            invalid=np.flatnonzero(gap<required)
+            if len(invalid):
+                j=invalid[0]
+                raise ValueError(f"Cross-arm swept clearance at sample {i+j}: {gap[j]*1000:.2f} mm; requires {required[j]*1000:.2f} mm")
+        check_body(solver,path,sweep_margin=margins)
+    elif kind=='rest':check_rest(solver,path)
+    else:check_body(solver,path)
     mark('sdk_collision_seconds')
     if kind=='task_policy':
         from task_surface_retarget import progress_summary
         progress=progress_summary(model,action,plan)
         if progress is not None:plan['approach_progress']=progress
     mark('progress_seconds')
+    if kind in TABLE_PROFILES and action.get("raised_ready_policy") is None and action.get("table_ready_goal_height") is not None:
+        plan["table_ready_goal_height"] = action["table_ready_goal_height"]
     return plan
 
 
@@ -505,6 +554,9 @@ def accept_desktop_task(request_text, payload, simulate):
     model, solver, _, _ = collision_context(simulate)
     profile = model_bundle(simulate)["profile_id"]
     ready = time.perf_counter()
+    if request["action"].get("solved_joint_version")==1:
+        from jetson_cartesian import solved_task
+        return solved_task(model,solver,profile,request,plan)
     stages = {}
     accepted = accept_plan(model, solver, request, request_text, profile, plan, {}, stages=stages)
     accepted["_planner_timings"] = dict(
@@ -540,6 +592,7 @@ def plan_on_app(request,simulate=False):
             validate_reset_config(config)
             context['reset_profile']=reset_profile(config)
             context['rest_contact_threshold']=config.reset_torque_threshold
+    context['validator_revision'] = solved_validator_revision()
     request_text=json.dumps(request,separators=(',',':'),allow_nan=False)
     with socket.create_connection(('127.0.0.1',port),timeout=5.) as stream:
         stream.settimeout(300.)

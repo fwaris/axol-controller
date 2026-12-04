@@ -63,7 +63,8 @@ def authorize_stdin(stream, output, planning=None, livekit=None):
         command, configuration = line.split(" ", 1)
         limits = json.loads(configuration)
         ceilings = dict(elbow=.05, velocity=.05, acceleration=.05, tip=.01)
-        if (not livekit or not isinstance(limits, dict) or set(limits) != set(ceilings) | {"version"}
+        if (not livekit or not isinstance(limits, dict) or set(limits) - {"mink_task_ik"} != set(ceilings) | {"version"}
+                or type(limits.get("mink_task_ik", False)) is not bool
                 or type(limits["version"]) is not int or limits["version"] != 1
                 or any(type(limits[k]) not in (int,float) or not isfinite(limits[k])
                        or not 0 < limits[k] <= ceiling for k,ceiling in ceilings.items())):
@@ -73,6 +74,8 @@ def authorize_stdin(stream, output, planning=None, livekit=None):
         if command == "AXOL_JETSON_MOTION":
             planning["named_execution"] = True
         planning["jetson_limits"] = {k:limits[k] for k in ceilings}
+        if "mink_task_ik" in limits:
+            planning["jetson_limits"]["mink_task_ik"] = limits["mink_task_ik"]
         line = stream.readline(4096).strip()
     elif line.startswith("AXOL_APP_PLANNER "):
         data=json.loads(line[len("AXOL_APP_PLANNER "):])
@@ -333,6 +336,7 @@ def run_session(args):
         bridges = []
         interrupted = False
         signalled = set()
+        authority_directory = None
         def request_stop(process):
             if process is not None and process.pid not in signalled and process.poll() is None:
                 try:
@@ -360,6 +364,10 @@ def run_session(args):
                                AXOL_CONTROLLER_REMOTE_TIMEOUT_MS=str(getattr(args,'remote_timeout_ms',DEFAULT_TIMEOUT_MS)),
                                AXOL_TRACKING_TENTHS=str(args.tracking_tenths),
                                AXOL_CONTROLLER_ENDPOINT_JOINT_DEGREES=str(getattr(args,'endpoint_joint_degrees',DEFAULT_JOINT_DEGREES)))
+            if isinstance(getattr(args,'livekit',None),dict):
+                import tempfile
+                authority_directory = tempfile.TemporaryDirectory(prefix="axol-auth-")
+                environment["AXOL_AUTHORITY_SOCKET"] = str(Path(authority_directory.name) / "receiver")
             if isinstance(getattr(args,'livekit',None),dict) and 'quic_session' in args.livekit:
                 import select
                 root=Path(__file__).parent
@@ -459,6 +467,8 @@ def run_session(args):
                 try:bridge.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     os.killpg(bridge.pid,signal.SIGKILL);bridge.wait()
+            if authority_directory is not None:
+                authority_directory.cleanup()
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             restore_saved_service()

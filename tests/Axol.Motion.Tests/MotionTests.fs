@@ -987,6 +987,14 @@ type DefaultPoseTests() =
         let model =
             { sdk with
                 TableReadySplayed = Some wide
+                FullArmTableLevels =
+                    calibration.RootElement
+                        .GetProperty("table_ready_full_arm_levels")
+                        .GetProperty(sdk.Id)
+                        .EnumerateObject()
+                    |> Seq.map (fun field ->
+                        field.Name, (field.Value.EnumerateArray() |> Seq.map (MotionJson.numbers 14) |> Seq.toList))
+                    |> Map.ofSeq
                 TableReadySplayedLevels = levels }
 
         let request =
@@ -1022,15 +1030,15 @@ type DefaultPoseTests() =
         let path = Fixture.rows "path" result
         Assert.Equal<float list>(wide, path.Head)
         let target = List.last path
-        Assert.Contains(target, levels)
-        let frames = MotionModel.frames model target
-        let first = MotionModel.frames model wide
-        let _, minimum = SurfaceClearance.lowest model frames
-        Assert.InRange(minimum, 0.568, 0.585)
+        let calibrated = model.FullArmTableLevels[DefaultPose.profile TableReadySplayed]
+        Assert.Contains(target, calibrated)
 
-        for side in [ "left_gripper"; "right_gripper" ] do
-            let delta = FsIK.Geometry.subtract frames[side].Position first[side].Position
-            Assert.InRange(FsIK.Geometry.norm delta, 0., 0.011)
+        let floor q =
+            snd (SurfaceClearance.fullArmLowest model (MotionModel.frames model q))
+
+        Assert.True(floor wide < 0.575)
+        Assert.True(floor target >= 0.575)
+        Assert.Equal<float list>(calibrated |> List.find (fun q -> floor q >= 0.575), target)
 
         SurfaceClearance.checkPath
             { model with
@@ -2619,6 +2627,11 @@ module RaisedReadyTests =
                     calibration.RootElement.GetProperty("table_ready_splayed_by_model").GetProperty(sdk.Id)
                     |> MotionJson.numbers 14
                 )
+            FullArmTableLevels =
+                calibration.RootElement.GetProperty("table_ready_full_arm_levels").GetProperty(sdk.Id).EnumerateObject()
+                |> Seq.map (fun field ->
+                    field.Name, (field.Value.EnumerateArray() |> Seq.map (MotionJson.numbers 14) |> Seq.toList))
+                |> Map.ofSeq
             TableReadySplayedLevels =
                 calibration.RootElement
                     .GetProperty("table_ready_splayed_levels_by_model")
@@ -2950,7 +2963,7 @@ module TaskSurfaceRetargetTests =
 
 module TableOverrideReplayTests =
     [<Fact>]
-    let ``Captured low hand has a complete reduced-margin route to the unchanged high table pose`` () =
+    let ``Captured low hand has a complete reduced-margin route to the full-arm-clear table pose`` () =
         let model = RaisedReadyTests.calibrated ()
 
         let request =
@@ -2977,7 +2990,13 @@ module TableOverrideReplayTests =
             CancellationToken.None
 
         SurfaceClearance.checkPose model (List.last path)
-        Assert.InRange(result.GetProperty("duration").GetDouble(), 2., 60.)
+        Assert.InRange(result.GetProperty("duration").GetDouble(), 2., 75.)
+
+        Assert.True(
+            snd (SurfaceClearance.fullArmLowest model (MotionModel.frames model (List.last path)))
+            >= 0.595
+        )
+
         use document = JsonDocument.Parse request
 
         let expected =
@@ -3536,8 +3555,12 @@ type SplayedTaskEntryTests() =
 
         Assert.True(PoseSceneOverride.enabled poseAction)
         let high = DefaultPose.targetForAction model poseAction TableReadySplayed
-        Assert.Equal<float list>(model.TableReadySplayedLevels[3], high)
-        Assert.InRange(snd (SurfaceClearance.lowest model (MotionModel.frames model high)), 0.599, 0.601)
+        Assert.Contains(high, model.FullArmTableLevels[DefaultPose.profile TableReadySplayed])
+
+        Assert.True(
+            snd (SurfaceClearance.fullArmLowest model (MotionModel.frames model high))
+            >= 0.595
+        )
 
         use source =
             JsonDocument.Parse(
@@ -3613,3 +3636,142 @@ type SplayedTaskEntryTests() =
 
             Assert.ThrowsAny<Exception>(fun () -> DefaultPose.targetForAction model action TableReadySplayed |> ignore)
             |> ignore
+
+module WorkstationClearanceTests =
+    [<Fact>]
+    let reportedRightElbowBelowReserveRejectsMeasuredStart () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        let sdk = MotionModel.loadWithIk true Fixture.cache profile.RootElement
+
+        let model =
+            { sdk with
+                MinimumTipHeight = Some 0.570 }
+
+        let measured =
+            [ -0.5509054661
+              -0.8533661962
+              -0.7077639103
+              2.586739302
+              -0.1421165466
+              0.8522871733
+              -0.1204754114
+              0.542468667
+              0.8380267024
+              0.7073132992
+              -2.591341257
+              0.1408989429
+              -0.8572463393
+              0.1113200188 ]
+
+        let native = measured[..6] @ [ 0.5 ] @ measured[7..] @ [ 0.5 ]
+
+        let anchor =
+            CartesianActions.measured model native
+            |> Result.defaultWith failwith
+            |> CartesianActions.encode
+
+        let hand = [ 0.; 0.; 0.; 1.; 0.; 0.; 0.; 1.; 0.; 0.5 ]
+
+        let binding =
+            Fixture.element
+                {| geometry_id = model.Id
+                   anchor = anchor
+                   actions = List.replicate 32 (hand @ hand) |}
+
+        let rows, _, error =
+            CartesianPlanner.solveJointPrefix model native binding CancellationToken.None
+
+        Assert.Empty rows
+        Assert.Contains("Measured task start", Option.get error)
+        Assert.Contains("right_e1", Option.get error)
+
+    [<Fact>]
+    let retargetRecordedSequentialElbowApproach () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        use capture =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sequential-elbow-target.json")))
+
+        let model =
+            { MotionModel.loadWithIk true Fixture.cache profile.RootElement with
+                MinimumTipHeight = Some 0.570 }
+
+        let state = MotionJson.numbers 16 (capture.RootElement.GetProperty "state")
+        let first = MotionJson.numbers 20 (capture.RootElement.GetProperty "first")
+
+        let anchor =
+            CartesianActions.measured model state
+            |> Result.defaultWith failwith
+            |> CartesianActions.encode
+
+        let binding =
+            Fixture.element
+                {| geometry_id = model.Id
+                   anchor = anchor
+                   actions = List.replicate 32 first |}
+
+        let rows, _, error, fraction =
+            CartesianPlanner.solveJointChunk true model state binding CancellationToken.None
+
+        Assert.True(error.IsNone)
+        Assert.Equal(Some 0.125, fraction)
+        let row = Assert.Single rows
+        Assert.Equal(state[7], row[7])
+        Assert.Equal(state[15], row[15])
+        let arms (r: float list) = r[..6] @ r[8..14]
+
+        SurfaceClearance.checkFullArmPath
+            { model with
+                MinimumTipHeight = Some 0.575 }
+            [ arms state; arms row ]
+            CancellationToken.None
+
+        let measured s =
+            CartesianActions.measured model s |> Result.defaultWith failwith
+
+        let target =
+            CartesianActions.decode first
+            |> Result.defaultWith failwith
+            |> CartesianActions.absolute (measured state)
+
+        let rec follow remaining current =
+            Assert.True(remaining > 0, "Partial approaches stalled before reaching the recorded target")
+            let pose = measured current
+            let relative = CartesianActions.relative pose target |> CartesianActions.encode
+
+            let next =
+                Fixture.element
+                    {| geometry_id = model.Id
+                       anchor = CartesianActions.encode pose
+                       actions = List.replicate 32 relative |}
+
+            let rows, _, error, partial =
+                CartesianPlanner.solveJointChunk true model current next CancellationToken.None
+
+            Assert.True(not rows.IsEmpty, string error)
+            let endpoint = rows.Head
+
+            SurfaceClearance.checkFullArmPath
+                { model with
+                    MinimumTipHeight = Some 0.575 }
+                [ arms current; arms endpoint ]
+                CancellationToken.None
+
+            if partial.IsSome then
+                Assert.Equal(current[7], endpoint[7])
+                Assert.Equal(current[15], endpoint[15])
+                follow (remaining - 1) endpoint
+            else
+                Assert.Equal(target.Left.Jaw, endpoint[7])
+                Assert.Equal(target.Right.Jaw, endpoint[15])
+                let actual = measured endpoint
+
+                for hand, goal in [ actual.Left, target.Left; actual.Right, target.Right ] do
+                    let dp = FsIK.Geometry.subtract hand.Pose.Position goal.Pose.Position
+                    Assert.InRange(sqrt (dp.X * dp.X + dp.Y * dp.Y), 0., 0.001)
+                    Assert.InRange(dp.Z, -0.001, TaskSurfaceRetarget.maximumLift)
+
+        follow 32 row

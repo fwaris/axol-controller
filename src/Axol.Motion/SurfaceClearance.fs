@@ -56,6 +56,32 @@ module SurfaceClearance =
     let lowest (model: MotionModel) frames =
         minByHeight (lowestGripper model frames) (lowestElbow model frames)
 
+    /// Same moving link boxes and full-jaw hulls used by Jetson arm_surface_lows.
+    let armLowest model frames side =
+        let frameLow link points =
+            let frame = Map.find link frames
+
+            points
+            |> List.map (fun point -> (Geometry.add frame.Position (Geometry.rotate frame.Orientation point)).Z)
+            |> List.min
+
+        let gripper = side + "_gripper"
+        let hulls = model.Surfaces |> List.filter (fun part -> part.Link = gripper)
+
+        if hulls.Length <> 3 || hulls |> List.exists (fun hull -> hull.Vertices.IsEmpty) then
+            invalidOp "Full gripper surface geometry unavailable"
+
+        [ yield! hulls |> List.map (fun hull -> hull.Name, frameLow gripper hull.Vertices)
+          yield side + "_elbow", elbowHeight model frames side
+          for suffix in [ "s2"; "s3"; "e1"; "w0"; "w1"; "w2" ] do
+              let link = side + "_" + suffix
+              let box = model.Envelope |> List.find (fun part -> part.Link = link)
+              yield link, frameLow link box.Corners ]
+        |> List.minBy snd
+
+    let fullArmLowest model frames =
+        minByHeight (armLowest model frames "left") (armLowest model frames "right")
+
     let describe (failure: SurfaceViolation) =
         $"Scene height clearance: {failure.Part} reaches {failure.Height:F4} m; requires {failure.Minimum:F4} m including 10 mm clearance. Hold retained; supervised recovery required if already below the floor."
 
@@ -134,6 +160,9 @@ module SurfaceClearance =
                         q, current)
                     (first, height first)
                 |> ignore
+
+    let checkFullArmPath model rows token =
+        checkPathWith fullArmLowest model rows token
 
     let checkPath model rows token = checkPathWith lowest model rows token
 

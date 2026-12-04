@@ -59,6 +59,24 @@ class VisualizationTests(unittest.IsolatedAsyncioTestCase):
         end[0] += .02
         return np.linspace(start, end, 33)[1:].tolist()
 
+    async def test_solved_preview_has_no_actuation_or_plan_identity(self):
+        await self.controller.planner_warmup
+        from tip_height import VERSION, MARGIN, GEOMETRY_ID
+        obs=await self.observe(minimum_tip_height=-.5,tip_height_version=VERSION,gripper_surface_margin=MARGIN,
+                               gripper_surface_geometry=GEOMETRY_ID,solved_joint_version=1,solved_joint_limits=dict(velocity=.05,acceleration=.1,tip=.02,elbow=.025))
+        before=self.backend.q.copy()
+        chunk=dict(solved_joint_version=1,joint_order=self.backend.model.names[:7]+["left_gripper"]+self.backend.model.names[7:]+["right_gripper"],source_count=32,solved_count=29,rows=self.actions(obs)[:29],
+                   run_id=self.request,observation_id=obs["id"],model_id=obs["model_id"],profile_id=obs["profile_id"],parent_plan_id=None)
+        reply=await self.send("task_visualize_predict",observation_id=obs["id"],solved_chunk=chunk)
+        self.assertTrue(reply["ok"],reply)
+        await self.controller.tasks.visualization_job
+        result=self.controller.policy_delivery
+        self.assertEqual("task_visualization_ready",result["kind"],result)
+        self.assertEqual(33,len(result["preview"]["links"]))
+        self.assertNotIn("path16",result["preview"])
+        self.assertIsNone(self.controller.state.plan)
+        np.testing.assert_array_equal(before,self.backend.q)
+
     async def test_visualization_uses_readonly_arms_without_table_or_motion_authority(self):
         before = self.backend.q.copy()
         observation = await self.observe()

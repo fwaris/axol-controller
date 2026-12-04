@@ -5,7 +5,7 @@ _sdk_checker = None
 _sdk_solver = None
 _rest_checker = None
 
-def sdk_validate(solver, path, deadline=None):
+def sdk_validate(solver, path, deadline=None, *, sweep_margin=None):
     global _sdk_checker, _sdk_solver
     if solver is None:
         return
@@ -30,7 +30,8 @@ def sdk_validate(solver, path, deadline=None):
         distances = np.asarray(check(jnp.asarray(rows)))[:count]
         if not np.isfinite(distances).all():
             raise ClearanceError("SDK collision data", f"Non-finite distance near sample {offset}")
-        invalid = np.argwhere(distances < floors - .001)
+        margin=0. if sweep_margin is None else sweep_margin[offset:offset+count,None]
+        invalid = np.argwhere(distances < floors - .001 + margin)
         if len(invalid):
             frame, pair = map(int, invalid[0])
             collision = solver.robot_coll
@@ -43,7 +44,7 @@ def sdk_validate(solver, path, deadline=None):
             raise ClearanceError(
                 "SDK body clearance",
                 f"{a}/{b} at sample {offset+frame}: {distances[frame,pair]*1000:.3f} mm; "
-                f"requires {(floors[pair]-.001)*1000:.3f} mm")
+                f"requires {((floors[pair]-.001)+(0. if sweep_margin is None else sweep_margin[offset+frame]))*1000:.3f} mm")
 
 
 def sdk_validate_rest(solver,path):

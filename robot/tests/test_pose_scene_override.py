@@ -19,7 +19,7 @@ class PoseSceneOverrideTests(unittest.TestCase):
             self.assertIsNone(effective['workspace'])
             self.assertFalse(effective['pose_depth_observation'])
             self.assertEqual('model_led',effective['table_mode'])
-            if destination == 'table_ready_splayed':self.assertEqual(.58,effective['table_ready_goal_height'])
+            if destination in ('table_ready','table_ready_splayed'):self.assertEqual(.58,effective['table_ready_goal_height'])
             else:self.assertNotIn('table_ready_goal_height',effective)
             self.assertEqual('identity',effective['operator_token'])
             self.assertEqual(.58,message['minimum_tip_height'])
@@ -34,7 +34,7 @@ class PoseSceneOverrideTests(unittest.TestCase):
         validate_plan(action,plan,dict(default_contact_threshold=6.))
         for modified in [dict(plan,pose_scene_override_policy=None),dict(plan,preparation_preview={}),dict(plan,rest_contact_threshold=None),None]:
             with self.assertRaises(ValueError):validate_plan(action,modified,dict(default_contact_threshold=6.))
-        for modified in [dict(action,kind='task_policy'),dict(action,operator_direct=False),dict(action,minimum_tip_height=.58),dict(action,pose_depth_grid={}),dict(action,table_ready_goal_height=.58)]:
+        for modified in [dict(action,kind='task_policy'),dict(action,operator_direct=False),dict(action,minimum_tip_height=.58),dict(action,pose_depth_grid={}),dict(action,kind='preparation_default_vr',table_ready_goal_height=.58)]:
             with self.assertRaises(ValueError):validate_action(modified)
         with self.assertRaises(ValueError):validate_plan({},plan,dict(default_contact_threshold=6.))
 
@@ -54,6 +54,27 @@ class PoseSceneOverrideTests(unittest.TestCase):
             self.assertNotIn('path16',result)
             self.assertIsNone(result.get('minimum_tip_height'))
 
+
+    def test_workstation_table_goal_clears_reported_right_e1_at_task_start(self):
+        import tempfile
+        from test_raised_ready import sdk_fixture, plan_sdk
+        from preparation_geometry import DEFAULT_POSE_POLICY
+        from tip_height import arm_surface_lows
+        measured = [-.5509054661,-.8533661962,-.7077639103,2.586739302,-.1421165466,.8522871733,-.1204754114,
+                    .542468667,.8380267024,.7073132992,-2.591341257,.1408989429,-.8572463393,.1113200188]
+        with tempfile.TemporaryDirectory() as folder:
+            model, bundle = sdk_fixture(folder)
+            def lowest(q):
+                return min(arm_surface_lows(model, model.transforms(np.asarray(q))), key=lambda item: item[1])
+            self.assertAlmostEqual(.577077, lowest(measured)[1], places=5)
+            for profile in ("preparation_default_table", "preparation_default_table_splayed"):
+                action = dict(kind=profile, model_id=model.id, operator_direct=True,
+                              table_ready_goal_height=.570, pose_scene_override_policy=POLICY,
+                              default_pose_policy=DEFAULT_POSE_POLICY,
+                              preparation_binding=dict(default_pose_policy=DEFAULT_POSE_POLICY,location="unmodeled_scene"))
+                plan = plan_sdk(model,bundle,dict(start=measured,action=action))
+                self.assertEqual(.570, plan["table_ready_goal_height"])
+                self.assertGreaterEqual(lowest(plan["target"])[1], .595)
 
     def test_high_splayed_start_and_successive_predictions_pass_independent_validation(self):
         import json, tempfile

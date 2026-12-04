@@ -971,7 +971,7 @@ module PreparationPlanner =
 
             if (MotionJson.optional "table_ready_goal_height" action).IsSome then
                 let _, lowest =
-                    SurfaceClearance.lowest model (MotionModel.frames model (List.last trajectory.Positions))
+                    SurfaceClearance.fullArmLowest model (MotionModel.frames model (List.last trajectory.Positions))
 
                 preview["table_ready_surface"] <- MotionResult.value lowest
 

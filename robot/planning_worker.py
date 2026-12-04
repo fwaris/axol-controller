@@ -8,6 +8,10 @@ from planner_wire import encode_response
 from app_motion_bridge import plan_on_app, accept_desktop_task, MAX_TASK_UPLOAD
 
 def plan(request, simulate=False):
+    action=request["action"]
+    if action.get("kind")=="task_visualization" and action.get("solved_joint_version")==1 and "AXOL_JETSON_PREVIEW" not in os.environ:
+        from jetson_cartesian import solved_preview
+        return solved_preview(action,simulate)
     if "AXOL_JETSON_PREVIEW" in os.environ:
         if request["action"].get("kind") == "task_policy" and request["action"].get("cartesian") and os.environ.get("AXOL_JETSON_NAMED_EXECUTION") == "1":
             from jetson_cartesian import cartesian_task

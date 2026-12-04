@@ -22,6 +22,11 @@ module TableReadyLiftTests =
 
         { sdk with
             TableReadySplayed = Some(values "table_ready_splayed_by_model" |> MotionJson.numbers 14)
+            FullArmTableLevels =
+                calibration.RootElement.GetProperty("table_ready_full_arm_levels").GetProperty(sdk.Id).EnumerateObject()
+                |> Seq.map (fun field ->
+                    field.Name, (field.Value.EnumerateArray() |> Seq.map (MotionJson.numbers 14) |> Seq.toList))
+                |> Map.ofSeq
             TableReadySplayedLevels =
                 values "table_ready_splayed_levels_by_model"
                 |> fun rows -> rows.EnumerateArray() |> Seq.map (MotionJson.numbers 14) |> Seq.toList }

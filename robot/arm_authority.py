@@ -78,6 +78,41 @@ class RemoteAuthority:
         if not self.required:return self.clock()-last_authority>=self.timeout_seconds
         return self.lease is None or self.clock()>=self.lease.deadline
 
+    def control_renewal(self, message, generation, epoch):
+        renewal = message["lease_renewal"]
+        if (message.get("kind") not in ("status", "task_predict", "task_observe")
+                or message.get("generation") != generation or type(message.get("epoch")) is not int
+                or message["epoch"] != epoch or renewal.get("can_move") is not True
+                or not self.required or not self.connected or self.lease is None):
+            return "inactive"
+        try:
+            self.deadline(renewal)
+            return self.renew(renewal)
+        except (ValueError, TypeError):
+            return "invalid"
+
+    def tracking(self, measured, target, limit_deg, jaws=None):
+        if len(measured) != 14 or len(target) != 14:
+            raise ValueError("Expected 14 joints for tracking")
+        errors = [abs(a-b) for a,b in zip(measured, target)]
+        if not all(map(math.isfinite, errors)):
+            raise ValueError("Invalid joint tracking sample")
+        joint = max(range(14), key=errors.__getitem__)
+        jaw_error = jaws is not None and any(abs(a-b) > .03 for a,b in zip(*jaws))
+        return (joint if errors[joint] > math.radians(limit_deg) else None), jaw_error
+
+    def motion_tick(self, gap, feedback_age, elapsed, native_reset, last_authority):
+        expired = self.expired(last_authority)
+        reason = ("Native SDK reset exceeded its 30-second playback limit" if native_reset and elapsed >= 30 else
+                  f"Control-loop gap {gap*1000:.1f} ms exceeds 50 ms" if gap > .05 else
+                  self.failure_reason() if expired else
+                  f"Arm telemetry age {feedback_age*1000:.1f} ms exceeds 100 ms" if feedback_age > .100 else None)
+        diagnostics = None
+        if expired:
+            diagnostics = dict(self.last_received, channel_connected=self.connected,
+                               last_renewal_age_ms=(self.clock()-last_authority)*1000)
+        return reason, diagnostics
+
     def renew(self,message):
         """Ignore old identities; an expired lease can only be replaced by Start."""
         identifier,epoch=self.identity(message)

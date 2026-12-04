@@ -180,6 +180,15 @@ module BackendSettingsWindow =
         fields.Children.Add jetsonLimits
         let jetsonNumber = numberAt jetsonLimits
 
+        let mink =
+            CheckBox(
+                Content = "Use Mink IK for Cosmos tasks (reconnect to apply)",
+                IsEnabled = offline,
+                IsChecked = Nullable settings.UseMinkTaskIk
+            )
+
+        jetsonLimits.Children.Add mink
+
         let poseVelocity =
             jetsonNumber "Jetson pose joint speed (rad/s)" settings.PoseVelocity
 
@@ -220,6 +229,7 @@ module BackendSettingsWindow =
             BackendSettings.save
                 { readTransportSettings () with
                     JetsonMotion = backend.SelectedIndex > 0
+                    UseMinkTaskIk = mink.IsChecked.GetValueOrDefault()
                     PoseVelocity =
                         if jetsonLimits.IsEnabled then
                             poseVelocity ()
