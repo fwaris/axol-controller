@@ -294,6 +294,7 @@ type Model =
       HandChecks: FsIKChecks
       ArmProposal: ArmProposal
       ArmHistory: (string * string) list
+      LatestCpuPlanning: CpuPlanningTiming option
       ArmJournal: string list
       Navigation: NavigationModel
       TorqueReleaseConfirmed: bool
@@ -307,6 +308,13 @@ type Model =
       Error: string option }
 
     member this.Simulation = this.Mode.IsSimulation
+
+module PolicyBackendSelection =
+    let canChange (model: Model) =
+        model.Workspace.Run.IsNone
+        && (match model.Policy.Stage with
+            | PolicyExecuting _ -> false
+            | _ -> true)
 
 module OperatorPolicy =
     let armsReady (model: Model) =
@@ -379,6 +387,7 @@ type Msg =
     | SaveArmSettings
     | ArmTextChanged of string
     | CopyCosmosChat
+    | CpuPlanningMeasured of CpuPlanningTiming
     | CopyArmDiagnostics
     | ClearCosmosChat
     | JointStepDegreesChanged of string
@@ -498,7 +507,6 @@ module PolicyState =
         let update () =
             match message with
             | PolicyTaskChanged value -> configure (fun p -> { p with Task = value }) model
-            | PolicyEndpointChanged value -> configure (fun p -> { p with Endpoint = value }) model
             | PolicyTableHeightChanged value -> configure (fun p -> { p with TableHeight = value }) model
             | PolicyTableFootprintChanged value -> configure (fun p -> { p with TableFootprint = value }) model
             | PolicyRepeatChanged value ->
@@ -698,7 +706,6 @@ module PolicyState =
         | PolicyInitialize
         | PolicyObserve
         | PolicyTaskChanged _
-        | PolicyEndpointChanged _
         | PolicyTableHeightChanged _
         | PolicyTableFootprintChanged _
         | PolicyRepeatChanged _
@@ -765,6 +772,7 @@ module ControllerState =
           HandChecks = FullChecks
           ArmProposal = NoArmProposal
           ArmHistory = []
+          LatestCpuPlanning = None
           ArmJournal = []
           Navigation = Navigation.empty
           TorqueReleaseConfirmed = false
@@ -894,6 +902,20 @@ module ControllerState =
               sprintf "Current proposal:\n%A" model.ArmProposal
               "Retained arm status / Stop events (oldest first):\n"
               + String.concat "\n" model.ArmJournal
+              match model.LatestCpuPlanning with
+              | None -> ()
+              | Some t ->
+                  let mode = if t.Preview then "preview" else "task"
+                  let result = if t.Accepted then "passed" else "failed"
+
+                  sprintf
+                      "Latest workstation CPU %s preflight %s (observation %O)\nPlanning %.1f ms, including IK and retargeting %.1f ms and preflight %.1f ms"
+                      mode
+                      result
+                      t.ObservationId
+                      t.PlanningMs
+                      t.IkAndRetargetMs
+                      t.PreflightMs
               "Task timing / authority diagnostics:\n"
               + String.concat "\n" model.Workspace.TaskDiagnostics
               "Recent chat / planning feedback:\n" + transcript ]
@@ -965,6 +987,9 @@ module ControllerState =
                 set (Navigation.stop (runtime.Error |> Option.defaultValue "Base connection lost") nav) [ StopWheels ]
             | _ -> model, []
         | _ -> model, []
+
+    let private saveGuardSettings (model: Model) settings =
+        { model with Settings = settings }, [ SavePreferences(settings, model.Secrets) ]
 
     let rec updateCore message (model: Model) : Model * ControllerEffect list =
         match message with
@@ -1418,51 +1443,35 @@ module ControllerState =
         | SelectHandPlanner _ -> model, []
         | SelectFsIKChecks value when canSelectHandPlanner model -> { model with HandChecks = value }, []
         | SelectFsIKChecks _ -> model, []
-        | RemoteTimeoutChanged value when model.Session.Stage = Offline ->
+        | RemoteTimeoutChanged value when model.Workspace.Run.IsNone ->
             match RemoteLinkTimeout.create value with
             | Error reason -> { model with Error = Some reason }, []
             | Ok _ ->
-                let next, effects =
-                    updateCore
-                        (SettingsChanged
-                            { model.Settings with
-                                RemoteTimeoutMilliseconds = value })
-                        model
-
-                next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
+                saveGuardSettings
+                    model
+                    { model.Settings with
+                        RemoteTimeoutMilliseconds = value }
         | TableReadyElbowSpeedChanged value when
-            model.Session.Stage = Offline
+            model.Workspace.Run.IsNone
             && List.contains value Axol.Motion.TableReadyElbowSpeed.choices
             ->
-            let next, effects =
-                updateCore
-                    (SettingsChanged
-                        { model.Settings with
-                            TableReadyElbowRadPerSec = value })
-                    model
-
-            next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
-        | LiveTrackingChanged value when model.Session.Stage = Offline && value >= 10 && value <= 30 ->
-            let next, effects =
-                updateCore
-                    (SettingsChanged
-                        { model.Settings with
-                            LiveTrackingTenths = value })
-                    model
-
-            next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
-        | EndpointJointToleranceChanged value when model.Session.Stage = Offline ->
+            saveGuardSettings
+                model
+                { model.Settings with
+                    TableReadyElbowRadPerSec = value }
+        | LiveTrackingChanged value when model.Workspace.Run.IsNone && value >= 10 && value <= 30 ->
+            saveGuardSettings
+                model
+                { model.Settings with
+                    LiveTrackingTenths = value }
+        | EndpointJointToleranceChanged value when model.Workspace.Run.IsNone ->
             match EndpointJointTolerance.create value with
             | Error reason -> { model with Error = Some reason }, []
             | Ok _ ->
-                let next, effects =
-                    updateCore
-                        (SettingsChanged
-                            { model.Settings with
-                                EndpointJointToleranceDegrees = value })
-                        model
-
-                next, effects @ [ SavePreferences(next.Settings, next.Secrets) ]
+                saveGuardSettings
+                    model
+                    { model.Settings with
+                        EndpointJointToleranceDegrees = value }
         | HostChanged value -> updateCore (SettingsChanged { model.Settings with Host = value }) model
         | UsernameChanged value -> updateCore (SettingsChanged { model.Settings with Username = value }) model
         | UseSshPasswordForSudoChanged value ->
@@ -1478,6 +1487,10 @@ module ControllerState =
                         RememberPassword = value })
                 model
         | CopyErrorText text when not (String.IsNullOrWhiteSpace text) -> model, [ CopyTextToClipboard text ]
+        | CpuPlanningMeasured timing ->
+            { model with
+                LatestCpuPlanning = Some timing },
+            []
         | CopyArmDiagnostics -> model, [ CopyTextToClipboard(armDiagnostics model) ]
         | ClipboardFinished(Ok()) -> model, []
         | ClipboardFinished(Error error) ->
@@ -2506,12 +2519,12 @@ module ControllerEffects =
                                     return Ok()
                                 | StartArmConnection ->
                                     if connection.Snapshot.Stage = Ready then
-                                        connection.ArmAccess
-                                        |> Option.iter (fun access ->
+                                        connection.ArmAccessAndTimeout
+                                        |> Option.iter (fun (access, timeout) ->
                                             arms.Connect(
                                                 access,
                                                 connection.Simulation,
-                                                remoteTimeoutMilliseconds = model.Settings.RemoteTimeoutMilliseconds
+                                                remoteTimeoutMilliseconds = RemoteLinkTimeout.milliseconds timeout
                                             ))
 
                                     return Ok()

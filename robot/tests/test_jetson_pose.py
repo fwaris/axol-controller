@@ -38,7 +38,7 @@ class JetsonPoseTests(unittest.TestCase):
 
     def test_unsupported_goal_cannot_fall_back_to_workstation(self):
         with patch.dict(os.environ, AXOL_JETSON_PREVIEW=json.dumps(self.limits)), patch("planning_worker.plan_on_app") as remote:
-            with self.assertRaisesRegex(ValueError, "named pose"):
+            with self.assertRaisesRegex(ValueError, "workstation-cleared"):
                 plan(dict(action=dict(kind="task_policy")), True)
             remote.assert_not_called()
 

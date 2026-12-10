@@ -42,10 +42,28 @@ type PolicyStage =
     | PolicyExecuting of planId: Guid
     | PolicyFailed of string
 
+type PolicyBackend = { Name: string; Url: string }
+
+type PolicyBackendDraft =
+    { Original: string option
+      Entry: PolicyBackend }
+
+type PolicyBackendAction =
+    | SelectBackend of string
+    | BeginBackendEdit of existing: bool
+    | ChangeBackendName of string
+    | ChangeBackendUrl of string
+    | SaveBackend
+    | RemoveBackend
+    | CancelBackendEdit
+
 type PolicyTrial =
     { Stage: PolicyStage
       Task: string
       Endpoint: string
+      Backends: PolicyBackend list
+      BackendDraft: PolicyBackendDraft option
+      BackendError: string option
       TableHeight: string
       TableFootprint: string
       Repeat: bool
@@ -55,6 +73,9 @@ type PolicyTrial =
 module PolicyEndpoint =
     [<Literal>]
     let defaultUrl = "http://127.0.0.1:8009"
+
+    [<Literal>]
+    let blazeUrl = "http://127.0.0.1:18111"
 
     [<Literal>]
     let servedModel = "axol-local-v1-iter_000001000"
@@ -82,6 +103,40 @@ module PolicyEndpoint =
         | _ when String.IsNullOrWhiteSpace value -> defaultUrl
         | _ -> value
 
+    let defaults =
+        [ { Name = "vLLM"; Url = defaultUrl }; { Name = "Blaze"; Url = blazeUrl } ]
+
+    let normalize (url: string) =
+        let _, parsed = Uri.TryCreate(url, UriKind.Absolute)
+
+        match Option.ofObj parsed with
+        | Some uri when
+            uri.IsLoopback
+            && uri.Scheme = "http"
+            && uri.UserInfo = ""
+            && uri.AbsolutePath = "/"
+            && uri.Query = ""
+            && uri.Fragment = ""
+            ->
+            Ok(uri.AbsoluteUri.TrimEnd('/'))
+        | _ -> Error "Enter a loopback HTTP base URL, such as http://127.0.0.1:8009."
+
+    let validate entries original entry =
+        let others = entries |> List.filter (fun item -> Some item.Url <> original)
+        let name = entry.Name.Trim()
+
+        match normalize (entry.Url.Trim()) with
+        | Error why -> Error why
+        | Ok _ when name = "" -> Error "Enter a backend name."
+        | Ok url when
+            others
+            |> List.exists (fun item ->
+                String.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase)
+                || item.Url = url)
+            ->
+            Error "A backend already uses that name or URL."
+        | Ok url -> Ok { Name = name; Url = url }
+
 module PolicyTrial =
     /// Operator-selected starting estimate: 30 inches above the modeled floor.
     [<Literal>]
@@ -97,6 +152,9 @@ module PolicyTrial =
         { Stage = PolicyDisconnected
           Task =
             "Use the left gripper to pick up the single empty paper cup, lift it 2 cm, and place it upright on the marked target 10 cm away. Keep the right arm parked."
+          Backends = PolicyEndpoint.defaults
+          BackendDraft = None
+          BackendError = None
           Endpoint = PolicyEndpoint.defaultUrl
           TableHeight = defaultTableHeight
           TableFootprint = ""

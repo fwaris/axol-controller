@@ -9,15 +9,17 @@ from app_motion_bridge import plan_on_app, accept_desktop_task, MAX_TASK_UPLOAD
 
 def plan(request, simulate=False):
     action=request["action"]
-    if action.get("kind")=="task_visualization" and action.get("solved_joint_version")==1 and "AXOL_JETSON_PREVIEW" not in os.environ:
+    if action.get("kind")=="task_visualization" and action.get("solved_joint_version")==1:
         from jetson_cartesian import solved_preview
         return solved_preview(action,simulate)
     if "AXOL_JETSON_PREVIEW" in os.environ:
-        if request["action"].get("kind") == "task_policy" and request["action"].get("cartesian") and os.environ.get("AXOL_JETSON_NAMED_EXECUTION") == "1":
-            from jetson_cartesian import cartesian_task
-            return cartesian_task(request, simulate, json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
+        if action.get("kind") == "task_policy":
+            raise ValueError("Jetson tasks require a workstation-cleared joint upload")
         from jetson_pose import named_pose
-        return named_pose(request, simulate, json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
+        limits = json.loads(os.environ["AXOL_JETSON_PREVIEW"])
+        if "elbow_speed" in request:
+            limits["elbow"] = request["elbow_speed"]
+        return named_pose(request, simulate, limits)
     return plan_on_app(request, simulate)
 
 def main():
@@ -54,7 +56,10 @@ def main():
                         accepted = plan(request, simulate)
                     else:
                         if "AXOL_JETSON_PREVIEW" in os.environ:
-                            raise ValueError("Workstation plan upload is disabled in Jetson preview mode")
+                            action = json.loads(request["desktop_request"])["action"]
+                            if (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") != "1"
+                                    or action.get("kind") != "task_policy" or action.get("solved_joint_version") != 1):
+                                raise ValueError("Jetson uploads require an enabled workstation-cleared task")
                         if type(size) is not int or not 0 < size <= MAX_TASK_UPLOAD:
                             raise ValueError("Invalid desktop task upload length")
                         payload = source.read(size)
@@ -62,6 +67,11 @@ def main():
                             raise ValueError("Incomplete desktop task upload")
                         accepted = accept_desktop_task(request["desktop_request"], payload, simulate)
                     timings = accepted.pop('_planner_timings', {})
+                    for source, target in (("jetson_plan_seconds", "jetson_planning_ms"),
+                                           ("robot_plan_seconds", "jetson_planning_ms"),
+                                           ("robot_validation_seconds", "jetson_validation_ms")):
+                        if timings.get(source) is not None:
+                            timings[target] = timings[source] * 1000
                     response = dict(ok=True, request_id=request_id, plan=accepted, timings=timings)
                 response["worker_seconds"] = time.perf_counter() - began
             except Exception as error:

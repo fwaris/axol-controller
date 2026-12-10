@@ -223,9 +223,35 @@ module DesktopDiagnostics =
         let numbers =
             [ "at"
               "seconds"
+              "exposure_at"
+              "latest_handoff_at"
+              "baseline_lead_s"
+              "shadow_lead_s"
+              "shadow_request_at"
+              "actual_request_at"
+              "rtc_rows"
+              "received_at"
+              "accepted_at"
+              "exposure_to_accept_s"
+              "handoff_at"
+              "handoff_margin_s"
+              "validation_s"
+              "inference_s"
+              "exposure_to_handoff_s"
+              "handoff_lateness_s"
+              "solved_rows"
+              "predicted_rows"
+              "accepted_rows"
+              "first_source_index"
+              "executed_rows"
               "worker_seconds"
               "wire_decode_seconds"
               "inference_seconds"
+              "jetson_planning_ms"
+              "jetson_validation_ms"
+              "worker_ms"
+              "wire_decode_ms"
+              "observation_to_accept_ms"
               "jetson_plan_seconds"
               "observation_to_accept_s"
               "observation_age_ms"
@@ -321,6 +347,7 @@ module DesktopDiagnostics =
     /// does not write the same robot trace repeatedly.
     let robotPolicy (log: DesktopLog) =
         let mutable last = Guid.Empty, Double.NegativeInfinity
+        let mutable lastIndex = 0L
 
         fun (status: ArmTelemetry) (raw: string) ->
             if log.Enabled LogError && raw.Length <= 64 * 1024 then
@@ -361,6 +388,7 @@ module DesktopDiagnostics =
 
                         if fst last <> status.Generation then
                             last <- status.Generation, Double.NegativeInfinity
+                            lastIndex <- 0L
 
                         match get "diagnostics" root with
                         | Some trace when trace.ValueKind = JsonValueKind.Array && trace.GetArrayLength() <= 32 ->
@@ -370,9 +398,17 @@ module DesktopDiagnostics =
                                     | Some at, Some kind when
                                         at.ValueKind = JsonValueKind.Number
                                         && Double.IsFinite(at.GetDouble())
-                                        && at.GetDouble() > snd last
+                                        && (match get "trace_index" item with
+                                            | Some index when index.ValueKind = JsonValueKind.Number ->
+                                                index.GetInt64() > lastIndex
+                                            | _ -> at.GetDouble() > snd last)
                                         ->
                                         last <- status.Generation, at.GetDouble()
+
+                                        match get "trace_index" item with
+                                        | Some index when index.ValueKind = JsonValueKind.Number ->
+                                            lastIndex <- index.GetInt64()
+                                        | _ -> ()
 
                                         let severity =
                                             match kind with
@@ -389,6 +425,9 @@ module DesktopDiagnostics =
                                             | "desktop_exchange" -> LogInformation
                                             | "handoff"
                                             | "validated"
+                                            | "successor_capture"
+                                            | "successor_accept"
+                                            | "source_progress"
                                             | "buffer_underrun" -> LogInformation
                                             | _ -> LogDebug
 

@@ -11,6 +11,10 @@ open Axol.LiveKit
 module QuicSession =
     let prepareAt (root: string) planningPort =
         let camera = QuicCamera.load root |> QuicCamera.channelJson
+        let profilePath = Path.Combine(root, "peer.json")
+        let reservation, source = QuicClientBind.reserve profilePath
+        let bootstrap = System.Text.Json.Nodes.JsonNode.Parse(camera) |> nonNull
+        bootstrap["controllerPort"] <- System.Text.Json.Nodes.JsonValue.Create(source.Port)
         let id = Guid.NewGuid()
         let nonce = Encoding.ASCII.GetBytes("AXOL-QUIC-2 " + id.ToString("N"))
         // Bound reliable bulk ahead of live authority on the shared native input pipe.
@@ -189,15 +193,18 @@ module QuicSession =
 
                 let mutable connected = None
 
+                reservation.Dispose()
+
                 while connected.IsNone do
                     try
                         let! current =
-                            PinnedPeer.StartAsync(
-                                Path.Combine(root, "axol_peer.exe"),
-                                Path.Combine(root, "peer.json"),
-                                token,
-                                cameraChannel = camera
-                            )
+                            QuicClientBind.withProfile profilePath source (fun profile ->
+                                PinnedPeer.StartAsync(
+                                    Path.Combine(root, "axol_peer.exe"),
+                                    profile,
+                                    token,
+                                    cameraChannel = camera
+                                ))
 
                         connected <- Some current
                     with :? EndOfStreamException when deadline.Elapsed < TimeSpan.FromSeconds 18. ->
@@ -227,11 +234,12 @@ module QuicSession =
             }
 
         let stop () =
+            reservation.Dispose()
             lifetime.Cancel()
             peer |> Option.iter (fun native -> (native :> IDisposable).Dispose())
             peer <- None
 
-        SessionBootstrap(session, id.ToString("N") + " " + camera), start, stop
+        SessionBootstrap(session, id.ToString("N") + " " + bootstrap.ToJsonString()), start, stop
 
 
     let prepare planningPort =

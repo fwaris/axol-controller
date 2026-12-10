@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from task_trajectory import sample
-from planning_worker import plan as local_plan
+from planning_worker import plan as worker_plan
+from jetson_cartesian import cartesian_task
 import uuid
 import numpy as np
 from arm_model import Model
@@ -83,14 +84,18 @@ class JetsonCartesianTests(unittest.TestCase):
         self.assertAlmostEqual(plan["native_target"][7], row[7])
         self.assertLess(plan["endpoint_hold"]["motion_seconds"], action["latency_budget"])
 
+    def test_worker_rejects_raw_policy_targets(self):
+        with self.assertRaisesRegex(ValueError,"workstation-cleared"):
+            worker_plan(fixture(),True)
+
     def test_overlap_with_validated_stop(self):
         request=fixture()
-        parent=local_plan(request,True)
+        parent=cartesian_task(request,True,json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
         self.assertEqual(parent["planner"],"axol_jetson")
         q,v,a=sample(parent,.2)
         action=request["action"]
         action["splice"]=dict(q=q.tolist(),v=v.tolist(),a=a.tolist(),parent_plan_id=str(uuid.uuid4()),start_at=18.,handoff_delay=.1,elapsed=.2)
-        successor=local_plan(request,True)
+        successor=cartesian_task(request,True,json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
         self.assertEqual(successor["task_trajectory"]["parent_plan_id"],action["splice"]["parent_plan_id"])
         for field,expected in zip(("path16","velocity16","acceleration16"),(q,v,a)):
             np.testing.assert_allclose(successor[field][0],expected,rtol=0,atol=1e-10)
@@ -114,17 +119,17 @@ class JetsonCartesianTests(unittest.TestCase):
         def encode(frame):
             return [*frame[:3,3],*frame[:3,0],*frame[:3,1],.5]
         action["tool_targets"]=[encode(l)+encode(r) for l,r in poses(binding["anchor"]) @ poses(binding["actions"])]
-        accepted=local_plan(request,True)
+        accepted=cartesian_task(request,True,json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
         self.assertGreater(np.max(accepted["surface_repair"]["hand_lifts"]),.001)
 
     def test_altered_alignment_is_rejected(self):
         request=fixture()
         request["action"]["tool_targets"][4][0]+=.01
         with self.assertRaisesRegex(ValueError,"differ from"):
-            local_plan(request,True)
+            cartesian_task(request,True,json.loads(os.environ["AXOL_JETSON_PREVIEW"]))
 
     def test_table_above_arms_is_rejected(self):
         request=fixture()
         request["action"]["minimum_tip_height"]=1.4
         with self.assertRaises(ValueError):
-            local_plan(request,True)
+            cartesian_task(request,True,json.loads(os.environ["AXOL_JETSON_PREVIEW"]))

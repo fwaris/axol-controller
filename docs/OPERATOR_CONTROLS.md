@@ -14,6 +14,26 @@ playback checkboxes in the operator workflow.
 
 ## Arms
 
+**Setup → Cosmos models** groups the motion policy, optional completion verifier,
+and arm chat/navigation settings. Motion policy selection saves automatically.
+**Save chat settings** applies the chat URL and model.
+
+Under **Policy-serving backend**, select a saved endpoint to switch immediately.
+The robot stays connected. The selector and its editor lock while a task is running.
+Use **Add** or **Edit** to enter a name and loopback HTTP base URL, then **Save and select**.
+**Remove** selects the first remaining backend. The list and selection survive restarts.
+Switching discards the previous model preview and checks the selected endpoint automatically.
+
+The built-in **Blaze** entry uses
+`http://127.0.0.1:18111`. Blaze defaults to preview. For supervised one-chunk
+testing, launch the server with `--execution single_chunk_v1` and seeded noise.
+Use `--execution continuous_v1` for a server supporting both task modes.
+The Jetson Cosmos task workflow requires **Continuous** and a measured table height.
+Inspect the model status before starting. Start captures a fresh
+observation. In both backend modes the workstation solves the targets and checks the trajectory before upload. Axol independently validates the uploaded joint trajectory before execution.
+The motion model uses 16 inference steps, guidance 1.5, flow shift 5 and seed 42.
+[Blaze build and launch instructions](https://github.com/fwaris/rust-cosmos#build-and-serve)
+
 Enter a task and choose **One chunk** or **Continuous**. Preview is optional and
 enables no motors. **Start** prepares current-pose arm hold, checks the required
 local model services, captures fresh observations, validates the trajectory,
@@ -93,11 +113,11 @@ Motion uses [direct vLLM serving](POLICY_SERVING.md) at `http://127.0.0.1:8009`;
 the former gateway endpoint migrates automatically.
 
 Settings contains the connection, table geometry and model endpoints. Use
-**Settings → Cosmos** for the Cosmos server URL and served model name. Required model health is
+**Setup → Cosmos models** for motion policy, arm chat and completion endpoints. Required model health is
 checked automatically at Start. One chunk checks only its motion service;
 Continuous also needs only the action model by default. To enable automatic goal
-detection, choose **Setup → Advanced → Models → Continuous completion → Automatic
-goal detection** and configure a completion service. That opt-in checks both
+detection, choose **Tasks → Continuous → Continuous completion → Automatic
+goal detection** and configure the completion service in **Setup → Cosmos models**. That opt-in checks both
 services and enables completion verification; the default **Stop / time limit**
 never calls it. Retry and a fresh Start recheck previously unavailable models.
 Failures remain visible with Retry and selectable/copyable diagnostics.

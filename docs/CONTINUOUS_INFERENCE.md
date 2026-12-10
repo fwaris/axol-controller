@@ -549,3 +549,7 @@ Cartesian tasks now default to [Observe → Move → Hold](SEQUENTIAL_TASKS.md).
 Continuous repeats short stationary-observation cycles; the streaming implementation
 described below remains available as an experimental strategy in Setup → Models.
 
+
+## Successor timing and RTC verification
+
+The [successor experiment](../benchmarks/successor-replay/README.md) records the robot-clock handoff, wrist changes at gripper close, CPU-first GPU fallback and the shadow scheduling comparison. New Cartesian policy servers advertise `cartesian_rtc_version: 2` when they support a committed prefix.

@@ -2,7 +2,7 @@
 import math
 from dataclasses import dataclass
 import numpy as np
-from task_completion import DEFAULT_JOINT_DEGREES, validate_joint_degrees
+from task_completion import cycle_limits, CYCLE_DEFAULTS, DEFAULT_JOINT_DEGREES, validate_joint_degrees
 
 STRATEGY = 'observe_move_hold_v1'
 BUDGET_VERSION = 2
@@ -13,7 +13,6 @@ ENDPOINT_HOLD_SECONDS = 1.5
 SETTLED_SECONDS = .20
 # Task completion tolerance; the live two-degree tracking stop is unchanged.
 SETTLED_JOINT_DEGREES = DEFAULT_JOINT_DEGREES
-SETTLED_ORIENTATION_DEGREES = .65
 SETTLED_POSITION_MM = 3.
 SETTLED_JAW_ERROR = .01
 SETTLED_CLEARANCE_M = .005
@@ -54,11 +53,11 @@ def ordered_rows(source, predictions):
     return np.asarray(rows)
 
 
-def validate_bounds(model, plan, *, sampled_tips=None):
+def validate_bounds(model, plan, *, sampled_tips=None, limits=CYCLE_DEFAULTS):
     if type(plan.get('sequential_cycle_version')) is not int or plan['sequential_cycle_version'] != BUDGET_VERSION:
         raise ValueError('Matching sequential movement budget required')
-    if not 0 < plan['duration'] <= MAX_SECONDS + 1e-9:
-        raise ValueError('Sequential move exceeds eight seconds including stop')
+    if not 0 < plan['duration'] <= limits["cycle_seconds"] + 1e-9:
+        raise ValueError("Sequential move exceeds eight seconds including stop" if limits["cycle_seconds"] == 8 else f"Sequential move exceeds {limits['cycle_seconds']} seconds including stop")
     path = np.asarray(plan['path16'])
     boundary=round(endpoint_hold(plan)*120)
     if (len(path)!=round(plan['duration']*120)+1
@@ -72,8 +71,8 @@ def validate_bounds(model, plan, *, sampled_tips=None):
     if points.shape != (len(path), 2, 3) or not np.isfinite(points).all():
         raise ValueError('Invalid sampled hand positions')
     travel = np.linalg.norm(np.diff(points, axis=0), axis=2).sum(axis=0)
-    if np.any(travel > MAX_TRAVEL + 1e-9):
-        raise ValueError('Sequential move exceeds thirty millimetres of hand travel')
+    if np.any(travel > limits["travel_mm"]/1000. + 1e-9):
+        raise ValueError("Sequential move exceeds thirty millimetres of hand travel" if limits["travel_mm"]==30 else f"Sequential move exceeds {limits['travel_mm']} mm of hand travel")
     if any(np.abs(np.asarray(plan[key])[-1]).max() > 1e-10 for key in ('velocity16', 'acceleration16')):
         raise ValueError('Sequential move lacks a complete validated stop')
     return travel.tolist()
@@ -104,7 +103,7 @@ def advance_settling(previous, response, feedback_time, hold_started):
                             previous.last_failure if response['settled'] else dict(response))
 
 
-def endpoint_response(model, measured, target, minimum, joint_tolerance=SETTLED_JOINT_DEGREES, *, full_arm=False):
+def endpoint_response(model, measured, target, minimum, joint_tolerance=SETTLED_JOINT_DEGREES, *, full_arm=False, position_mm=SETTLED_POSITION_MM, limits=CYCLE_DEFAULTS):
     """Completion evidence, separate from the unchanged two-degree live stop."""
     joint_tolerance=validate_joint_degrees(joint_tolerance)
     measured,target=np.asarray(measured),np.asarray(target)
@@ -119,11 +118,11 @@ def endpoint_response(model, measured, target, minimum, joint_tolerance=SETTLED_
         surfaces=arm_surface_lows if full_arm else lows
         values=surfaces(model,model.transforms(measured[np.r_[0:7,8:15]]))
         clearance=min(float(height) for _,height in values)-(minimum+MARGIN)
-    return dict(settled=(joint<=joint_tolerance and position<=SETTLED_POSITION_MM
-                        and orientation<=SETTLED_ORIENTATION_DEGREES and jaw<=SETTLED_JAW_ERROR
-                        and (clearance is None or clearance>=SETTLED_CLEARANCE_M)),
-        joint_error_deg=joint,joint_tolerance_deg=joint_tolerance,position_error_mm=position,position_tolerance_mm=SETTLED_POSITION_MM,orientation_error_deg=orientation,
-        jaw_error=jaw,surface_clearance_m=clearance)
+    return dict(settled=(joint<=joint_tolerance and position<=position_mm
+                        and orientation<=joint_tolerance and jaw<=limits["jaw_permille"]/1000.
+                        and (clearance is None or clearance>=limits["reserve_mm"]/1000.)),
+        joint_error_deg=joint,joint_tolerance_deg=joint_tolerance,position_error_mm=position,position_tolerance_mm=position_mm,orientation_error_deg=orientation,orientation_tolerance_deg=joint_tolerance,
+        jaw_error=jaw,jaw_tolerance=limits["jaw_permille"]/1000.,surface_clearance_m=clearance,required_clearance_m=limits["reserve_mm"]/1000.,stable_required_s=limits["stable_ms"]/1000.)
 
 
 def endpoint_failure_summary(response, joint_tolerance=SETTLED_JOINT_DEGREES):
@@ -134,26 +133,28 @@ def endpoint_failure_summary(response, joint_tolerance=SETTLED_JOINT_DEGREES):
     failures=[]
     for key,limit,label,unit in (
         ('joint_error_deg',joint_tolerance,'joint error','deg'),
-        ('position_error_mm',SETTLED_POSITION_MM,'hand position error','mm'),
-        ('orientation_error_deg',SETTLED_ORIENTATION_DEGREES,'hand orientation error','deg'),
-        ('jaw_error',SETTLED_JAW_ERROR,'jaw error','')):
+        ('position_error_mm',response.get('position_tolerance_mm', SETTLED_POSITION_MM),'hand position error','mm'),
+        ('orientation_error_deg',joint_tolerance,'hand orientation error','deg'),
+        ('jaw_error',response.get('jaw_tolerance', SETTLED_JAW_ERROR),'jaw error','')):
         value=response.get(key)
         if value is None or not math.isfinite(value):
             failures.append(f'{label} unavailable')
         elif value>limit:
             failures.append(f'{label} {value:.3f} {unit} (maximum {limit:.3f} {unit})'.replace('  ', ' '))
+    required_clearance = response.get('required_clearance_m',SETTLED_CLEARANCE_M)
+    stable_required = response.get('stable_required_s', SETTLED_SECONDS)
     clearance=response.get('surface_clearance_m')
-    if clearance is not None and (not math.isfinite(clearance) or clearance<SETTLED_CLEARANCE_M):
-        failures.append(f'height clearance reserve {clearance*1000:.1f} mm (minimum {SETTLED_CLEARANCE_M*1000:.1f} mm)')
+    if clearance is not None and (not math.isfinite(clearance) or clearance<required_clearance):
+        failures.append(f'height clearance reserve {clearance*1000:.1f} mm (minimum {required_clearance*1000:.1f} mm)')
     if not failures:
         stable=response.get('stable_seconds')
         if stable is not None:
-            message=f'endpoint in tolerance for {stable:.3f} seconds (requires {SETTLED_SECONDS:.2f} seconds)'
+            message=f'endpoint in tolerance for {stable:.3f} seconds (requires {stable_required:.2f} seconds)'
             previous=response.get('last_unsettled_error')
             if previous:
                 message+='; last blocker: '+endpoint_failure_summary(previous,joint_tolerance)
             return message
-        return f'endpoint criteria were not continuously satisfied for {SETTLED_SECONDS:.2f} seconds'
+        return f'endpoint criteria were not continuously satisfied for {stable_required:.2f} seconds'
     return '; '.join(failures)
 
 
@@ -194,35 +195,37 @@ def progress_guards(value):
 
 def forecast_progress(model, action, plan):
     context = action.get("preflight_progress")
-    if context is None or len(context["history"]) < 2:
+    limits = cycle_limits(action.get("task_constraints") or action)
+    if context is None or len(context["history"]) < limits["progress_cycles"]-1:
         return
     guards = progress_guards(context["guards"])
     command = describe(model, plan["native_start"], plan["native_target"])
     # Predict perfect tracking for this candidate. Jetson still verifies measured response.
     history = context["history"] + [dict(commanded=command, achieved=command)]
     reason = progress_outcome(history, measured_response=False, negligible=guards["negligible"],
-                              reversing=guards["reversing"])
+                              reversing=guards["reversing"], limits=limits)
     if reason:
         raise ValueError(f"Predicted task progress guard: {reason}; request a fresh observation")
 
 
-def progress_outcome(history, *, measured_response=True, negligible=True, reversing=True):
+def progress_outcome(history, *, measured_response=True, negligible=True, reversing=True, limits=CYCLE_DEFAULTS):
     """Evidence of response only, never proof of task completion."""
-    recent = history[-3:]
-    if len(recent) < 3:
+    count=limits["progress_cycles"]
+    recent = history[-count:]
+    if len(recent) < count:
         return None
     command = [np.asarray(item['commanded']['features']) for item in recent]
     actual = [np.asarray(item['achieved']['features']) for item in recent]
-    if measured_response and all(np.linalg.norm(c) >= 1. and np.linalg.norm(a) < .2 * np.linalg.norm(c)
+    if measured_response and all(np.linalg.norm(c) >= 1. and np.linalg.norm(a) < limits["response_percent"]/100. * np.linalg.norm(c)
            for c, a in zip(command, actual)):
         return 'Robot did not follow the target'
     # Encoder/feedback jitter cannot make three negligible commands productive.
     # Meaningful orientation-only and jaw-only commands use the same scaled
     # feature vector and remain eligible for the response checks above.
     if negligible and all(np.linalg.norm(c) < 1. for c in command):
-        return 'No feasible movement: three negligible planned moves'
+        return 'No feasible movement: three negligible planned moves' if count==3 else f'No feasible movement: {count} negligible planned moves' 
     lengths = sum(np.linalg.norm(a) for a in actual)
-    if (reversing and lengths >= 3. and np.linalg.norm(sum(actual)) < .25 * lengths
+    if (reversing and lengths >= count and np.linalg.norm(sum(actual)) < .25 * lengths
             and any(np.dot(a, b) < 0 for a, b in zip(actual, actual[1:]))):
         return 'Repeated reversing predictions'
     return None

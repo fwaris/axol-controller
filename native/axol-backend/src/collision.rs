@@ -1,9 +1,9 @@
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Point {
-    x: f64,
-    y: f64,
-    z: f64,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
 }
 impl Point {
     fn sub(self, b: Self) -> Self {

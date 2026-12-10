@@ -60,8 +60,8 @@ module PolicyImages =
         (mosaic: byte array)
         (cancellation: CancellationToken)
         : Prepared =
-        if String.IsNullOrWhiteSpace instruction || instruction.Trim().Length > 1000 then
-            invalidArg "instruction" "Provide a task instruction of at most 1000 characters"
+        if String.IsNullOrWhiteSpace instruction || instruction.Trim().Length > 2012 then
+            invalidArg "instruction" "Provide a task instruction of at most 2012 characters"
 
         let output = Array.zeroCreate<byte> (320 * 192 * 4)
 

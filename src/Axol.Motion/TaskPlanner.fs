@@ -1195,7 +1195,7 @@ module TaskPlanner =
         let action = input.GetProperty "action"
         let task = MotionJson.text (action.GetProperty "task")
 
-        if System.String.IsNullOrWhiteSpace task || task.Trim().Length > 1000 then
+        if System.String.IsNullOrWhiteSpace task || task.Trim().Length > 2012 then
             invalidArg "task" "A bounded nonempty task is required"
 
         let observed = MotionJson.numbers 16 (action.GetProperty "state") |> arms

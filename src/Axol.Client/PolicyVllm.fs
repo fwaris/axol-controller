@@ -12,19 +12,7 @@ open Axol.Motion
 /// Direct vLLM-Omni inference transport. It has no robot execution interface.
 module PolicyVllm =
     let private address (endpoint: string) =
-        let uri = Uri(PolicyEndpoint.migrate endpoint)
-
-        if
-            not uri.IsLoopback
-            || uri.Scheme <> "http"
-            || uri.UserInfo <> ""
-            || uri.Query <> ""
-            || uri.Fragment <> ""
-            || uri.AbsolutePath <> "/"
-        then
-            invalidArg "endpoint" "Motion model must use a local loopback HTTP base URL"
-
-        uri.AbsoluteUri.TrimEnd('/')
+        PolicyEndpoint.normalize endpoint |> Result.defaultWith (invalidArg "endpoint")
 
     let private errorDetail (raw: string) =
         let detail =
@@ -102,7 +90,12 @@ module PolicyVllm =
                 return Some(PolicyContract.parse result)
         }
 
-    let readinessWithClient (http: HttpClient) endpoint token =
+    let private requireSelected expected served =
+        if not (String.Equals(expected, served, StringComparison.Ordinal)) then
+            invalidOp
+                $"Motion prediction requires {expected}. The endpoint offered {served}. Start the matching fine-tuned model."
+
+    let internal readinessFor expected (http: HttpClient) endpoint token =
         task {
             try
                 let root = address endpoint
@@ -112,6 +105,7 @@ module PolicyVllm =
 
                 match contract with
                 | Some contract ->
+                    requireSelected expected contract.ServedModel
                     do! identityFor contract.ServedModel http root token
 
                     let name =
@@ -131,11 +125,15 @@ module PolicyVllm =
                                 + " model · Preview only. Task execution is not yet integrated. Use Preview and Play / replay; Start is unavailable."
                             )
                 | None ->
+                    requireSelected expected PolicyEndpoint.servedModel
                     do! identityFor PolicyEndpoint.servedModel http root token
                     return ServiceReady
             with error ->
                 return ServiceUnavailable error.Message
         }
+
+    let readinessWithClient http endpoint token =
+        readinessFor (BackendSettings.load ()).MotionModelId http endpoint token
 
     let probeWithClient http endpoint token =
         task {
@@ -239,6 +237,8 @@ module PolicyVllm =
                 |> Option.map _.ServedModel
                 |> Option.defaultValue PolicyEndpoint.servedModel
 
+            requireSelected settings.MotionModelId model
+
             if state.Length <> width || not (List.forall Double.IsFinite state) then
                 invalidArg "state" $"{width} finite measured channels required"
 
@@ -277,6 +277,9 @@ module PolicyVllm =
                     extra["axol_observation_id"] <- System.Text.Json.Nodes.JsonValue.Create id
                     extra["axol_capture_time_s"] <- System.Text.Json.Nodes.JsonValue.Create seen
 
+                    PolicyContract.successorReference contract observation state
+                    |> Option.iter (fun reference -> extra["axol_rtc"] <- reference)
+
                     let prompt =
                         if contract.Representation = AnchoredToolActions then
                             prepared.Prompt.Replace(
@@ -292,9 +295,9 @@ module PolicyVllm =
 
             match observation with
             | Some observed when
-                (match observed.TryGetProperty "execution_strategy" with
-                 | true, s -> s.GetString() = "observe_move_hold_v1"
-                 | _ -> false)
+                (fst (observed.TryGetProperty "committed_reference"))
+                || (MotionJson.optional "execution_strategy" observed
+                    |> Option.exists (fun s -> s.GetString() = "observe_move_hold_v1"))
                 ->
                 let cycle = observed.GetProperty("id").GetGuid()
 
@@ -363,8 +366,11 @@ module PolicyVllm =
                 return! poll model width http root id token initial
         }
 
+    let internal predictWithSettings settings http endpoint state prepared token =
+        predictCore settings false None None http endpoint state prepared token
+
     let predictWithClient http endpoint state prepared token =
-        predictCore BackendSettings.defaults false None None http endpoint state prepared token
+        predictWithSettings (BackendSettings.load ()) http endpoint state prepared token
 
     let private predictVersioned
         (settings: BackendSettings)
@@ -403,7 +409,7 @@ module PolicyVllm =
                     if
                         not (
                             matches "cartesian_execution_version" "1"
-                            && (matches "desktop_plan_version" "1" || matches "jetson_cartesian_version" "1")
+                            && matches "desktop_plan_version" "1"
                             && (matches "execution_intent" "\"one_chunk\""
                                 || (contract.Execution = ContinuousChunks
                                     && matches "execution_intent" "\"continuous\""
@@ -437,10 +443,6 @@ module PolicyVllm =
                         prepared
                         token
 
-                if contract.Representation = AnchoredToolActions && fst (observation.TryGetProperty "jetson_cartesian_version") then
-                    for row in input :: rows do
-                        Axol.Motion.CartesianActions.decode row |> Result.defaultWith invalidOp |> ignore
-
                 let binding =
                     if contract.Representation = AnchoredToolActions then
                         Some(
@@ -465,10 +467,10 @@ module PolicyVllm =
         }
 
     let predictPreview http endpoint observation state prepared token =
-        predictVersioned BackendSettings.defaults false false http endpoint observation state prepared token
+        predictVersioned (BackendSettings.load ()) false false http endpoint observation state prepared token
 
     let predictTask http endpoint observation state prepared token =
-        predictVersioned BackendSettings.defaults false true http endpoint observation state prepared token
+        predictVersioned (BackendSettings.load ()) false true http endpoint observation state prepared token
 
     let predictDesktop settings execute http endpoint observation state prepared token =
         predictVersioned settings (OperatingSystem.IsWindows()) execute http endpoint observation state prepared token

@@ -1,5 +1,7 @@
 """Route a supervised pinned QUIC peer to the existing authenticated local adapters."""
 import argparse
+from contextlib import contextmanager
+import tempfile
 import asyncio
 from collections import deque
 import json
@@ -67,7 +69,24 @@ class Lane(Bridge):
             await self.transmit(channel, part)
 
 
-async def serve(base_port):
+@contextmanager
+def session_profile(path, controller_port):
+    if controller_port is None:
+        yield path
+        return
+    if type(controller_port) is not int or not 1 <= controller_port <= 65535:
+        raise ValueError("Invalid QUIC controller source port")
+    document = json.loads(path.read_bytes())
+    peer = document["peer"]
+    address, _, _ = peer["peer"].rpartition(":")
+    peer["peer"] = f"{address}:{controller_port}"
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        session = Path(directory) / "peer.json"
+        session.write_text(json.dumps(document))
+        yield session
+
+
+async def serve(base_port, controller_port=None):
     root = Path(__file__).resolve().parent / "quic"
     profile = root / "peer.json"
     config = json.loads(profile.read_text())["peer"]
@@ -77,6 +96,11 @@ async def serve(base_port):
     if len(nonce) != 32 or any(c not in b"0123456789abcdef" for c in nonce):
         raise ValueError("invalid session binding")
     binding = b"AXOL-QUIC-2 " + nonce
+    with session_profile(profile, controller_port) as selected:
+        await serve_peer(root, selected, base_port, binding)
+
+
+async def serve_peer(root, profile, base_port, binding):
     native = await asyncio.create_subprocess_exec(str(root/"axol_peer"),str(profile),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         env=dict(os.environ,LD_LIBRARY_PATH=str(root)))
@@ -132,8 +156,10 @@ async def serve(base_port):
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--base-port",type=int,required=True)
+    parser.add_argument("--controller-port", type=int)
+    args = parser.parse_args()
     try:
-        asyncio.run(serve(parser.parse_args().base_port))
+        asyncio.run(serve(args.base_port, args.controller_port))
     except asyncio.IncompleteReadError:
         sys.exit("QUIC peer connection ended")
 

@@ -64,10 +64,30 @@ module CartesianPlanner =
         then
             invalidOp "Cartesian anchor differs from measured observation FK"
 
-        let targets = binding.GetProperty("actions").EnumerateArray() |> Seq.toList
+        let source = binding.GetProperty "actions"
 
-        if targets.Length <> 32 then
+        if source.GetArrayLength() <> 32 then
             invalidOp "Expected 32 Cartesian source rows"
+
+        let targets =
+            source.EnumerateArray()
+            |> Seq.mapi (fun index item ->
+                token.ThrowIfCancellationRequested()
+
+                let decoded =
+                    MotionJson.numbers 20 item
+                    |> CartesianActions.decode
+                    |> Result.defaultWith (fun why -> invalidOp $"Cosmos row {index}: {why}")
+
+                // Project policy jaw channels before IK and clearance searches, as in native policy execution.
+                { Left =
+                    { decoded.Left with
+                        Jaw = Math.Clamp(decoded.Left.Jaw, 0., 1.) }
+                  Right =
+                    { decoded.Right with
+                        Jaw = Math.Clamp(decoded.Right.Jaw, 0., 1.) } }
+                |> CartesianActions.absolute anchor)
+            |> Seq.toList
 
         let options =
             { Solver.defaults with
@@ -302,23 +322,13 @@ module CartesianPlanner =
 
             match remaining with
             | [] -> List.rev rows, List.rev residuals, None
-            | item :: tail ->
-                let target =
-                    MotionJson.numbers 20 item
-                    |> CartesianActions.decode
-                    |> require
-                    |> CartesianActions.absolute anchor
-
+            | target :: tail ->
                 match withClearance (index > 0) seed target with
                 | Ok(row, errors) -> loop (index + 1) row (row :: rows) (errors :: residuals) tail
                 | Error why -> List.rev rows, List.rev residuals, Some $"Cosmos row {index}: {why}"
 
         let approach () =
-            let requested =
-                MotionJson.numbers 20 targets.Head
-                |> CartesianActions.decode
-                |> require
-                |> CartesianActions.absolute anchor
+            let requested = targets.Head
 
             let distance (a: ToolAction) (b: ToolAction) =
                 Geometry.norm (Geometry.subtract a.Pose.Position b.Pose.Position)

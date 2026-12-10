@@ -1,3 +1,8 @@
+mod basic;
+mod preview;
+mod retime;
+mod solved;
+
 use fsik::{
     geometry::{Chain, Vec3},
     trajectory::{self, Timing},
@@ -403,6 +408,41 @@ fn serve(client: &Client, name: &str) -> Result<()> {
 }
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1
+        && (args[0] == "retime-solved-v1"
+            || args[0] == "preflight-solved-v1"
+            || args[0] == "preflight-basic-v1")
+    {
+        let run = || -> Result<Value> {
+            let request: Value = serde_json::from_reader(std::io::stdin().lock().take(
+                if args[0] == "preflight-basic-v1" {
+                    32 * 1024 * 1024
+                } else {
+                    1024 * 1024
+                },
+            ))?;
+            if args[0] == "preflight-basic-v1" {
+                basic::check(&request)
+            } else if args[0] == "preflight-solved-v1" {
+                solved::evaluate(&request)
+            } else {
+                retime::retime(&request)
+            }
+        };
+        let result = match run() {
+            Ok(v) => v,
+            Err(e) => json!({"rejected":e.to_string()}),
+        };
+        serde_json::to_writer(std::io::stdout().lock(), &result).expect("write retimer reply");
+        return;
+    }
+    if args.len() == 2 && args[0] == "policy-preview" {
+        if let Err(e) = preview::serve(args[1].to_str().unwrap_or("")) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let client = Client::builder()
         .no_proxy()
         .redirect(Policy::none())

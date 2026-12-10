@@ -80,6 +80,21 @@ and the deployed legacy ARM64 planner binary have been removed; shared model,
 geometry, validation and playback helpers are separate modules. See
 [Robot Python adapter](docs/ROBOT_PYTHON.md) for the module map and testing contract.
 
+## Choosing task and motion guard thresholds
+
+Open **Settings → Guards → Task and motion thresholds** while the task is stopped. The controller saves edits and sends the selection with the next task. A controller using custom thresholds requires an adapter that advertises support for them.
+
+| Where the check applies | Selectable limits |
+|---|---|
+| Task observation and start | Live camera age, exposure skew, snapshot transfer age, camera-to-joint alignment, observation lifetime, measured joint and jaw drift |
+| Workstation-solved joint chunks | Additional clearance above the SDK body and cross-arm swept-path floors |
+| Observe → Move → Hold | Duration including the validated stop, hand travel per cycle, endpoint jaw error, endpoint clearance reserve, continuous in-tolerance feedback time, progress window, minimum measured response and consecutive rejected plans |
+| Endpoint and motion controls under Guards | Maximum hand position error (3 or 4 mm), maximum endpoint angular error, live tracking tolerance, Table Ready elbow speed, joint speed, acceleration and hand speed. The backend dialog shows the controls for each planning mode. |
+
+A cycle can satisfy its hand-position limit and still fail its angular, jaw, clearance or settling-time check. The default hand-position setting for updated controllers is 4 mm. Older requests without a position selection use 3 mm. Both require fresh feedback throughout the settling interval.
+
+The read-only list identifies who enforces the robot interlocks and protocol checks. Hardware faults, contact protection, released-arm restrictions, exclusive control, physical joint limits, watchdogs, plan identity and validated stopping remain mandatory. The extra swept clearance selector can only increase the minimum. The transport authority timeout applies on reconnect.
+
 ## Remote arm authority
 
 Arms and Wheels share the **Movement authority timeout** in **Setup → Guards**:

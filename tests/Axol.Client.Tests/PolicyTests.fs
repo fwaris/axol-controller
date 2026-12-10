@@ -31,6 +31,16 @@ module DesktopTaskBudgetTests =
             Assert.Throws<InvalidOperationException>(fun () -> TaskPlanningBudget.seconds response |> ignore)
             |> ignore
 
+    [<Fact>]
+    let ``Inference consumes an already offered planning allowance`` () =
+        let offer = JsonSerializer.SerializeToElement {| planning_budget_seconds = 5. |}
+        Assert.Equal(5., TaskPlanningBudget.remaining offer 0.)
+        Assert.Equal(3.5, TaskPlanningBudget.remaining offer 1.5)
+
+        for age in [ 5.; 5.5 ] do
+            Assert.Throws<InvalidOperationException>(fun () -> TaskPlanningBudget.remaining offer age |> ignore)
+            |> ignore
+
 module PolicyFixtures =
     let png width height (pixel: int -> int -> int -> byte) =
         use bitmap =
@@ -213,7 +223,9 @@ module PolicyTests =
             use http = new HttpClient(handler)
 
             let! actions =
-                PolicyVllm.predictWithClient
+                PolicyVllm.predictWithSettings
+                    { BackendSettings.defaults with
+                        MotionModelId = PolicyEndpoint.servedModel }
                     http
                     "http://127.0.0.1:8009"
                     PolicyFixtures.state
@@ -257,7 +269,9 @@ module PolicyTests =
                 task {
                     try
                         let! _ =
-                            PolicyVllm.predictWithClient
+                            PolicyVllm.predictWithSettings
+                                { BackendSettings.defaults with
+                                    MotionModelId = PolicyEndpoint.servedModel }
                                 http
                                 "http://127.0.0.1:8009"
                                 PolicyFixtures.state
@@ -308,7 +322,9 @@ module PolicyTests =
                 task {
                     try
                         let! _ =
-                            PolicyVllm.predictWithClient
+                            PolicyVllm.predictWithSettings
+                                { BackendSettings.defaults with
+                                    MotionModelId = PolicyEndpoint.servedModel }
                                 http
                                 "http://127.0.0.1:8009"
                                 PolicyFixtures.state
@@ -354,6 +370,8 @@ module PolicyTests =
 
 
 module VersionedPolicyTests =
+    open Axol.Motion
+
     let contract () =
         let geometry = "9451ddfb18721f2027b77430fcbc8935d4928d989e2faba21741cf7fed792664"
 
@@ -363,10 +381,10 @@ module VersionedPolicyTests =
 
         JsonSerializer.SerializeToElement
             {| version = 1
-               model = "axol-cartesian-v1-aaaaaaaaaaaa-iter-1000"
+               model = "axol-cartesian-v1-175117af4038-iter-1000"
                execution = "preview_only"
                contract =
-                {| contract_id = String.replicate 64 "a"
+                {| contract_id = "175117af4038" + String.replicate 52 "a"
                    representation = "axol_cartesian_tools_v1"
                    raw_action_dim = 20
                    action_chunk_size = 32
@@ -422,30 +440,57 @@ module VersionedPolicyTests =
         |> ignore
 
     [<Fact>]
-    let ``Experimental preview server never satisfies production motion readiness`` () =
+    let ``another checkpoint with the same action contract cannot become the motion model`` () =
+        task {
+            let other = (contract ()).GetRawText().Replace("iter-1000", "iter-2000")
+
+            use handler =
+                new PolicyFixtures.Handler(fun request _ ->
+                    let path = (request.RequestUri |> nonNull).AbsolutePath
+                    Assert.Equal(HttpMethod.Get, request.Method)
+                    let body = if path = "/v1/axol/contract" then other else "{}"
+                    Task.FromResult(PolicyFixtures.response HttpStatusCode.OK body))
+
+            use http = new HttpClient(handler)
+
+            let! result =
+                PolicyVllm.readinessFor
+                    BackendSettings.defaults.MotionModelId
+                    http
+                    "http://127.0.0.1:8010"
+                    CancellationToken.None
+
+            match result with
+            | ServiceUnavailable reason ->
+                Assert.Contains("iter-2000", reason)
+                Assert.Contains(BackendSettings.defaults.MotionModelId, reason)
+            | _ -> failwith "Unexpected checkpoint accepted"
+        }
+
+    [<Fact>]
+    let ``Healthy Blaze model is available exclusively for preview`` () =
         task {
             use handler =
                 new PolicyFixtures.Handler(fun request _ ->
-                    Task.FromResult(
-                        PolicyFixtures.response
-                            HttpStatusCode.OK
-                            (if
-                                 (request.RequestUri |> Option.ofObj |> Option.get).AbsolutePath = "/v1/axol/contract"
-                             then
-                                 (contract ()).GetRawText()
-                             else
-                                 """{"data":[{"id":"axol-cartesian-v1-aaaaaaaaaaaa-iter-1000"}]}""")
-                    ))
+                    let status, body =
+                        match (request.RequestUri |> nonNull).AbsolutePath with
+                        | "/health" -> HttpStatusCode.OK, ""
+                        | "/v1/axol/contract" -> HttpStatusCode.OK, (contract ()).GetRawText()
+                        | "/v1/models" ->
+                            HttpStatusCode.OK, """{"data":[{"id":"axol-cartesian-v1-175117af4038-iter-1000"}]}"""
+                        | _ -> HttpStatusCode.BadRequest, """{"error":"unknown endpoint"}"""
+
+                    Task.FromResult(PolicyFixtures.response status body))
 
             use http = new HttpClient(handler)
-            let! result = PolicyVllm.probeWithClient http "http://127.0.0.1:8010" CancellationToken.None
+            let! result = PolicyVllm.probeWithClient http PolicyEndpoint.blazeUrl CancellationToken.None
             Assert.True(Result.isError result)
 
             match result with
             | Error reason -> Assert.Contains("Preview only", reason)
             | Ok() -> failwith "Preview-only model cannot authorize execution"
 
-            let! readiness = PolicyVllm.readinessWithClient http "http://127.0.0.1:8010" CancellationToken.None
+            let! readiness = PolicyVllm.readinessWithClient http PolicyEndpoint.blazeUrl CancellationToken.None
 
             match readiness with
             | ServicePreviewOnly reason -> Assert.Contains("Cartesian", reason)
@@ -475,7 +520,7 @@ module VersionedPolicyTests =
                              then
                                  value
                              else
-                                 """{"data":[{"id":"axol-cartesian-v1-aaaaaaaaaaaa-iter-1000"}]}""")
+                                 """{"data":[{"id":"axol-cartesian-v1-175117af4038-iter-1000"}]}""")
                     ))
 
             use http = new HttpClient(handler)
@@ -503,7 +548,10 @@ module VersionedPolicyTests =
                     ))
 
             use http = new HttpClient(handler)
-            let! result = PolicyVllm.readinessWithClient http "http://127.0.0.1:8009" CancellationToken.None
+
+            let! result =
+                PolicyVllm.readinessFor PolicyEndpoint.servedModel http "http://127.0.0.1:8009" CancellationToken.None
+
             Assert.Equal(ServiceReady, result)
         }
 
@@ -591,6 +639,72 @@ module VersionedPolicyTests =
             Assert.Equal("capture", result.Cartesian.Value.GetProperty("observation_id").GetString())
         }
 
+    [<Fact>]
+    let ``RTC serializes committed native samples relative to the new exposure and rejects another parent`` () =
+        let policy =
+            { PolicyContract.parse (contract ()) with
+                Execution = ContinuousChunks
+                SupportsCartesianRtc = true }
+
+        let zero = List.replicate 16 0.
+        let anchor = PolicyContract.toolState policy.GeometryId zero
+        let moved = zero |> List.mapi (fun i x -> if i = 2 then 0.12 else x)
+        let samples = [ zero; moved; moved ]
+
+        let observed parent =
+            JsonSerializer.SerializeToElement
+                {| id = "o"
+                   seen = 3.
+                   model_id = policy.GeometryId
+                   run_id = "run"
+                   generation = "g"
+                   parent_plan_id = parent
+                   committed_reference =
+                    {| observation_id = "o"
+                       run_id = "run"
+                       generation = "g"
+                       parent_plan_id = "accepted"
+                       capture_time_s = 3.
+                       start_at = 3.1
+                       committed_steps = 2
+                       samples = samples |} |}
+
+        let legacy =
+            { policy with
+                SupportsCartesianRtc = false }
+
+        Assert.True((PolicyContract.successorReference legacy (observed "accepted") anchor).IsNone)
+
+        let wire =
+            PolicyContract.successorReference policy (observed "accepted") anchor
+            |> Option.get
+
+        use doc = JsonDocument.Parse((nonNull wire).ToJsonString())
+
+        let rows =
+            doc.RootElement.GetProperty("reference").EnumerateArray()
+            |> Seq.map (MotionJson.numbers 20)
+            |> Seq.toArray
+
+        Assert.Equal(3, rows.Length)
+        Assert.True(rows[0][..2] |> List.forall (fun x -> abs x < 1e-10))
+
+        let decode xs =
+            CartesianActions.decode xs |> Result.defaultWith invalidOp
+
+        let restored =
+            CartesianActions.absolute (decode anchor) (decode rows[1])
+            |> CartesianActions.encode
+
+        Assert.True(
+            List.map2 (fun x y -> abs (x - y)) restored (PolicyContract.toolState policy.GeometryId moved)
+            |> List.max < 1e-9
+        )
+
+        Assert.Throws<InvalidOperationException>(fun () ->
+            PolicyContract.successorReference policy (observed "stopped") anchor |> ignore)
+        |> ignore
+
 module PredictionDiagnosticsTests =
     [<Fact>]
     let ``Cartesian replay preserves measured inputs and excludes authority fields`` () =
@@ -608,7 +722,7 @@ module PredictionDiagnosticsTests =
             let binding =
                 System.Text.Json.JsonSerializer.SerializeToElement
                     {| version = 1
-                       contract_id = String.replicate 64 "a"
+                       contract_id = "175117af4038" + String.replicate 52 "a"
                        geometry_id = String.replicate 64 "b"
                        representation = "axol_cartesian_tools_v1"
                        observation_id = "capture-123"
@@ -690,6 +804,7 @@ module RustPolicySettingsTests =
 
             let settings =
                 { BackendSettings.defaults with
+                    MotionModelId = PolicyEndpoint.servedModel
                     InferenceSteps = 9
                     Seed = 79
                     FlowShift = 3.5

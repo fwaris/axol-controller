@@ -343,7 +343,7 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
         mark('channels_and_workspace_clearance_seconds')
         source=vector(action['state'],16)
         if kind=='policy':
-            if not isinstance(action.get('task'),str) or not 1<=len(action['task'].strip())<=1000:raise ValueError('A bounded nonempty task is required')
+            if not isinstance(action.get('task'),str) or not 1<=len(action['task'].strip())<=2012:raise ValueError('A bounded nonempty task is required')
             if np.max(np.abs(source[ARM_SLOTS]-vector(request['start'],14)))>math.radians(.5):raise ValueError('Measured pose changed after policy observation')
         expected_start=source
         if kind=='task_return':
@@ -409,14 +409,16 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
             if budget is not None:
                 if not bounded or not isinstance(budget,dict):raise ValueError('Explicit bounded observation budget required')
                 age=budget.get('age_seconds')
-                if type(budget.get('version')) is not int or budget['version']!=1 or type(age) not in (int,float) or not math.isfinite(age) or not 0<=age<TASK_OBSERVATION_TIMEOUT or type(budget.get('force_prefix')) is not bool:
+                from task_completion import cycle_limits
+                max_age=cycle_limits(action.get('task_constraints') or action)['age_s']
+                if type(budget.get('version')) is not int or budget['version']!=1 or type(age) not in (int,float) or not math.isfinite(age) or not 0<=age<max_age or type(budget.get('force_prefix')) is not bool:
                     raise ValueError('Invalid observation execution budget')
                 if plan.get('observation_budget')!=budget:raise ValueError('Observation execution budget binding mismatch')
                 if budget['force_prefix'] and not continuous and 'task_prefix' not in plan:raise ValueError('Stopped prefix required after transport validation')
                 delivery=budget.get('delivery_reserve_seconds',0.)
                 if type(delivery) not in (int,float) or not math.isfinite(delivery) or not 0<=delivery<=3:
                     raise ValueError('Invalid delivery and validation reserve')
-                window=6. if 'task_prefix' in plan else min(24.,TASK_OBSERVATION_TIMEOUT-TASK_OBSERVATION_RESERVE-age-delivery)
+                window=6. if 'task_prefix' in plan else min(24.,max_age-TASK_OBSERVATION_RESERVE-age-delivery)
                 if plan['duration']>window+1e-9:
                     raise ValueError('Trajectory exceeds the observation planning window')
             elif 'observation_budget' in plan:raise ValueError('Unexpected observation execution budget')
@@ -512,7 +514,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
         if expected_planner!="axol_jetson": raise ValueError("Solved motion requires local trajectory acceptance")
         # Each link moves at most radius * sum(|delta q|). At the nearest
         # endpoint (half interval), two moving links can close twice that gap.
-        margins=solved_sweep_margins(model,path)
+        from task_completion import cycle_limits
+        margins=solved_sweep_margins(model,path)+cycle_limits(action.get("task_constraints") or action)["extra_body_mm"]/1000.
         from preparation_kinematics import transforms,cross_arm_distances
         for i in range(0,len(path),256):
             section=path[i:i+256]
@@ -527,6 +530,8 @@ def accept_plan(model,solver,request,request_text,profile,plan,context,*,stages=
     else:check_body(solver,path)
     mark('sdk_collision_seconds')
     if kind=='task_policy':
+        from task_completion import check_task_constraints
+        check_task_constraints(model, action, plan)
         from task_surface_retarget import progress_summary
         progress=progress_summary(model,action,plan)
         if progress is not None:plan['approach_progress']=progress

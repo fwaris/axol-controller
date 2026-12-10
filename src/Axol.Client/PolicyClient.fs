@@ -348,6 +348,7 @@ module PolicyPreview =
     let private gate = new SemaphoreSlim(1, 1)
     let mutable private child: Process option = None
     let mutable private token = ""
+    let mutable private previewUrl = ""
 
     let private root () =
         let rec find (candidate: DirectoryInfo option) =
@@ -378,14 +379,16 @@ module PolicyPreview =
                 try
                     if child |> Option.forall _.HasExited then
                         token <- Guid.NewGuid().ToString("N")
-                        let folder = root ()
-                        let info = ProcessStartInfo(Path.Combine(folder, ".venv", "Scripts", "python.exe"))
+
+                        let info =
+                            ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "axol-backend.exe"))
+
                         info.UseShellExecute <- false
                         info.CreateNoWindow <- true
                         info.RedirectStandardOutput <- true
                         info.RedirectStandardError <- true
 
-                        for argument in [ "-u"; Path.Combine(folder, "policy", "preview.py"); "--token"; token ] do
+                        for argument in [ "policy-preview"; token ] do
                             info.ArgumentList.Add argument
 
                         let worker =
@@ -396,15 +399,21 @@ module PolicyPreview =
                         child <- Some worker
                         let! ready = worker.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 10.)
 
-                        if ready <> "POLICY_PREVIEW_READY" then
-                            failwith "Simulator preview failed to start."
+                        let prefix = "POLICY_PREVIEW_READY "
+
+                        match Option.ofObj ready with
+                        | Some line when line.StartsWith(prefix, StringComparison.Ordinal) ->
+                            match Int32.TryParse(line.Substring(prefix.Length)) with
+                            | true, port when port > 0 && port <= 65535 -> previewUrl <- $"http://127.0.0.1:{port}"
+                            | _ -> failwith "Invalid simulator preview port."
+                        | _ -> failwith "Simulator preview failed to start."
 
                     use http = client ()
                     use content = new StringContent(plan.Json, Encoding.UTF8, "application/json")
-                    let! response = http.PostAsync("http://127.0.0.1:8012/plan", content)
+                    let! response = http.PostAsync(previewUrl + "/plan", content)
                     response.EnsureSuccessStatusCode() |> ignore
 
-                    Process.Start(ProcessStartInfo("http://127.0.0.1:8012/#" + token, UseShellExecute = true))
+                    Process.Start(ProcessStartInfo(previewUrl + "/#" + token, UseShellExecute = true))
                     |> ignore
 
                     return Ok()
@@ -418,7 +427,7 @@ module PolicyPreview =
         task {
             try
                 use http = client ()
-                let! raw = http.GetStringAsync("http://127.0.0.1:8012/status")
+                let! raw = http.GetStringAsync(previewUrl + "/status")
                 use document = JsonDocument.Parse raw
                 let value = document.RootElement
 

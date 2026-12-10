@@ -4,6 +4,9 @@ open System
 open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
+open System.Net
+open System.Net.Sockets
+open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 
@@ -34,6 +37,55 @@ module private QuicPipe =
                 BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan<byte>(header, 1, 2)),
                 header[3] = 1uy,
                 payload
+        }
+
+/// The native client requires a concrete port. Keep its preferred port when available.
+module internal QuicClientBind =
+    let reserve (path: string) =
+        let profile = JsonNode.Parse(File.ReadAllText path) |> nonNull
+        let peer = profile["peer"] |> nonNull
+        let configured = IPEndPoint.Parse((nonNull peer["bind"]).GetValue<string>())
+
+        let selectPort port =
+            let socket =
+                new Socket(configured.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
+
+            try
+                socket.ExclusiveAddressUse <- true
+                socket.Bind(IPEndPoint(configured.Address, port))
+                socket, (nonNull socket.LocalEndPoint :?> IPEndPoint)
+            with _ ->
+                socket.Dispose()
+                reraise ()
+
+        try
+            selectPort configured.Port
+        with :? SocketException as error when
+            error.SocketErrorCode = SocketError.AddressAlreadyInUse
+            || error.SocketErrorCode = SocketError.AccessDenied ->
+            selectPort 0
+
+    let withProfile (path: string) (selected: IPEndPoint) start =
+        task {
+            let profile = JsonNode.Parse(File.ReadAllText path) |> nonNull
+            let peer = profile["peer"] |> nonNull
+            let configured = IPEndPoint.Parse((nonNull peer["bind"]).GetValue<string>())
+
+            if selected.Address <> configured.Address then
+                invalidOp "QUIC interface changed during startup; reconnect to negotiate a new endpoint"
+
+            if selected.Equals configured then
+                return! start path
+            else
+                peer["bind"] <- JsonValue.Create(selected.ToString())
+                let directory = Path.GetDirectoryName(Path.GetFullPath path) |> nonNull
+                let temporary = Path.Combine(directory, $"peer-{Guid.NewGuid():N}.json")
+
+                try
+                    File.WriteAllText(temporary, profile.ToJsonString())
+                    return! start temporary
+                finally
+                    File.Delete temporary
         }
 
 /// Owns one native peer process. Only the session pump may call ReceiveAsync.

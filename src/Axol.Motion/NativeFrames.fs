@@ -6,7 +6,7 @@ open FsMotion
 
 module internal NativeFrames =
     [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type private Frame =
+    type Frame =
         { X: float
           Y: float
           Z: float
@@ -16,7 +16,7 @@ module internal NativeFrames =
           K: float }
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type private Mounted =
+    type Mounted =
         { Parent: int
           Slot: int
           Origin: Frame
@@ -33,7 +33,7 @@ module internal NativeFrames =
         [<Out>] Frame[] output
     )
 
-    let provider robot names =
+    let tree robot names =
         let joints = Model.jointDefinitions robot |> List.toArray
 
         let root =
@@ -63,8 +63,13 @@ module internal NativeFrames =
                   Ay = joint.Axis.Y
                   Az = joint.Axis.Z })
 
+        tree, links
+
+    let provider robot names =
+        let tree, links = tree robot names
+
         fun (angles: float list) ->
-            if angles.Length <> slots.Count then
+            if angles.Length <> List.length names then
                 invalidArg "angles" "Invalid joint count"
 
             let output = Array.zeroCreate<Frame> links.Length

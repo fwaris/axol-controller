@@ -34,7 +34,9 @@ module TaskState =
         && TaskTableMode.workspace model.Workspace.TableMode model.Policy = Ok request.Table
         && not (Preparation.blocksTasks model.Workspace.Preparation)
         && (model.Workspace.Cards
-            |> List.exists (fun card -> card.Id = request.TaskId && card.Instruction = request.Instruction))
+            |> List.exists (fun card ->
+                card.Id = request.TaskId
+                && TaskWorkspace.motionPrompt card = request.Instruction))
         && (model.Arms.Telemetry
             |> Option.exists (fun arms ->
                 arms.Generation = request.Generation
@@ -166,6 +168,25 @@ module TaskState =
           Accepted = false
           PlanningRejections = 0 }
 
+    let private rejectionLimit (work: TaskWorkspace) =
+        match work.Run with
+        | Some run when run.Strategy = ObserveMoveHold -> work.CycleGuards["rejection_count"]
+        | _ -> 3
+
+    let private solvedJointLimits (model: Model) =
+        let settings = BackendSettings.load ()
+
+        let limit taskLimit jetsonLimit =
+            if model.Operator.JetsonNamedPoses then
+                min taskLimit jetsonLimit
+            else
+                taskLimit
+
+        {| velocity = limit settings.JointVelocity settings.PoseVelocity
+           acceleration = limit settings.JointAcceleration settings.PoseAcceleration
+           tip = limit settings.TipSpeed settings.PoseTipSpeed
+           elbow = model.Settings.TableReadyElbowRadPerSec |}
+
     let private beginTask previewFirst ids (model: Model) =
         let jetson = model.Operator.JetsonNamedPoses
 
@@ -185,6 +206,11 @@ module TaskState =
             fail
                 "Axol Cosmos execution requires Continuous task mode, a streaming Cartesian policy and an enabled tabletop height."
                 model
+        | _ :: _, _, _ when
+            model.Workspace.CycleGuards <> CycleGuardSettings.defaults
+            && not model.Workspace.TaskGuardLimitsSupported
+            ->
+            fail "Update the Jetson adapter and reconnect before using custom task guard thresholds." model
         | _ :: _, _, _ when
             model.Workspace.ProgressGuards <> TaskProgressGuards.defaults
             && not model.Workspace.ProgressGuardsSupported
@@ -310,7 +336,8 @@ module TaskState =
                            Some(TaskProgressGuards.wire work.ProgressGuards)
                        else
                            None)
-                     task = card.Instruction
+                     task_constraints_version = (if OperatorPolicy.armsReady model then Some 1 else None)
+                     task = TaskWorkspace.motionPrompt card
                      max_seconds = card.LimitSeconds
                      minimum_tip_height = run.MinimumTipHeight
                      tip_height_version = Axol.Motion.SurfacePolicy.Version
@@ -336,7 +363,21 @@ module TaskState =
                        else
                            None)
                      endpoint_hold_version = (if run.Strategy = ObserveMoveHold then Some 2 else None)
-                     endpoint_tolerance_version = (if run.Strategy = ObserveMoveHold then Some 1 else None)
+                     endpoint_tolerance_version =
+                      (if run.Strategy = ObserveMoveHold then
+                           Some(
+                               if work.CycleGuards <> CycleGuardSettings.defaults then 4
+                               elif work.EndpointPositionMm = 3 then 2
+                               else 3
+                           )
+                       else
+                           None)
+                     task_guard_limits = work.CycleGuards
+                     endpoint_position_tolerance_mm =
+                      (if run.Strategy = ObserveMoveHold then
+                           Some work.EndpointPositionMm
+                       else
+                           None)
                      endpoint_joint_tolerance_degrees =
                       (if run.Strategy = ObserveMoveHold then
                            Some model.Settings.EndpointJointToleranceDegrees
@@ -345,34 +386,21 @@ module TaskState =
                      continuity_version = (if run.Stitching then Some 1 else None)
                      solved_joint_version =
                       (if
-                           not jetson
-                           && (work.MotionReady = ServiceCartesianContinuous
-                               || work.MotionReady = ServiceSingleChunk)
+                           (work.MotionReady = ServiceCartesianContinuous
+                            || work.MotionReady = ServiceSingleChunk)
                        then
                            Some 1
                        else
                            None)
                      solved_joint_limits =
                       (if
-                           not jetson
-                           && (work.MotionReady = ServiceCartesianContinuous
-                               || work.MotionReady = ServiceSingleChunk)
+                           (work.MotionReady = ServiceCartesianContinuous
+                            || work.MotionReady = ServiceSingleChunk)
                        then
-                           let settings = BackendSettings.load ()
-
-                           Some
-                               {| velocity = settings.JointVelocity
-                                  acceleration = settings.JointAcceleration
-                                  tip = settings.TipSpeed
-                                  elbow = model.Settings.TableReadyElbowRadPerSec |}
+                           Some(solvedJointLimits model)
                        else
                            None)
-                     jetson_cartesian_version = (if jetson then Some 1 else None)
-                     desktop_plan_version =
-                      (if not jetson && OperatorPolicy.armsReady model then
-                           Some 1
-                       else
-                           None)
+                     desktop_plan_version = (if OperatorPolicy.armsReady model then Some 1 else None)
                      cartesian_execution_version =
                       (if
                            work.MotionReady = ServiceSingleChunk
@@ -554,7 +582,14 @@ module TaskState =
                 Verification = verification
                 Accepted = (run.Accepted && not stationary) }
             model,
-        [ VerifyTask(run.Id, id, stationary, model.Workspace.VerifierUrl, model.Workspace.VerifierModel, card.DoneWhen) ]
+        [ VerifyTask(
+              run.Id,
+              id,
+              stationary,
+              model.Workspace.VerifierUrl,
+              model.Workspace.VerifierModel,
+              TaskWorkspace.completionCondition card.Instruction card.DoneWhen
+          ) ]
 
     let private visualizationWire (value: JsonElement) (model: Model) =
         match TaskWorkspace.visualizationRequest model.Workspace.Visualization with
@@ -744,6 +779,11 @@ module TaskState =
                                         | _ -> false) }
                         Workspace =
                             { model.Workspace with
+                                TaskGuardLimitsSupported =
+                                    supported
+                                    && (match value.TryGetProperty "task_guard_limits_version" with
+                                        | true, n when n.ValueKind = JsonValueKind.Number -> n.TryGetInt32() = (true, 1)
+                                        | _ -> false)
                                 ProgressGuardsSupported =
                                     supported
                                     && (match value.TryGetProperty "progress_guards_version" with
@@ -752,14 +792,17 @@ module TaskState =
                                 RobotReady = supported
                                 CartesianSupported =
                                     supported
-                                    && (match
-                                            value.TryGetProperty "named_pose_backend",
-                                            value.TryGetProperty "solved_joint_version"
-                                        with
-                                        | (true, backend), _ when backend.ValueKind = JsonValueKind.True -> true
-                                        | _, (true, version) ->
-                                            version.ValueKind = JsonValueKind.Number && version.GetInt32() = 1
+                                    && (match value.TryGetProperty "solved_joint_version" with
+                                        | true, v -> v.ValueKind = JsonValueKind.Number && v.TryGetInt32() = (true, 1)
                                         | _ -> false)
+                                    && (match value.TryGetProperty "named_pose_backend" with
+                                        | true, v when v.ValueKind = JsonValueKind.True ->
+                                            match value.TryGetProperty "jetson_workstation_clearance_version" with
+                                            | true, version ->
+                                                version.ValueKind = JsonValueKind.Number
+                                                && version.TryGetInt32() = (true, 1)
+                                            | _ -> false
+                                        | _ -> true)
                                     && (match value.TryGetProperty "cartesian_execution_version" with
                                         | true, v -> v.ValueKind = JsonValueKind.Number && v.GetInt32() = 1
                                         | _ -> false)
@@ -781,10 +824,17 @@ module TaskState =
                                             version.ValueKind = JsonValueKind.Number
                                             && tolerance.ValueKind = JsonValueKind.Number
                                             ->
-                                            version.GetInt32() = 1
-                                            && abs (
-                                                tolerance.GetDouble() - model.Settings.EndpointJointToleranceDegrees
-                                            ) < 1e-9
+                                            version.GetInt32() = 2
+                                            && (match value.TryGetProperty "task_constraints_version" with
+                                                | true, v when
+                                                    v.ValueKind = JsonValueKind.Number && v.TryGetInt32() = (true, 1)
+                                                    ->
+                                                    EndpointJointTolerance.create (tolerance.GetDouble()) |> Result.isOk
+                                                | _ ->
+                                                    abs (
+                                                        tolerance.GetDouble()
+                                                        - model.Settings.EndpointJointToleranceDegrees
+                                                    ) < 1e-9)
                                         | _ -> false)
                                 CartesianContinuitySupported =
                                     supported
@@ -831,6 +881,25 @@ module TaskState =
                         current
 
                 match text "kind" value with
+                | "task_begun" when
+                    not run.Returning
+                    && OperatorPolicy.armsReady model
+                    && (match value.TryGetProperty "task_constraints" with
+                        | true, policy when policy.ValueKind = JsonValueKind.Object ->
+                            not (
+                                match policy.TryGetProperty "version", policy.TryGetProperty "run_id" with
+                                | (true, version), (true, id) ->
+                                    version.ValueKind = JsonValueKind.Number
+                                    && version.TryGetInt32() = (true, 1)
+                                    && id.ValueKind = JsonValueKind.String
+                                    && id.GetString() = string run.Id
+                                | _ -> false
+                            )
+                        | _ -> true)
+                    ->
+                    fail
+                        "Robot did not acknowledge this run's task constraints. Update the adapter and reconnect."
+                        model
                 | "task_begun" when run.Returning -> updateRun { run with Accepted = true } model, []
                 | "task_begun" when
                     model.Workspace.ProgressGuards <> TaskProgressGuards.defaults
@@ -902,7 +971,7 @@ module TaskState =
                                   run.Id,
                                   id,
                                   model.Policy.Endpoint,
-                                  (currentCard run model).Instruction,
+                                  TaskWorkspace.motionPrompt (currentCard run model),
                                   obs.GetRawText(),
                                   cameras
                               ) ]
@@ -1017,8 +1086,11 @@ module TaskState =
                     else
                         let count = run.PlanningRejections + 1
 
-                        if count >= 3 && model.Workspace.ProgressGuards.Rejections then
-                            fail ("No feasible movement: three rejected cycles. " + text "reason" value) model
+                        if
+                            count >= rejectionLimit model.Workspace
+                            && model.Workspace.ProgressGuards.Rejections
+                        then
+                            fail ($"No feasible movement: {count} rejected cycles. " + text "reason" value) model
                         else
                             updateRun
                                 { run with
@@ -1066,10 +1138,13 @@ module TaskState =
 
                     if
                         stationary
-                        && next.PlanningRejections >= 3
+                        && next.PlanningRejections >= rejectionLimit model.Workspace
                         && model.Workspace.ProgressGuards.Rejections
                     then
-                        fail ("No motion started. Three consecutive plans were rejected. " + reason) model
+                        fail
+                            ($"No motion started. {next.PlanningRejections} consecutive plans were rejected. "
+                             + reason)
+                            model
                     else
                         let updated = updateRun next model
 
@@ -1296,10 +1371,129 @@ module TaskState =
             else
                 fail ("Invalid task response: " + error.Message) model
 
+    let cardFromForm (work: TaskWorkspace) =
+        match Int32.TryParse work.LimitText with
+        | true, seconds when
+            seconds >= 1
+            && seconds <= 600
+            && not (String.IsNullOrWhiteSpace work.Draft)
+            && work.Draft.Length <= 1000
+            && work.DoneWhen.Length <= 1000
+            ->
+            Ok
+                { Id = Guid.NewGuid()
+                  Instruction = work.Draft.Trim()
+                  DoneWhen = TaskWorkspace.completionCondition work.Draft work.DoneWhen
+                  LimitSeconds = seconds
+                  Mode = work.DraftMode
+                  Status = PendingTask
+                  Evidence = "" }
+        | _ -> Error "Enter a task (up to 1,000 characters) and a 1–600 second limit."
+
+    let private updateBackends action (model: Model) =
+        let p = model.Policy
+
+        let catalog entries selected =
+            let policy =
+                { p with
+                    Backends = entries
+                    Endpoint = selected
+                    BackendError = None
+                    BackendDraft = None }
+
+            if p.Endpoint = selected then
+                { model with Policy = policy }, [ SaveTaskWorkspace ]
+            else
+                let stage =
+                    if p.Stage = PolicyDisconnected then
+                        PolicyDisconnected
+                    else
+                        PolicyIdle
+
+                { model with
+                    Policy =
+                        { policy with
+                            Stage = stage
+                            SceneClear = false
+                            Message = "Policy backend changed." }
+                    Workspace =
+                        { model.Workspace with
+                            MotionReady = CheckingService
+                            Preview = None
+                            PreviewPlaying = false
+                            PreviewCompleted = false
+                            Visualization = NoVisualization } },
+                [ CancelTaskRequests; SaveTaskWorkspace; ProbeTaskMotion selected ]
+
+        let draft value =
+            { model with
+                Policy =
+                    { p with
+                        BackendDraft = value
+                        BackendError = None } },
+            []
+
+        if not (PolicyBackendSelection.canChange model) then
+            model, []
+        else
+            match action with
+            | SelectBackend url when p.Backends |> List.exists (fun item -> item.Url = url) -> catalog p.Backends url
+            | BeginBackendEdit existing ->
+                if existing then
+                    p.Backends
+                    |> List.tryFind (fun e -> e.Url = p.Endpoint)
+                    |> Option.map (fun e -> { Original = Some e.Url; Entry = e })
+                    |> draft
+                else
+                    draft (
+                        Some
+                            { Original = None
+                              Entry = { Name = ""; Url = "" } }
+                    )
+            | ChangeBackendName name ->
+                draft (
+                    p.BackendDraft
+                    |> Option.map (fun d ->
+                        { d with
+                            Entry = { d.Entry with Name = name } })
+                )
+            | ChangeBackendUrl url ->
+                draft (
+                    p.BackendDraft
+                    |> Option.map (fun d ->
+                        { d with
+                            Entry = { d.Entry with Url = url } })
+                )
+            | CancelBackendEdit -> draft None
+            | SaveBackend ->
+                match p.BackendDraft with
+                | None -> model, []
+                | Some d ->
+                    match PolicyEndpoint.validate p.Backends d.Original d.Entry with
+                    | Error why ->
+                        { model with
+                            Policy = { p with BackendError = Some why } },
+                        []
+                    | Ok entry ->
+                        let entries =
+                            match d.Original with
+                            | None -> p.Backends @ [ entry ]
+                            | Some old ->
+                                p.Backends
+                                |> List.map (fun existing -> if existing.Url = old then entry else existing)
+
+                        catalog entries entry.Url
+            | RemoveBackend ->
+                match p.Backends |> List.filter (fun entry -> entry.Url <> p.Endpoint) with
+                | first :: _ as rest -> catalog rest first.Url
+                | [] -> model, []
+            | SelectBackend _ -> model, []
+
     let rec update message (model: Model) =
         let work = model.Workspace
 
         match message with
+        | PolicyBackends action -> updateBackends action model
         | Preparation action -> PreparationState.update action model
         | (StartTaskFlow | StartSingleTask _ | PreviewContinuousTask _ | VisualizeTask _ | PreviewTrainingReadyPose | ResumeTask | ExecuteTaskPreview | ReturnToStart) when
             Preparation.blocksTasks work.Preparation
@@ -1358,18 +1552,9 @@ module TaskState =
                     PreviewPlaying = work.PreviewPlaying && show }
                 model
         | ShowRawActionsChanged show -> save { work with ShowRawActions = show } model
-        | TaskDraftChanged value ->
-            { model with
-                Workspace = { work with Draft = value } },
-            []
-        | TaskConditionChanged value ->
-            { model with
-                Workspace = { work with DoneWhen = value } },
-            []
-        | TaskLimitChanged value ->
-            { model with
-                Workspace = { work with LimitText = value } },
-            []
+        | TaskDraftChanged value -> save { work with Draft = value } model
+        | TaskConditionChanged value -> save { work with DoneWhen = value } model
+        | TaskLimitChanged value -> save { work with LimitText = value } model
         | TipHeightEnabledChanged enabled when work.Run.IsNone ->
             { model with
                 Workspace =
@@ -1413,30 +1598,8 @@ module TaskState =
         | TaskCardModeChanged _ -> model, []
         | TaskModeChanged value -> save { work with DraftMode = value } model
         | AddTask ->
-            match Int32.TryParse work.LimitText with
-            | true, seconds when
-                seconds >= 1
-                && seconds <= 600
-                && not (String.IsNullOrWhiteSpace work.Draft)
-                && work.Draft.Length <= 1000
-                && work.DoneWhen.Length <= 1000
-                && work.Cards.Length < 200
-                ->
-                let condition =
-                    if String.IsNullOrWhiteSpace work.DoneWhen then
-                        work.Draft.Trim()
-                    else
-                        work.DoneWhen.Trim()
-
-                let card =
-                    { Id = Guid.NewGuid()
-                      Instruction = work.Draft.Trim()
-                      DoneWhen = condition
-                      LimitSeconds = seconds
-                      Mode = work.DraftMode
-                      Status = PendingTask
-                      Evidence = "" }
-
+            match cardFromForm work with
+            | Ok card when work.Cards.Length < 200 ->
                 save
                     { work with
                         Cards = work.Cards @ [ card ]
@@ -1477,7 +1640,11 @@ module TaskState =
                 save
                     { work with
                         Draft = card.Instruction
-                        DoneWhen = card.DoneWhen
+                        DoneWhen =
+                            (if card.DoneWhen = card.Instruction then
+                                 ""
+                             else
+                                 card.DoneWhen)
                         LimitText = string card.LimitSeconds
                         DraftMode = card.Mode
                         Visualization = NoVisualization
@@ -1516,7 +1683,7 @@ module TaskState =
                       Generation = arms.Generation
                       Epoch = arms.Epoch
                       ModelId = arms.ModelId
-                      Instruction = card.Instruction
+                      Instruction = TaskWorkspace.motionPrompt card
                       Endpoint = model.Policy.Endpoint
                       MinimumTipHeight = TaskWorkspace.minimumTipHeight work model.Policy |> Result.defaultValue None
                       TableMode = work.TableMode
@@ -1551,18 +1718,10 @@ module TaskState =
                           "task_visualize_observe"
                           {| request_id = string id
                              cameras = metadata.RootElement.Clone()
-                             solved_joint_version = (if model.Operator.JetsonNamedPoses then None else Some 1)
-                             solved_joint_limits =
-                              (if model.Operator.JetsonNamedPoses then
-                                   None
-                               else
-                                   let settings = BackendSettings.load ()
-
-                                   Some
-                                       {| velocity = settings.JointVelocity
-                                          acceleration = settings.JointAcceleration
-                                          tip = settings.TipSpeed
-                                          elbow = model.Settings.TableReadyElbowRadPerSec |})
+                             solved_joint_version = 1
+                             solved_joint_limits = solvedJointLimits model
+                             task_guard_limits = model.Workspace.CycleGuards
+                             endpoint_position_tolerance_mm = model.Workspace.EndpointPositionMm
                              preview_strategy =
                               (if request.Strategy = ObserveMoveHold then
                                    "observe_move_hold_v1"
@@ -1687,14 +1846,26 @@ module TaskState =
                 model
         | TaskCompletionModeChanged mode when work.Run.IsNone -> save { work with CompletionMode = mode } model
         | TaskCompletionModeChanged _ -> model, []
+        | CycleGuardChanged(key, value) when
+            work.Run.IsNone
+            && (CycleGuardSettings.controls
+                |> List.exists (fun (name, _, choices, _) -> name = key && List.contains value choices))
+            ->
+            save
+                { work with
+                    CycleGuards = Map.add key value work.CycleGuards }
+                model
+        | CycleGuardChanged _ -> model, []
+        | EndpointPositionChanged mm when work.Run.IsNone && (mm = 3 || mm = 4) ->
+            save { work with EndpointPositionMm = mm } model
+        | EndpointPositionChanged _ -> model, []
         | TaskProgressGuardsChanged guards when work.Run.IsNone -> save { work with ProgressGuards = guards } model
         | TaskProgressGuardsChanged _ -> model, []
         | TaskStrategyChanged strategy when work.Run.IsNone ->
-            { model with
-                Workspace =
-                    { work with
-                        CartesianStrategy = strategy } },
-            []
+            save
+                { work with
+                    CartesianStrategy = strategy }
+                model
         | TaskStrategyChanged _
         | CycleEvidenceWritten(Ok()) -> model, []
         | CycleEvidenceWritten(Error error) ->
@@ -1806,8 +1977,8 @@ module TaskState =
                         else
                             0
 
-                    if count >= 3 && work.ProgressGuards.Rejections then
-                        fail ("No movement route accepted after three planning attempts. " + error) model
+                    if count >= rejectionLimit work && work.ProgressGuards.Rejections then
+                        fail ($"No movement route accepted after {count} planning attempts. " + error) model
                     else
                         let next =
                             updateRun
@@ -1852,29 +2023,6 @@ module TaskState =
                     next,
                     effects
                     |> List.map (function
-                        | SubmitDesktopTask(r, o, _, _, latency, elapsed) when model.Operator.JetsonNamedPoses ->
-                            let decode row =
-                                Axol.Motion.CartesianActions.decode row |> Result.defaultWith invalidOp
-
-                            let anchor = decode prediction.InputState
-
-                            let targets =
-                                prediction.Actions
-                                |> List.map (
-                                    decode
-                                    >> Axol.Motion.CartesianActions.absolute anchor
-                                    >> Axol.Motion.CartesianActions.encode
-                                )
-
-                            command
-                                r
-                                "task_predict"
-                                {| run_id = string r
-                                   observation_id = string o
-                                   cartesian = prediction.Cartesian.Value
-                                   tool_targets = targets
-                                   latency_budget = latency
-                                   inference_seconds = elapsed |}
                         | SubmitDesktopTask(r, o, g, _, latency, elapsed) ->
                             SubmitCartesianTask(r, o, g, prediction, latency, elapsed)
                         | effect -> effect)
@@ -1950,18 +2098,7 @@ module TaskState =
                                 Latency = samples
                                 Cycle = CyclePlanning id }
                             model,
-                        [ match message with
-                          | DesktopTaskInferenceReady _ ->
-                              SubmitDesktopTask(run.Id, id, run.Generation, actions, budget, seconds)
-                          | _ ->
-                              command
-                                  run.Id
-                                  "task_predict"
-                                  {| run_id = string run.Id
-                                     observation_id = string id
-                                     actions = actions
-                                     latency_budget = budget
-                                     inference_seconds = seconds |} ]
+                        [ SubmitDesktopTask(run.Id, id, run.Generation, actions, budget, seconds) ]
                 | _ -> model, []
             | _ -> model, []
         | TaskVerificationReady(runId, request, stationary, seconds, result) ->
@@ -2287,12 +2424,6 @@ module TaskState =
                             ModelLedSupported = false
                             MeasuredLinks = [] } },
                 [ CancelTaskRequests ]
-        | PolicyEndpointChanged _ ->
-            { model with
-                Workspace =
-                    { model.Workspace with
-                        MotionReady = NotChecked } },
-            [ SaveTaskWorkspace ]
         | PolicyTableHeightChanged _
         | PolicyTableFootprintChanged _ when model.Workspace.Run.IsSome ->
             let stopped, effects =
@@ -2406,58 +2537,42 @@ module TaskEffects =
 
         let next, effects =
             match message with
+            | Operator(StartOperatorDraft | PreviewOperatorDraft) when updated.Workspace.Run.IsSome -> updated, []
             | Operator StartOperatorDraft
             | Operator PreviewOperatorDraft ->
-                let draft = updated.Workspace
-                let instruction = draft.Draft.Trim()
+                let work = updated.Workspace
 
-                let condition =
-                    if String.IsNullOrWhiteSpace draft.DoneWhen then
-                        instruction
+                match TaskState.cardFromForm work with
+                | Error reason ->
+                    { updated with
+                        Workspace = { work with Notice = reason } },
+                    []
+                | Ok requested ->
+                    let current =
+                        work.Cards
+                        |> List.tryFind (fun card ->
+                            Some card.Id = work.FormTaskId
+                            && card.Instruction = requested.Instruction
+                            && card.DoneWhen = requested.DoneWhen
+                            && card.Mode = requested.Mode
+                            && card.LimitSeconds = requested.LimitSeconds
+                            && card.Status <> CompleteTask)
+                        |> Option.defaultValue requested
+
+                    let history =
+                        work.Cards |> List.filter (fun card -> Some card.Id <> work.FormTaskId)
+
+                    let prepared =
+                        { updated with
+                            Workspace =
+                                { work with
+                                    FormTaskId = Some current.Id
+                                    Cards = history @ [ current ] } }
+
+                    if message = Operator PreviewOperatorDraft then
+                        TaskState.update (VisualizeTask current.Id) prepared
                     else
-                        draft.DoneWhen.Trim()
-
-                let limit =
-                    match Int32.TryParse draft.LimitText with
-                    | true, value -> value
-                    | _ -> -1
-
-                let existing =
-                    draft.Cards
-                    |> List.tryFind (fun card ->
-                        card.Instruction = instruction
-                        && card.DoneWhen = condition
-                        && card.Mode = draft.DraftMode
-                        && card.LimitSeconds = limit
-                        && card.Status <> CompleteTask)
-
-                let queued, effects =
-                    if existing.IsSome then
-                        updated, []
-                    else
-                        TaskState.update AddTask updated
-
-                if existing.IsNone && queued.Workspace.Cards.Length = draft.Cards.Length then
-                    queued, effects
-                else
-                    let card =
-                        existing |> Option.defaultWith (fun () -> List.last queued.Workspace.Cards)
-
-                    let next, more =
-                        if message = Operator PreviewOperatorDraft then
-                            let retained =
-                                { queued with
-                                    Workspace =
-                                        { queued.Workspace with
-                                            Draft = draft.Draft
-                                            DoneWhen = draft.DoneWhen
-                                            LimitText = draft.LimitText } }
-
-                            TaskState.update (VisualizeTask card.Id) retained
-                        else
-                            OperatorControls.update (RequestOperator(StartOperatorTask card.Id)) queued
-
-                    next, effects @ more
+                        OperatorControls.update (RequestOperator(StartOperatorTask current.Id)) prepared
             | Operator action -> OperatorControls.update action updated
             | Work(TaskCommandQueued(id, kind, Error reason)) when
                 kind.StartsWith("task_operator_", StringComparison.Ordinal)
@@ -2476,7 +2591,13 @@ module TaskEffects =
             | Work action -> TaskState.update action updated
             | _ -> TaskState.observeLegacy message model updated
 
-        let next, operatorEffects = OperatorControls.synchronize message next
+        let operatorMessage =
+            match message with
+            | Work(PolicyBackends _) when next.Policy.Endpoint <> model.Policy.Endpoint ->
+                PolicyEndpointChanged next.Policy.Endpoint
+            | _ -> message
+
+        let next, operatorEffects = OperatorControls.synchronize operatorMessage next
         let next, preparationEffects = PreparationState.synchronize next
         // Recheck joint-step bindings after operator/workspace transitions too.
         let nudgeMessage =
@@ -2559,7 +2680,7 @@ module TaskEffects =
                             let! result = services.PredictPreview(id, endpoint, instruction, observation, cameras)
 
                             match result with
-                            | Ok p when p.Cartesian.IsSome && not next.Operator.JetsonNamedPoses ->
+                            | Ok p when p.Cartesian.IsSome ->
                                 try
                                     let! chunk =
                                         System.Threading.Tasks.Task.Run(fun () ->
@@ -2576,11 +2697,9 @@ module TaskEffects =
                 use observed = JsonDocument.Parse state
 
                 let desktop =
-                    [ "desktop_plan_version"; "jetson_cartesian_version" ]
-                    |> List.exists (fun name ->
-                        match observed.RootElement.TryGetProperty(name: string) with
-                        | true, value -> value.GetInt32() = 1
-                        | _ -> false)
+                    match observed.RootElement.TryGetProperty("desktop_plan_version") with
+                    | true, value -> value.GetInt32() = 1
+                    | _ -> false
 
                 Cmd.OfTask.perform
                     (fun () -> services.Predict(run, endpoint, instruction, state, cameras))
@@ -2594,12 +2713,7 @@ module TaskEffects =
                                     run,
                                     observation,
                                     seconds,
-                                    result
-                                    |> Result.bind (fun p ->
-                                        if p.Cartesian.IsSome then
-                                            Error "Cartesian execution requires the desktop task adapter"
-                                        else
-                                            Ok(p.InputState, p.Actions))
+                                    Error "Reconnect for workstation trajectory clearance."
                                 )
                             ))
             | RecordCycleReceipt raw ->

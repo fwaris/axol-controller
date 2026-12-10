@@ -70,6 +70,20 @@ class WorkstationPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observed jaw targets"):
             preflight(self.model, self.message())
 
+    def test_selected_limits_match_in_workstation_and_final_plan(self):
+        from task_completion import task_constraints, CYCLE_DEFAULTS
+        from sequential_cycle import progress_guards
+        action=self.request["action"]
+        limits=dict(CYCLE_DEFAULTS, stable_ms=300, extra_body_mm=2, start_joint_mdeg=250)
+        action["task_constraints"]=task_constraints(dict(action,id=action["run_id"],
+            progress_guards=progress_guards(None),task_guard_limits=limits,endpoint_position_tolerance_mm=4),
+            self.model.id,1.,2.,500,6.)
+        self.compare()
+        stale=self.message()
+        stale["request"]["start"][0]+=float(np.radians(.35))
+        with self.assertRaisesRegex(ValueError,"observe and predict again"):
+            preflight(self.model,stale)
+
     def test_progress_forecast_uses_history_and_operator_guards(self):
         from sequential_cycle import describe, forecast_progress, progress_guards
         state = self.request["action"]["state"]
@@ -104,6 +118,34 @@ class WorkstationPreflightTests(unittest.TestCase):
             forecast_progress(self.model, action, plan)
         guards["reversing"] = False
         forecast_progress(self.model, action, plan)
+
+    def test_task_constraints_follow_jetson_overrides_and_reject_mismatch(self):
+        from task_completion import task_constraints
+        from sequential_cycle import progress_guards
+        action = self.request["action"]
+        guards = dict(progress_guards(None), negligible=False)
+        policy = task_constraints(dict(action, id=action["run_id"], progress_guards=guards),
+                                  self.model.id, .70, 1.7, 1350, 4.)
+        action["task_constraints"] = policy
+        self.compare()
+        self.assertEqual(.70, policy["endpoint"]["joint_deg"])
+        self.assertFalse(policy["progress"]["negligible"])
+        for key, value in (("run_id", "stale"), ("model_id", "other"), ("floor_m", .01)):
+            altered = copy.deepcopy(self.message())
+            altered["request"]["action"]["task_constraints"][key] = value
+            with self.assertRaisesRegex(ValueError, "constraints changed"):
+                preflight(self.model, altered)
+        stale = copy.deepcopy(self.message())
+        stale["request"]["start"][0] += float(np.radians(.51))
+        with self.assertRaisesRegex(ValueError, "observe and predict again"):
+            preflight(self.model, stale)
+        deadline = copy.deepcopy(self.message())
+        deadline["request"]["action"]["task_remaining_s"] = .1
+        with self.assertRaisesRegex(ValueError, "Task deadline"):
+            preflight(self.model, deadline)
+        policy["cycle"]["max_travel_m"] *= 2
+        with self.assertRaisesRegex(ValueError, "Unsupported effective"):
+            preflight(self.model, self.message())
 
     def test_stale_revision_joint_limit_floor_and_age_reject(self):
         message = self.message()

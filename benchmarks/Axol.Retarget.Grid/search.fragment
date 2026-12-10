@@ -1,0 +1,69 @@
+
+        let nativeGrid chain (seed: float list) (tool: ToolAction) =
+            let packed = pack chain
+            let limits = Geometry.limits chain
+            let p,q = tool.Pose.Position,tool.Pose.Orientation
+            let request =
+                [p.X;p.Y;p.Z;q.W;q.X;q.Y;q.Z] @ seed
+                @ (List.map _.Lower limits) @ (List.map _.Upper limits) |> List.toArray
+            let step = TaskSurfaceRetarget.pathReserve
+            let levels = 1 + int (round (TaskSurfaceRetarget.maximumLift / step))
+            let results = Array.zeroCreate (levels*5*10)
+            let gpuTimer = Stopwatch.StartNew()
+            gpuCalls <- gpuCalls + 1
+            let status =
+                use slot = acquireSlot ()
+                grid_run(packed, packed.Length / 11, request, levels, step, results)
+            gpuSeconds <- gpuSeconds + gpuTimer.Elapsed.TotalSeconds
+            if status <> 0 then invalidOp $"CUDA retarget kernel failed with {status}"
+            seq {
+                for i in 0..levels*5-1 do
+                    let o = i*10
+                    if results[o] <= options.PositionTolerance && results[o+1] <= options.OrientationTolerance then
+                        let joints = results[o+3..o+9] |> Array.toList
+                        let actual = Geometry.forward chain joints
+                        let dz = float (i/5) * step
+                        let raised = Geometry.add p (Geometry.v 0. 0. dz)
+                        let residual = Geometry.norm (Geometry.subtract actual.Position raised)
+                        let degrees = angle actual.Orientation q * 180. / Math.PI
+                        if residual <= options.PositionTolerance && degrees <= options.OrientationTolerance*180./Math.PI then
+                            yield joints @ [tool.Jaw], (Geometry.norm (Geometry.subtract actual.Position p)*1000.,degrees)
+            }
+
+        let clock = Stopwatch.StartNew()
+        let withClearance _ (seed: float list) (target: DualToolAction) =
+            if clock.Elapsed.TotalSeconds >= TaskSurfaceRetarget.ikBudgetSeconds then Error "GPU retarget budget expired"
+            else
+                let candidates chain offset (tool: ToolAction) =
+                    seq {
+                        if Environment.GetEnvironmentVariable "REPLAY_GRID" = "fallback" then
+                            let p,q = tool.Pose.Position,tool.Pose.Orientation
+                            let output = Array.zeroCreate 7
+                            let side = if offset = 0 then "left_gripper" else "right_gripper"
+                            let status = primary((Option.get scene).UrdfPath,side,List.toArray seed[offset..offset+6],[|p.X;p.Y;p.Z;q.W;q.X;q.Y;q.Z|],output)
+                            if status < 0 then invalidOp "Rust primary IK could not load the recorded chain"
+                            if status = 0 then
+                                let joints = Array.toList output
+                                let pose = Geometry.forward chain joints
+                                let mm = Geometry.norm (Geometry.subtract pose.Position p) * 1000.
+                                let deg = angle pose.Orientation q * 180. / Math.PI
+                                if mm <= options.PositionTolerance*1000. && deg <= options.OrientationTolerance*180./Math.PI then
+                                    yield joints @ [tool.Jaw], (mm,deg)
+                        yield! nativeGrid chain seed[offset..offset+6] tool
+                    }
+                    |> Seq.takeWhile (fun _ -> clock.Elapsed.TotalSeconds < TaskSurfaceRetarget.ikBudgetSeconds)
+                    |> Seq.filter (fun (q,_) ->
+                        token.ThrowIfCancellationRequested()
+                        let row = if offset=0 then q @ seed[8..] else seed[..7] @ q
+                        checkEdge seed row |> Result.isOk)
+                    |> Seq.cache
+                let ls = candidates left 0 target.Left
+                let rs = candidates right 8 target.Right
+                seq {
+                    for l,le in ls do
+                        for r,re in rs do
+                            let row = l @ r
+                            if checkEdge seed row |> Result.isOk then yield row,(le,re)
+                }
+                |> Seq.tryHead
+                |> function Some row -> Ok row | None -> Error "No GPU retarget candidate passed FK and the full arm edge checks"

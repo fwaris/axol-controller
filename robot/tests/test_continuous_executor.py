@@ -14,18 +14,19 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
     prepare=fixtures.OperatorTests.prepare
     refresh_task_cameras=fixtures.OperatorTests.refresh_task_cameras
 
-    async def begin(self, *, desktop=False, continuous=True, cartesian=False, observation_retry=False, sequential=False, solved=False):
+    async def begin(self, *, desktop=False, continuous=True, cartesian=False, observation_retry=False, sequential=False, solved=False, selected_guards=None):
         if desktop: await self.c.planner_warmup
         token=await self.prepare('arms',True);self.refresh_task_cameras();run=str(uuid.uuid4())
         from tip_height import VERSION, MARGIN, GEOMETRY_ID
         height=dict(minimum_tip_height=-.5,tip_height_version=VERSION,gripper_surface_margin=MARGIN,gripper_surface_geometry=GEOMETRY_ID) if solved else {}
-        reply=await self.send('task_begin',run_id=run,source_epoch=self.c.state.epoch,**height,
+        reply=await self.send('task_begin',task_constraints_version=1 if desktop else None,run_id=run,source_epoch=self.c.state.epoch,**height,
             mode='continuous' if continuous else 'reviewed',
             execution_intent='continuous' if continuous else 'one_chunk',
             execution_strategy='observe_move_hold_v1' if sequential else None,
             sequential_cycle_version=2 if sequential else None,
             endpoint_hold_version=2 if sequential else None,
-            endpoint_tolerance_version=1 if sequential else None,
+            endpoint_tolerance_version=(4 if selected_guards is not None else 2) if sequential else None,
+            task_guard_limits=selected_guards, endpoint_position_tolerance_mm=4 if selected_guards is not None else 3,
             endpoint_joint_tolerance_degrees=self.c.tasks.endpoint_joint_tolerance if sequential else None,
             continuity_version=1 if continuous and not sequential else None, desktop_plan_version=1 if desktop else None,
             solved_joint_version=1 if solved else None,
@@ -37,6 +38,17 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             joint_target_policy='range_margin_10pct_v1',operator_token=token,table_mode='model_led',workspace=None,
             max_seconds=120,task='Move left hand')
         self.assertTrue(reply['ok'],reply['error']);return run
+
+    async def test_custom_guards_bind_to_real_task_handshake(self):
+        from task_completion import CYCLE_DEFAULTS
+        limits=dict(CYCLE_DEFAULTS,travel_mm=20,pose_gap_ms=50,stable_ms=300,extra_body_mm=2)
+        await self.begin(desktop=True,cartesian=True,sequential=True,solved=True,selected_guards=limits)
+        contract=self.c.tasks.run["task_constraints"]
+        self.assertEqual(limits,contract["task_guard_limits"])
+        self.assertEqual(4,contract["endpoint"]["position_mm"])
+        self.assertEqual(.30,contract["endpoint"]["stable_s"])
+        self.assertEqual(.020,contract["cycle"]["max_travel_m"])
+        self.c.tasks.require_current_constraints()
 
     async def capture(self,run):
         await self.c.read_state();reply=await self.send('task_observe',run_id=run,cameras=self.refresh_task_cameras())
@@ -119,6 +131,10 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1,len(sent))
             return sent[0]
 
+        deferred = not solved and not cartesian
+        if deferred:
+            del hello["actions"]
+            hello["deferred_native_version"] = 1
         class Socket:
             async def send(self, value):
                 sent.append(json.loads(value))
@@ -129,12 +145,20 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
                 context = sent[0]
                 assert context["ok"], context
                 assert 0 < context['planning_budget_seconds'] <= 20., context
-                plan = await payload(json.loads(context["request"]))
+                request = json.loads(context["request"])
+                if deferred:
+                    assert "actions" not in request["action"]
+                    request["action"]["actions"] = rows
+                plan = await payload(request)
                 if change is not None:
                     change(plan)
                 if before_upload is not None:
                     await before_upload()
-                return gzip.compress(json.dumps(plan, allow_nan=False).encode())
+                packed = gzip.compress(json.dumps(plan, allow_nan=False).encode())
+                if deferred:
+                    evidence=json.dumps(dict(request=json.dumps(request,separators=(",",":")))).encode()
+                    return len(evidence).to_bytes(4,"little") + evidence + packed
+                return packed
 
         await self.c.tasks.serve_desktop(Socket(), "simulation", lambda: True)
         self.assertGreaterEqual(len(sent), 1)
@@ -214,6 +238,23 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
         plan = self.c.state.plan
         self.assertEqual([], plan["source_row_samples"])
         np.testing.assert_allclose(np.asarray(plan["path16"])[:,[7,15]], np.tile(np.asarray(obs["state"])[[7,15]], (len(plan["path16"]),1)))
+
+    async def test_task_start_freezes_actual_jetson_limits_for_each_offer(self):
+        self.c.tasks.endpoint_joint_tolerance = .75
+        run = await self.begin(desktop=True, sequential=True, solved=True)
+        snapshot = copy.deepcopy(self.c.tasks.run["task_constraints"])
+        self.assertEqual(.75, snapshot["endpoint"]["joint_deg"])
+        self.assertEqual(.75, snapshot["endpoint"]["orientation_deg"])
+        self.assertEqual(self.c.live_tracking_degrees, snapshot["measured"]["tracking_deg"])
+        self.assertEqual(self.c.remote_authority.timeout_ms, snapshot["measured"]["authority_ms"])
+        obs = await self.capture(run)
+        request, _ = self.c.tasks.desktop_template(obs, 0., self.now)
+        self.assertEqual(snapshot, request["action"]["task_constraints"])
+        self.assertEqual(snapshot["run_id"], run)
+        self.assertGreater(request["action"]["task_remaining_s"], 0.)
+        self.c.live_tracking_degrees += .1
+        with self.assertRaisesRegex(ValueError, "changed during the run"):
+            self.c.tasks.require_desktop_parent(None, request["action"])
 
     async def test_solved_one_chunk(self): await self.solved_cycle(False)
     async def test_solved_sequential(self): await self.solved_cycle(True,True)
@@ -664,6 +705,24 @@ class ContinuousExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.c.state.plan,parent)
         self.assertFalse(obs.get('consumed',False))
         self.assertIsNone(self.c.tasks.desktop_offer)
+
+    def test_committed_reference_uses_retimed_path_including_truncated_end(self):
+        from task_executor import committed_samples,refill_estimate
+        from task_trajectory import sample
+        ticks=np.arange(181)[:,None]
+        path=np.zeros((181,16))
+        path[:,2]=.1*(ticks[:,0]/180)**2
+        path[:,7]=1.-ticks[:,0]/180
+        plan=dict(id="repaired",duration=1.5,path16=path,velocity16=path*0,acceleration16=path*0)
+        ref=committed_samples(plan,2.,2.5,2.75)
+        self.assertEqual(ref["committed_steps"],4)
+        self.assertEqual(len(ref["samples"]),16)
+        for i,q in enumerate(ref["samples"]):
+            np.testing.assert_allclose(q,sample(plan,.5+i/15)[0])
+        self.assertIsNone(committed_samples(plan,2.,2.5,3.6))
+        self.assertIsNone(committed_samples(plan,2.,1.8,2.75))
+        self.assertEqual(refill_estimate([1.]*7,1.,.9)[1],"baseline")
+        self.assertEqual(refill_estimate([1.]*7+[3.],1.,.9),(3.75,"matched_p95"))
 
     def test_handoff_estimate_never_changes_authority_or_accepts_nonfinite_timing(self):
         from task_executor import handoff_delay

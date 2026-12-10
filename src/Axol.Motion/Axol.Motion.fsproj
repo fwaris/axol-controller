@@ -4,7 +4,7 @@
     <Compile Include="CollisionBounds.fs" />
     <Compile Include="NativeCollision.fs" /><Compile Include="SdkBodyCollision.fs" />
     <Compile Include="NativeFrames.fs" /><Compile Include="NativeIk.fs" />
-    <Compile Include="MotionModel.fs" />
+    <Compile Include="MotionModel.fs" /><Compile Include="SweptBody.fs" />
     <Compile Include="CartesianActions.fs" />
     <Compile Include="SurfaceClearance.fs" />
     <Compile Include="MotionGeometry.fs" />
@@ -43,6 +43,7 @@
     <Content Condition="$([MSBuild]::IsOSPlatform('Windows'))" Include="$(BackendRoot)/target/release/axol_camera.dll" Link="axol_camera.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Condition="$([MSBuild]::IsOSPlatform('OSX'))" Include="$(BackendRoot)/target/release/libaxol_camera.dylib" Link="libaxol_camera.dylib" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Condition="$([MSBuild]::IsOSPlatform('Linux'))" Include="$(BackendRoot)/target/release/libaxol_camera.so" Link="libaxol_camera.so" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Condition="!$([MSBuild]::IsOSPlatform('Windows'))" Include="$(BackendRoot)/target/release/axol-backend" Link="axol-backend" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Condition="$([MSBuild]::IsOSPlatform('Windows'))" Include="$(BackendRoot)/target/release/axol-backend.exe" Link="axol-backend.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <Target Name="BuildRustBackend" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">

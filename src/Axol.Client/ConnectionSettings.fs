@@ -19,7 +19,7 @@ module EndpointJointTolerance =
         if Double.IsFinite value && value >= 0.10 && value <= 1.00 then
             Ok(EndpointJointTolerance value)
         else
-            Error "Task endpoint joint tolerance must be between 0.10 and 1.00 degrees."
+            Error "Maximum endpoint angular error must be between 0.10 and 1.00 degrees."
 
     let require (value: float) : EndpointJointTolerance =
         create value
@@ -115,7 +115,7 @@ module ConnectionSettings =
             EndpointJointTolerance.create settings.EndpointJointToleranceDegrees
             |> Result.isError
         then
-            Error "Task endpoint joint tolerance must be between 0.10 and 1.00 degrees."
+            Error "Maximum endpoint angular error must be between 0.10 and 1.00 degrees."
         elif String.IsNullOrEmpty secrets.Password then
             Error "Enter the SSH password in Settings."
         elif not settings.SameSudoPassword && String.IsNullOrEmpty secrets.SudoPassword then

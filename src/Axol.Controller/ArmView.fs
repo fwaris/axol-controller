@@ -271,21 +271,21 @@ module ArmView =
                         jointRow model dispatch side joint (Result.isOk step && not released) ] ]
 
     let cosmosSettings (model: Model) dispatch : IView list =
-        [ button "Save Cosmos settings" true SaveArmSettings dispatch
-          label "Server URL"
+        [ label "Chat server URL"
           View.createWithKey
               "cosmos-base-url"
               TextBox.create
               [ TextBox.watermark "OpenAI-compatible /v1 base URL"
                 TextBox.text model.ArmWorkspace.Chat.BaseUrl
                 TextBox.onTextChanged (ArmChatBaseUrlChanged >> dispatch) ]
-          label "Model name"
+          label "Chat model name"
           View.createWithKey
               "cosmos-model"
               TextBox.create
               [ TextBox.watermark "Served model name"
                 TextBox.text model.ArmWorkspace.Chat.Model
-                TextBox.onTextChanged (ArmChatModelChanged >> dispatch) ] ]
+                TextBox.onTextChanged (ArmChatModelChanged >> dispatch) ]
+          button "Save chat settings" true SaveArmSettings dispatch ]
 
     let view (model: Model) dispatch : IView =
         let telemetry = model.Arms.Telemetry

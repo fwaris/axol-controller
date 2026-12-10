@@ -314,16 +314,61 @@ module TaskPlanningBudget =
 
         seconds
 
+    let remaining root elapsed =
+        let left = seconds root - elapsed
+
+        if not (Double.IsFinite elapsed) || elapsed < 0. || left <= 0. then
+            invalidOp "Desktop planning allowance expired; request a fresh observation"
+
+        left
+
+type CpuPlanningTiming =
+    { RunId: Guid
+      ObservationId: Guid
+      Preview: bool
+      Accepted: bool
+      PlanningMs: float
+      IkAndRetargetMs: float
+      PreflightMs: float }
+
 /// Cancellation resources stay at the IO boundary; callbacks retain run identity.
-type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
+type TaskServices(?planningTimed: TaskPlanningTiming -> unit, ?cpuTimed: CpuPlanningTiming -> unit) =
     let gate = obj ()
     let mutable current: (Guid * CancellationTokenSource) option = None
+
+    let recordCpuPlan run observation preview (timing: SolvedPreflight.Measurements) accepted =
+        let summary = timing.Summary
+
+        let sample =
+            { RunId = run
+              ObservationId = observation
+              Preview = preview
+              Accepted = accepted
+              PlanningMs = summary.planning_ms
+              IkAndRetargetMs = summary.ik_and_retarget_ms
+              PreflightMs = summary.workstation_preflight_ms }
+
+        cpuTimed |> Option.iter (fun report -> report sample)
+
+        try
+            CycleRecording.json
+                observation
+                "workstation-planning.json"
+                {| run_id = run
+                   observation_id = observation
+                   backend = "workstation_cpu"
+                   preview = preview
+                   accepted = accepted
+                   timings = timing.Summary |}
+        with :? IOException ->
+            ()
 
     let solvedChannelOrder =
         [ for side in [ "left"; "right" ] do
               for name in ArmPose.jointNames @ [ "gripper" ] do
                   yield side + "_" + name ]
 
+    let mutable acknowledgedConstraints: (Guid * JsonElement) option = None
     let mutable taskModel: (MotionModel * JsonElement) option = None
     let mutable offeredContext: (Guid * Guid * JsonElement * int64) option = None
 
@@ -361,6 +406,37 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
             with error ->
                 return Error error.Message
         }
+
+    member _.ObserveTaskStart(raw: string) =
+        if raw.Contains("task_begun", StringComparison.Ordinal) then
+            try
+                use doc = JsonDocument.Parse raw
+                let event = doc.RootElement
+
+                if
+                    event.ValueKind = JsonValueKind.Object
+                    && MotionJson.optional "kind" event
+                       |> Option.exists (fun k -> k.ValueKind = JsonValueKind.String && k.GetString() = "task_begun")
+                then
+                    let accepted =
+                        match MotionJson.optional "run_id" event, MotionJson.optional "task_constraints" event with
+                        | Some id, Some policy when
+                            id.ValueKind = JsonValueKind.String && policy.ValueKind = JsonValueKind.Object
+                            ->
+                            match id.TryGetGuid() with
+                            | true, run -> Some(run, policy.Clone())
+                            | _ -> None
+                        | _ -> None
+
+                    lock gate (fun () -> acknowledgedConstraints <- accepted)
+            with :? JsonException ->
+                ()
+
+    member internal _.RequireTaskConstraints(run, action) =
+        match lock gate (fun () -> acknowledgedConstraints), MotionJson.optional "task_constraints" action with
+        | Some(id, expected), Some received when id = run && JsonElement.DeepEquals(expected, received) -> ()
+        | _ ->
+            invalidOp "Jetson task constraints differ from the task-start acknowledgement. Stop and start a fresh task."
 
     member _.Cancel() =
         lock gate (fun () ->
@@ -405,6 +481,7 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                         "inference.json"
                         {| run_id = run
                            observation_id = cycle
+                           inference_ms = seconds * 1000.
                            stage = "inference"
                            seconds = seconds
                            recorded_at = DateTimeOffset.UtcNow
@@ -470,6 +547,8 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
 
         let token = currentToken run
 
+        let timing = SolvedPreflight.Measurements()
+
         let solve searchModel fraction =
             CartesianPlanner.solveJointChunkWithin fraction sequential searchModel state binding token
 
@@ -486,10 +565,28 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                    approach_fraction = approach
                    solved_count = rows.Length
                    rows = rows
-                   ik_seconds = Stopwatch.GetElapsedTime(began).TotalSeconds |}
+                   ik_seconds = timing.IkSeconds |}
 
         let chunk, residuals, reason, approach, _ =
-            SolvedPreflight.choose (defaultArg observedAt began) scene true obs sequential solve makeChunk token
+            let mutable accepted = false
+
+            try
+                let result =
+                    SolvedPreflight.chooseMeasured
+                        timing
+                        (defaultArg observedAt began)
+                        scene
+                        true
+                        obs
+                        sequential
+                        solve
+                        makeChunk
+                        token
+
+                accepted <- true
+                result
+            finally
+                recordCpuPlan run id true timing accepted
 
         CycleRecording.json
             id
@@ -498,14 +595,14 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                residuals_mm_deg = residuals
                approach_fraction = approach
                first_failure = reason
-               ik_seconds = Stopwatch.GetElapsedTime(began).TotalSeconds |}
+               ik_seconds = timing.IkSeconds |}
 
         chunk
 
     member _.PredictPreview(run, endpoint, instruction, observation, cameras) =
         PolicyClient.predictPreviewWithCancellation endpoint instruction observation cameras (token run)
 
-    member _.PlanTask
+    member this.PlanTask
         (
             run,
             observation,
@@ -572,7 +669,7 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                        generation = generation
                                        run_id = run
                                        observation_id = observation
-                                       actions = (if cartesian.IsSome then [] else actions)
+                                       deferred_native_version = (if cartesian.IsNone then Some 1 else None)
                                        solved_joint_version = (cartesian |> Option.map (fun _ -> 1))
                                        latency_budget = latency
                                        inference_seconds = inferenceSeconds
@@ -607,7 +704,9 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                             use reply = response
                             advance "planning" PlanningModel
                             let root = reply.RootElement
-                            let planningSeconds = TaskPlanningBudget.seconds root
+
+                            let planningSeconds =
+                                TaskPlanningBudget.remaining root (Stopwatch.GetElapsedTime(snapshotAt).TotalSeconds)
 
                             use planningBudget = CancellationTokenSource.CreateLinkedTokenSource budget.Token
                             planningBudget.CancelAfter(TimeSpan.FromSeconds planningSeconds)
@@ -655,9 +754,14 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                 invalidOp "Desktop task profile or mode changed"
 
                             let request =
-                                if quic then
+                                if quic || cartesian.IsNone then
                                     let template =
-                                        (System.Text.Json.Nodes.JsonNode.Parse(root.GetProperty("request").GetRawText())
+                                        (System.Text.Json.Nodes.JsonNode.Parse(
+                                            if quic then
+                                                root.GetProperty("request").GetRawText()
+                                            else
+                                                MotionJson.text (root.GetProperty "request")
+                                         )
                                          |> nonNull)
                                             .AsObject()
 
@@ -666,10 +770,11 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                     if cartesian.IsNone then
                                         action["actions"] <- JsonSerializer.SerializeToNode actions
 
-                                    action["latency_budget"] <-
-                                        JsonSerializer.SerializeToNode(
-                                            min 12. (latency + root.GetProperty("planning_latency").GetDouble())
-                                        )
+                                    if quic then
+                                        action["latency_budget"] <-
+                                            JsonSerializer.SerializeToNode(
+                                                min 12. (latency + root.GetProperty("planning_latency").GetDouble())
+                                            )
 
 
                                     template.ToJsonString()
@@ -679,6 +784,10 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                             do!
                                 System.Threading.Tasks.Task.Run(fun () ->
                                     use recorded = JsonDocument.Parse request
+                                    let action = recorded.RootElement.GetProperty "action"
+
+                                    this.RequireTaskConstraints(run, action)
+
                                     CycleRecording.json observation "planning-profile.json" profileEvidence
                                     CycleRecording.json observation "planning-request.json" recorded.RootElement)
 
@@ -722,7 +831,7 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                             then
                                                 invalidOp "Reconnect with a matching solved-joint adapter"
 
-                                            let started = Stopwatch.GetTimestamp()
+                                            let timing = SolvedPreflight.Measurements()
 
                                             let sequential =
                                                 MotionJson.optional "execution_strategy" action
@@ -764,27 +873,49 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                                        approach_fraction = approach
                                                        solved_count = rows.Length
                                                        rows = rows
-                                                       ik_seconds = Stopwatch.GetElapsedTime(started).TotalSeconds |}
+                                                       ik_seconds = timing.IkSeconds |}
 
                                             let plan, residuals, failed, approach, deadline =
-                                                SolvedPreflight.choose
-                                                    snapshotAt
-                                                    scene
-                                                    false
-                                                    document.RootElement
-                                                    sequential
-                                                    solve
-                                                    makeChunk
-                                                    planningBudget.Token
+                                                let mutable accepted = false
+
+                                                try
+                                                    let result =
+                                                        SolvedPreflight.chooseMeasured
+                                                            timing
+                                                            snapshotAt
+                                                            scene
+                                                            false
+                                                            document.RootElement
+                                                            sequential
+                                                            solve
+                                                            makeChunk
+                                                            planningBudget.Token
+
+                                                    accepted <- true
+                                                    result
+                                                finally
+                                                    recordCpuPlan run observation false timing accepted
 
                                             CycleRecording.json
                                                 observation
                                                 "solved-ik.json"
                                                 {| cartesian = binding
+                                                   run_id = run
+                                                   observation_id = observation
+                                                   parent_plan_id = parent
+                                                   ik_and_retarget_seconds = timing.IkSeconds
+                                                   closing_rows =
+                                                    if approach.IsSome then
+                                                        []
+                                                    else
+                                                        plan.GetProperty("rows").EnumerateArray()
+                                                        |> Seq.map (MotionJson.numbers 16)
+                                                        |> Seq.toList
+                                                        |> CartesianActions.closingRows scene state binding
                                                    residuals_mm_deg = residuals
                                                    approach_fraction = approach
                                                    first_failure = failed
-                                                   ik_seconds = Stopwatch.GetElapsedTime(started).TotalSeconds |}
+                                                   ik_seconds = timing.IkSeconds |}
 
                                             (plan, Some deadline)),
                                         planningBudget.Token
@@ -798,7 +929,7 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
 
                             let! payload =
                                 task {
-                                    if quic then
+                                    if quic || cartesian.IsNone then
                                         let header =
                                             JsonSerializer.SerializeToUtf8Bytes
                                                 {| version = 2
@@ -822,7 +953,10 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
 
                                         Array.Copy(header, 0, bytes, 4, header.Length)
                                         Array.Copy(packed, 0, bytes, 4 + header.Length, packed.Length)
-                                        do! socket.ConnectAsync(access.TaskEndpoint, planningBudget.Token)
+
+                                        if quic then
+                                            do! socket.ConnectAsync(access.TaskEndpoint, planningBudget.Token)
+
                                         return bytes
                                     else
                                         return packed
@@ -859,6 +993,8 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                            observation_id = observation
                                            uploaded = true
                                            application_bytes = payload.Length
+                                           transport = (if quic then "quic" else "livekit")
+                                           submission_roundtrip_ms = transferAndReceipt * 1000.
                                            submission_roundtrip_seconds = transferAndReceipt
                                            inference_seconds = inferenceSeconds
                                            elapsed_seconds = Stopwatch.GetElapsedTime(began).TotalSeconds |})
@@ -877,6 +1013,7 @@ type TaskServices(?planningTimed: TaskPlanningTiming -> unit) =
                                 observation
                                 "rejection.json"
                                 {| run_id = run
+                                   observation_id = observation
                                    stage = stage
                                    reason = MotionGeometry.errorText error
                                    elapsed_seconds = Stopwatch.GetElapsedTime(began).TotalSeconds |})

@@ -8,6 +8,23 @@ open Avalonia.Media
 open Axol.Client
 
 module PolicyView =
+    let backendSelector (model: Model) dispatch : IView =
+        let policy = model.Policy
+        let urls = policy.Backends |> List.map _.Url
+
+        ComboBox.create
+            [ ComboBox.name "PolicyBackendSelector"
+              ComboBox.dataItems (policy.Backends |> List.map _.Name)
+              ComboBox.selectedIndex (List.tryFindIndex ((=) policy.Endpoint) urls |> Option.defaultValue -1)
+              ComboBox.isEnabled (PolicyBackendSelection.canChange model)
+              ComboBox.onSelectedIndexChanged (
+                  (fun index ->
+                      if index >= 0 && index < urls.Length && urls[index] <> policy.Endpoint then
+                          dispatch (Work(PolicyBackends(SelectBackend urls[index])))),
+                  subPatchOptions = SubPatchOptions.OnChangeOf(urls, policy.Endpoint)
+              ) ]
+        :> IView
+
     let view (model: Model) dispatch : IView =
         let policy = model.Policy
 
@@ -88,12 +105,12 @@ module PolicyView =
                               if text <> policy.Task then
                                   dispatch (PolicyTaskChanged text)) ]
                     Button.create
-                        [ Button.content "Policy backend settings"
+                        [ Button.content "Motion policy settings"
                           Button.isEnabled (not moving)
-                          Button.onClick (fun _ ->
-                              BackendSettingsWindow.show model.Settings.Transport (model.Session.Stage = Offline)) ]
+                          Button.onClick (fun _ -> BackendSettingsWindow.showInference ()) ]
                     :> IView
-                    input "PolicyEndpoint" "Local model gateway" policy.Endpoint PolicyEndpointChanged
+                    label "Policy-serving backend"
+                    backendSelector model dispatch
                     label
                         "Table coordinates: robot-root metres, +x forward, +y left, +z up. Measure the entire table, including its nearest edge."
                     input
@@ -108,7 +125,10 @@ module PolicyView =
                         PolicyTableFootprintChanged
                     WrapPanel.create
                         [ WrapPanel.children
-                              [ button "Start fine-tuned model" (not moving) PolicyStartServer
+                              [ button
+                                    "Start local vLLM server"
+                                    (not moving && policy.Endpoint = PolicyEndpoint.defaultUrl)
+                                    PolicyStartServer
                                 button "Initialize policy + grippers" (ready && not moving) PolicyInitialize
                                 button "Observe + predict" canObserve PolicyObserve
                                 button "Check simulator playback" previewing PolicyCheckPreview ] ]

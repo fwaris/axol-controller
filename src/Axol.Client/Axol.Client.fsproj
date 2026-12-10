@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <InternalsVisibleTo Include="Axol.Client.Tests" />
+    <InternalsVisibleTo Include="Axol.Preflight.Replay" />
     <Compile Include="Domain.fs" />
     <Compile Include="Protocol.fs" />
     <Compile Include="Runtime.fs" />

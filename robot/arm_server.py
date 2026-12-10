@@ -440,6 +440,7 @@ class PlanningSession:
     def __init__(self, simulation, binding=None):
         self.simulation = simulation
         self.binding = binding
+        self.elbow_speed = None
         self.process = None
         self.lock = asyncio.Lock()
 
@@ -466,6 +467,8 @@ class PlanningSession:
     async def request(self, request, upload=None):
         if upload is not None:
             request = dict(request, desktop_bytes=len(upload))
+        if self.elbow_speed is not None:
+            request = dict(request, elbow_speed=self.elbow_speed)
         if self.binding is not None:
             request = dict(request, execution_binding=self.binding())
         async with self.lock:
@@ -975,6 +978,23 @@ class ArmController:
                 "model_id": self.backend.model.id, "joint_names": self.backend.model.names,
                 "simulation": self.backend.simulation, "plan": preview, "fault": state.fault, "reason": state.reason}
 
+    def apply_motion_guards(self, kind, message):
+        tracking = message.get("tracking_tenths")
+        endpoint = message.get("endpoint_degrees")
+        elbow = message.get("elbow_speed")
+        if (type(tracking) is not int or not 10 <= tracking <= 30
+                or type(endpoint) not in (int, float) or not .10 <= endpoint <= 1.
+                or type(elbow) not in (int, float) or elbow not in [i / 1000 for i in range(10, 51, 5)]):
+            raise ValueError("Invalid motion guard settings")
+        if self.tasks.run is not None or self.state.phase in ("planning", "moving"):
+            raise ValueError("Finish the active operation before applying motion guards")
+        if (kind in ("start", "task_operator_stereo_move", "task_operator_splay_move")
+                and elbow != self.planning_session.elbow_speed):
+            raise ValueError("Motion settings changed since preview; plan the move again")
+        self.live_tracking_degrees = tracking / 10
+        self.tasks.endpoint_joint_tolerance = endpoint
+        self.planning_session.elbow_speed = elbow
+
     async def handle(self, message):
         sequence = message.get("sequence", 0)
         error = None
@@ -994,19 +1014,34 @@ class ArmController:
             await self.tick()
             valid_session = True
             kind = message.get("kind")
+            guarded = isinstance(kind, str) and kind.startswith("guarded_")
+            if guarded:
+                kind = kind.removeprefix("guarded_")
+                if kind not in ("plan", "start", "task_begin", "task_return", "policy_review",
+                                "task_operator_preview", "task_operator_pose", "task_operator_stereo_review",
+                                "task_operator_stereo_move", "task_operator_splay_move", "task_preparation_start"):
+                    raise ValueError("Unsupported guarded operation")
+                message = dict(message, kind=kind)
             if "AXOL_JETSON_PREVIEW" in os.environ:
                 read_only = kind in ("stop", "status", "task_capabilities", "task_operator_table", "task_operator_preview")
+                if kind == "task_visualize_observe":
+                    read_only = message.get("solved_joint_version") == 1 and self.desktop_profile is not None
+                elif kind == "task_visualize_predict":
+                    read_only = isinstance(message.get("solved_chunk"), dict) and message.get("actions") is None and message.get("cartesian") is None
+                elif kind == "task_visualize_cancel":
+                    read_only = True
                 named_move = (kind in ("pulse", "task_freeze", "task_pause")
                               or kind == "task_operator_prepare" and message.get("mode") in ("arms", "wheels") and message.get("initialize_grippers") is False
                               or kind == "task_operator_pose" and message.get("destination") in ("vr_ready", "table_ready", "table_ready_splayed"))
-                local_task = (
+                cleared_task = (
                     kind == "task_operator_prepare" and message.get("mode") == "arms"
-                    and message.get("initialize_grippers") is True and message.get("jetson_cartesian_version") == 1
+                    and message.get("initialize_grippers") is True and message.get("solved_joint_version") == 1
                     and height_floor(message) is not None
-                    or kind == "task_begin" and message.get("jetson_cartesian_version") == 1
-                    or (self.tasks.run or {}).get("jetson_cartesian_version") == 1
-                    and kind in ("task_observe", "task_predict", "task_pulse"))
-                if not read_only and not (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") == "1" and (named_move or local_task)):
+                    or kind == "task_begin" and message.get("solved_joint_version") == 1
+                    and message.get("desktop_plan_version") == 1
+                    or (self.tasks.run or {}).get("solved_joint_version") == 1
+                    and kind in ("task_observe", "task_pulse"))
+                if not read_only and not (os.environ.get("AXOL_JETSON_NAMED_EXECUTION") == "1" and (named_move or cleared_task)):
                     raise ValueError("Command unavailable in the selected Jetson named-pose mode")
             released = getattr(self.backend, "released_arm", None)
             if released is not None:
@@ -1022,6 +1057,10 @@ class ArmController:
                             or action.get("side") != ("right" if released == "left" else "left")
                             or message.get("operator_direct") is not True):
                         raise ValueError("Only joint nudges on the powered arm are allowed")
+            if guarded:
+                if type(message.get("epoch")) is not int or message["epoch"] != self.state.epoch:
+                    raise ValueError("Expired guard settings epoch")
+                self.apply_motion_guards(kind, message)
             if kind == "stop":
                 self.stop("Stopped; arm torque retained")
             elif kind == "status":
@@ -1264,24 +1303,27 @@ class ArmController:
                 "server_time":clock_lower_bound(self.clock),"renewed_control":renewed,
                 "error": error, "status": self.status(), "policy":payload}
 
-    def check_policy_cameras(self,cameras,compare_sequence=True):
+    def check_policy_cameras(self,cameras,compare_sequence=True, *, limits=None):
+        from task_completion import cycle_limits
+        max_age=(cycle_limits(self.tasks.run) if limits is None else limits)["capture_age_ms"]/1000.
         if not isinstance(cameras,list) or {c.get("slot") for c in cameras}!={"overhead","left_arm","right_arm"} or len(cameras)!=3:
             raise ValueError("Three physical cameras / four views required")
         times=[]
         for camera in cameras:
             health=self.interlock.read_snapshot(".camera-"+camera["slot"])
-            if not health.get("live") or health.get("source_id")!=camera.get("source_id") or not 0<=self.clock()-health["seen"]<=.5:
+            if not health.get("live") or health.get("source_id")!=camera.get("source_id") or not 0<=self.clock()-health["seen"]<=max_age:
                 raise ValueError("Policy camera stale or restarted")
             if compare_sequence:
                 seen=next((x["seen"] for x in health["history"] if x["sequence"]==camera.get("sequence")),None)
-                if seen is None or not 0<=self.clock()-seen<=.5:
+                if seen is None or not 0<=self.clock()-seen<=max_age:
                     raise ValueError("Frozen policy camera frame expired")
                 times.append(seen)
         if times and max(times)-min(times)>.25: raise ValueError("Camera skew exceeds 250 ms")
 
     def task_snapshot_times(self, cameras):
         """Separate local live-feed health from bounded frozen-image transfer."""
-        # Retain the original three-camera/source and 500 ms live-feed checks.
+        from task_completion import cycle_limits
+        limits=cycle_limits(self.tasks.run)
         self.check_policy_cameras(cameras, compare_sequence=False)
         times=[]
         bounds=[]
@@ -1291,7 +1333,7 @@ class ArmController:
             health=self.interlock.read_snapshot('.camera-'+camera['slot'])
             now=self.clock()
             if (not health.get('live') or health.get('source_id') != camera.get('source_id')
-                or not 0 <= now-health['seen'] <= .5):
+                or not 0 <= now-health['seen'] <= limits["capture_age_ms"]/1000.):
                 raise ValueError('Policy camera stale or restarted')
             receipt=next((frame for frame in health.get('policy_history', [])
                           if frame['sequence']==camera['sequence']), None)
@@ -1305,23 +1347,22 @@ class ArmController:
             if not all(math.isfinite(value) for value in (seen,published)) or not 0 <= published-seen <= .5:
                 raise ValueError('Native camera frame was stale before transfer')
             age=now-seen
-            if not 0 <= now-published or not 0 <= age <= 5.:
-                raise ValueError(f'Camera snapshot transfer expired ({age:.3f} s; limit 5 s); capture fresh views')
+            if not 0 <= now-published or not 0 <= age <= limits["transfer_ms"]/1000.:
+                raise ValueError(f'Camera snapshot transfer expired ({age:.3f} s; limit {limits["transfer_ms"]/1000.:g} s); capture fresh views')
             latest=receipt.get('latest_seen',seen)
             if not math.isfinite(latest) or not seen<=latest<=published:
                 raise ValueError('Invalid native camera exposure range')
             bounds.extend((seen,latest))
             times.append((seen+latest)/2)
         spread=max(bounds)-min(bounds)
-        if spread > .15:
-            raise ValueError(f'Policy views are not synchronized within 150 ms ({spread*1000:.1f} ms)')
+        if spread > limits["camera_skew_ms"]/1000.:
+            raise ValueError(f'Policy views are not synchronized within {limits["camera_skew_ms"]} ms ({spread*1000:.1f} ms)')
         return times
 
     @staticmethod
     def check_policy_pose(actual,expected):
-        expected=np.asarray(expected)
-        if np.max(np.abs(actual[ARM_SLOTS]-expected[ARM_SLOTS]))>math.radians(.5) or np.max(np.abs(actual[GRIP_SLOTS]-expected[GRIP_SLOTS]))>.02:
-            raise ValueError("Arms or grippers moved; observe and predict again")
+        from task_completion import check_observed_pose
+        check_observed_pose(actual, expected)
 
     async def release(self):
         self.stop("Controller disconnected; movement cannot resume")

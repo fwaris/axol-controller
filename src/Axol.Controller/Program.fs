@@ -106,8 +106,15 @@ type MainWindow
 
     let motionCanvas = MotionCanvas()
 
+    let mutable dispatch: (Msg -> unit) option = None
+
     let taskServices =
         new TaskServices(
+            cpuTimed =
+                (fun sample ->
+                    Dispatcher.UIThread.Post(
+                        Action(fun () -> dispatch |> Option.iter (fun send -> send (CpuPlanningMeasured sample)))
+                    )),
             planningTimed =
                 fun sample ->
                     logs.Write(
@@ -118,6 +125,8 @@ type MainWindow
                             {| run_id = sample.RunId
                                observation_id = sample.ObservationId
                                stage = string sample.Stage
+                               stage_ms = sample.Seconds * 1000.
+                               elapsed_ms = sample.TotalSeconds * 1000.
                                seconds = sample.Seconds
                                total_seconds = sample.TotalSeconds
                                success = sample.Succeeded |}
@@ -165,7 +174,6 @@ type MainWindow
 
     let timer = DispatcherTimer(Interval = TimeSpan.FromMilliseconds 20.0)
     let mutable pressed: Set<Key> = Set.empty
-    let mutable dispatch: (Msg -> unit) option = None
     let mutable closing = false
     let mutable closeApproved = false
     let mutable settingsPage: Model option = None
@@ -632,6 +640,7 @@ type MainWindow
             ))
 
         arms.PolicyReceived.Add(fun (status, raw) ->
+            taskServices.ObserveTaskStart raw
             recordRobotPolicy status raw
 
             Dispatcher.UIThread.Post(
@@ -819,6 +828,16 @@ type MainWindow
                 | _ -> ()
 
                 let after, commands = update message before
+
+                if
+                    before.Settings.LiveTrackingTenths <> after.Settings.LiveTrackingTenths
+                    || before.Settings.EndpointJointToleranceDegrees
+                       <> after.Settings.EndpointJointToleranceDegrees
+                    || before.Settings.TableReadyElbowRadPerSec
+                       <> after.Settings.TableReadyElbowRadPerSec
+                then
+                    arms.ConfigureMotionGuards after.Settings
+                    planningHost.ConfigureTableReadyElbowSpeed after.Settings.TableReadyElbowRadPerSec
 
                 if not closing then
                     taskDeadlines.Update after.Workspace

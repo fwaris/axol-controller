@@ -153,3 +153,32 @@ module CartesianActions =
                         |> Result.map (relative anchor.Tools >> encode >> (fun row -> row :: rows))))
                 (Ok [])
             |> Result.map List.rev
+
+    /// Record each decreasing jaw command in its observation frame. Execution is
+    /// joined later using the Jetson's first source index and consumed row count.
+    let closingRows (model: MotionModel) state (binding: System.Text.Json.JsonElement) (accepted: float list list) =
+        let read name =
+            MotionJson.numbers 20 (binding.GetProperty(name: string))
+
+        let decodeTool row =
+            decode row |> Result.defaultWith invalidOp
+
+        let anchor = read "anchor" |> decodeTool
+        let actions = binding.GetProperty("actions").EnumerateArray() |> Seq.toArray
+        let previous = state :: accepted
+
+        [ for index, row in List.indexed accepted do
+              let target = MotionJson.numbers 20 actions[index] |> decodeTool |> absolute anchor
+              let actual = measured model row |> Result.defaultWith invalidOp
+
+              for side, slot, wanted, reached in
+                  [ "left", 7, target.Left, actual.Left; "right", 15, target.Right, actual.Right ] do
+                  if reached.Jaw < previous[index][slot] then
+                      yield
+                          {| source_index = index
+                             arm = side
+                             requested_pose = wanted.Pose
+                             accepted_pose = reached.Pose
+                             prior_jaw = previous[index][slot]
+                             accepted_jaw = reached.Jaw
+                             vertical_correction_mm = 1000. * (reached.Pose.Position.Z - wanted.Pose.Position.Z) |} ]

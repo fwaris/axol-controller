@@ -54,7 +54,8 @@ def accept(model,source,predictions,action,plan,*,sampled_tips=None):
     if sequential:
         if not strategy(plan): raise ValueError('Sequential strategy binding mismatch')
         predictions = ordered_rows(source, predictions)
-        validate_bounds(model, plan, sampled_tips=sampled_tips)
+        from task_completion import cycle_limits
+        validate_bounds(model, plan, sampled_tips=sampled_tips, limits=cycle_limits(action.get("task_constraints") or action))
     metadata=plan.get('task_trajectory')
     solved=action.get('solved_joint_version')==1
     if not sequential and not solved and (type(action.get('continuity_version')) is not int or action['continuity_version']!=VERSION or type(plan.get('continuity_version')) is not int or plan.get('continuity_version')!=VERSION):

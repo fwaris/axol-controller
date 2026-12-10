@@ -19,6 +19,6 @@ def patch(module):
 
     async def action_contract():
         return {'version': 1, 'model': model, 'contract': contract,
-                'execution': execution}
+                'execution': execution, 'cartesian_rtc_version': 2 if contract['representation']=='axol_cartesian_tools_v1' else 0}
 
     module.router.add_api_route('/v1/axol/contract', action_contract, methods=['GET'])

@@ -31,15 +31,24 @@ def preflight(model, message):
     # on every returned sample before a chunk can be delivered.
     plan = solved_task(model, None, chunk["profile_id"], request, chunk)
     forecast_progress(model, request["action"], plan)
-    path = np.asarray(plan["path"])
     budget = request["action"]["observation_budget"]
     # Relative to receipt of the planning context on Windows. No clock offset
     # between machines is required for this upper bound on submission time.
-    deadline = (elapsed + TASK_OBSERVATION_TIMEOUT - TASK_OBSERVATION_RESERVE -
+    from task_completion import cycle_limits
+    deadline = (elapsed + cycle_limits(request["action"].get("task_constraints"))["age_s"] - TASK_OBSERVATION_RESERVE -
                 budget["age_seconds"] - plan["duration"] - budget.get("delivery_reserve_seconds", 0.))
+    if "task_remaining_s" in request["action"]:
+        deadline = min(deadline, request["action"]["task_remaining_s"] - plan["duration"]
+                       - budget.get("delivery_reserve_seconds", 0.))
     if "splice" in request["action"]:
         deadline = min(deadline, request["action"]["splice"]["handoff_delay"])
-    return dict(path=plan["path"], reserves=solved_sweep_margins(model, path).tolist(),
+    if message.get("native_sweep_version") == 1:
+        radius = .5 + sum(np.linalg.norm(origin[:3, 3]) for _, _, origin, _, _ in model.joints)
+        extra = cycle_limits(request["action"].get("task_constraints"))["extra_body_mm"]/1000.
+        return dict(path=plan["path"], sweep_radius=radius, extra_clearance=extra,
+                    latest_submission_elapsed=deadline)
+    path = np.asarray(plan["path"])
+    return dict(path=plan["path"], reserves=(solved_sweep_margins(model, path)+cycle_limits(request["action"].get("task_constraints"))["extra_body_mm"]/1000.).tolist(),
                 latest_submission_elapsed=deadline)
 
 

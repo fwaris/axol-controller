@@ -116,9 +116,10 @@ pub unsafe extern "C" fn axol_prepare_camera(
     let rgba = unsafe { std::slice::from_raw_parts_mut(output, output_len) };
     prepare_camera(data, bgra == 1, rgba, || cancelled() != 0)
 }
+mod authority;
 mod collision;
 mod frames;
 mod ik;
 mod route;
+mod swept;
 mod trajectory;
-mod authority;

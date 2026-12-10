@@ -40,6 +40,10 @@ per-inference review. Preview is optional; Start validates fresh data and execut
 
 Pressing Return authorizes that operation: cancel the task, freeze, confirm holding, plan from fresh measured joints, independently validate, then execute. It moves both arms, preserves current gripper positions, and keeps the base/lift stationary. It never initializes motors, clears faults, releases an object, substitutes another pose, or reverses an old task trajectory. Joint, speed, acceleration, tracking, self/cross-arm collision and measured table checks apply. Failure holds and explains why; arrival displays **At start · stopped**. Freeze interrupts any stage.
 
+## Task parameters
+
+The Tasks editor shows the instruction, optional **Done when** condition, time limit (1–600 seconds), and execution mode above **Preview** and **Start**. In Continuous mode, **Continuous completion** selects manual stop/time limit or automatic goal detection. Preview and execution send the instruction and any distinct completion condition together to the motion model. Leaving the condition blank uses the instruction as the goal. Each saved card shows the effective goal and time limit; choose **Edit** to change them.
+
 ## Local completion
 
 The local vision evaluator checks fresh head and wrist views against **Done when** asynchronously, with one current request and no backlog. It returns structured visual evidence: in progress, completion candidate, uncertain or failed. A candidate requests a controlled hold and a second check from newly captured stationary views. Only stationary confirmation completes the card and advances the already authorized flow.

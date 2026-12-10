@@ -2,7 +2,7 @@ use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use std::slice;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Frame {
     x: f64,
     y: f64,
@@ -13,10 +13,10 @@ pub struct Frame {
     k: f64,
 }
 impl Frame {
-    fn orientation(self) -> UnitQuaternion<f64> {
+    pub(crate) fn orientation(self) -> UnitQuaternion<f64> {
         UnitQuaternion::new_unchecked(Quaternion::new(self.w, self.i, self.j, self.k))
     }
-    fn position(self) -> Vector3<f64> {
+    pub(crate) fn position(self) -> Vector3<f64> {
         Vector3::new(self.x, self.y, self.z)
     }
 }

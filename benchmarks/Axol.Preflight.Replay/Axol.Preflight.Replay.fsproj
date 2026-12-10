@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Axol.Client/Axol.Client.fsproj" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>

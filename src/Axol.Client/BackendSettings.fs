@@ -13,6 +13,7 @@ type BackendSettings =
       UseRustIk: bool
       InferenceTimeoutMs: int
       PollIntervalMs: int
+      MotionModelId: string
       InferenceSteps: int
       GuidanceScale: float
       FlowShift: float
@@ -42,6 +43,7 @@ module BackendSettings =
           UseRustIk = false
           InferenceTimeoutMs = 55000
           PollIntervalMs = 50
+          MotionModelId = "axol-cartesian-v1-175117af4038-iter-1000"
           InferenceSteps = 16
           GuidanceScale = 1.5
           FlowShift = 5.
@@ -70,6 +72,12 @@ module BackendSettings =
            tip = settings.PoseTipSpeed |}
 
     let validate value =
+        if
+            String.IsNullOrWhiteSpace value.MotionModelId
+            || not (value.MotionModelId.StartsWith("axol-", StringComparison.Ordinal))
+        then
+            invalidArg "MotionModelId" "Select the exact served ID of the fine-tuned Axol motion model."
+
         let poseLimits =
             [ value.PoseVelocity, 0.05
               value.PoseAcceleration, 0.05

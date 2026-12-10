@@ -113,20 +113,7 @@ module BackendSettingsWindow =
 
         window.Show()
 
-    let show transport offline =
-        let window =
-            Window(Title = "Controller backend settings", Width = 570., Height = 630.)
-
-        let fields = StackPanel(Margin = Thickness(16.), Spacing = 6.)
-        let status = TextBlock(TextWrapping = Avalonia.Media.TextWrapping.Wrap)
-
-        let settings =
-            try
-                BackendSettings.load ()
-            with error ->
-                status.Text <- error.Message
-                BackendSettings.defaults
-
+    let private editors fields =
         let fieldAt (panel: StackPanel) label (value: string) =
             panel.Children.Add(TextBlock(Text = label))
             let editor = TextBox(Text = value)
@@ -145,6 +132,56 @@ module BackendSettingsWindow =
             let read = fieldAt panel label (value.ToString("R", culture))
             fun () -> Double.Parse(read (), culture)
 
+        field, integer, numberAt
+
+    let private readSettings (status: TextBlock) () =
+        try
+            BackendSettings.load ()
+        with error ->
+            status.Text <- error.Message
+            BackendSettings.defaults
+
+    let showInference () =
+        let window =
+            Window(Title = "Cosmos motion policy settings", Width = 490., Height = 550.)
+
+        let fields = StackPanel(Margin = Thickness(16.), Spacing = 6.)
+        let status = TextBlock(TextWrapping = Avalonia.Media.TextWrapping.Wrap)
+        let settings = readSettings status ()
+        let field, integer, numberAt = editors fields
+        let number = numberAt fields
+        let timeout = integer "Inference timeout (ms)" settings.InferenceTimeoutMs
+        let poll = integer "Inference job polling interval (ms)" settings.PollIntervalMs
+
+        let modelId =
+            field "Fine-tuned motion model (exact served ID)" settings.MotionModelId
+
+        let steps = integer "Inference steps" settings.InferenceSteps
+        let guidance = number "Guidance scale" settings.GuidanceScale
+        let shift = number "Flow shift" settings.FlowShift
+        let seed = integer "Model seed" settings.Seed
+
+        showForm window fields status "Save" (fun () ->
+            BackendSettings.save
+                { readSettings status () with
+                    InferenceTimeoutMs = timeout ()
+                    PollIntervalMs = poll ()
+                    MotionModelId = (modelId ()).Trim()
+                    InferenceSteps = steps ()
+                    GuidanceScale = guidance ()
+                    FlowShift = shift ()
+                    Seed = seed () })
+
+    let show transport offline =
+        let window =
+            Window(Title = "Controller backend settings", Width = 570., Height = 630.)
+
+        let fields = StackPanel(Margin = Thickness(16.), Spacing = 6.)
+        let status = TextBlock(TextWrapping = Avalonia.Media.TextWrapping.Wrap)
+
+        let settings = readSettings status ()
+
+        let field, integer, numberAt = editors fields
         let number = numberAt fields
 
         fields.Children.Add(TextBlock(Text = "Motion backend (disconnect to change)"))
@@ -167,27 +204,18 @@ module BackendSettingsWindow =
                 let ice = integer "LiveKit ICE TCP port" settings.LiveKitIceTcpPort
 
                 fun () ->
-                    { settings with
+                    { readSettings status () with
                         LiveKitDirectory = root ()
                         LiveKitVersion = version ()
                         LiveKitSignalPort = signal ()
                         LiveKitMediaUdpPort = udp ()
                         LiveKitIceTcpPort = ice () }
             else
-                fun () -> settings
+                readSettings status
 
         let jetsonLimits = StackPanel(Spacing = fields.Spacing)
         fields.Children.Add jetsonLimits
         let jetsonNumber = numberAt jetsonLimits
-
-        let mink =
-            CheckBox(
-                Content = "Use Mink IK for Cosmos tasks (reconnect to apply)",
-                IsEnabled = offline,
-                IsChecked = Nullable settings.UseMinkTaskIk
-            )
-
-        jetsonLimits.Children.Add mink
 
         let poseVelocity =
             jetsonNumber "Jetson pose joint speed (rad/s)" settings.PoseVelocity
@@ -209,12 +237,6 @@ module BackendSettingsWindow =
 
         backend.SelectionChanged.Add(fun _ -> updateAvailability ())
         updateAvailability ()
-        let timeout = integer "Inference timeout (ms)" settings.InferenceTimeoutMs
-        let poll = integer "Inference job polling interval (ms)" settings.PollIntervalMs
-        let steps = integer "Inference steps" settings.InferenceSteps
-        let guidance = number "Guidance scale" settings.GuidanceScale
-        let shift = number "Flow shift" settings.FlowShift
-        let seed = integer "Model seed" settings.Seed
         let model = field "Replay runtime URDF" settings.ReplayModelPath
         let rate = integer "Replay sample rate (Hz)" settings.SampleRateHz
         let velocity = number "Replay joint velocity (rad/s)" settings.JointVelocity
@@ -229,7 +251,6 @@ module BackendSettingsWindow =
             BackendSettings.save
                 { readTransportSettings () with
                     JetsonMotion = backend.SelectedIndex > 0
-                    UseMinkTaskIk = mink.IsChecked.GetValueOrDefault()
                     PoseVelocity =
                         if jetsonLimits.IsEnabled then
                             poseVelocity ()
@@ -250,12 +271,6 @@ module BackendSettingsWindow =
                             rust.IsChecked.GetValueOrDefault()
                         else
                             settings.UseRustIk
-                    InferenceTimeoutMs = timeout ()
-                    PollIntervalMs = poll ()
-                    InferenceSteps = steps ()
-                    GuidanceScale = guidance ()
-                    FlowShift = shift ()
-                    Seed = seed ()
                     ReplayModelPath = model ()
                     SampleRateHz = rate ()
                     JointVelocity = velocity ()

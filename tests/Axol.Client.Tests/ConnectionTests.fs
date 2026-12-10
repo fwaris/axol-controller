@@ -2,6 +2,9 @@ namespace Axol.Client.Tests
 
 open System
 open System.Diagnostics
+open System.IO
+open System.Net
+open System.Net.Sockets
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -9,6 +12,51 @@ open Axol.Client
 open Xunit
 
 module ConnectionTests =
+    [<Fact>]
+    let ``occupied QUIC source port gets an isolated usable endpoint`` () =
+        task {
+            use occupied = new UdpClient(AddressFamily.InterNetwork)
+            occupied.Client.ExclusiveAddressUse <- true
+            occupied.Client.Bind(IPEndPoint(IPAddress.Loopback, 0))
+            let configured = nonNull occupied.Client.LocalEndPoint
+            let directory = Directory.CreateTempSubdirectory()
+
+            try
+                let path = Path.Combine(directory.FullName, "peer.json")
+
+                let profile =
+                    JsonSerializer.Serialize
+                        {| peer =
+                            {| bind = configured.ToString()
+                               peer = "127.0.0.1:90" |} |}
+
+                File.WriteAllText(path, profile)
+
+                let reservation, source = QuicClientBind.reserve path
+                reservation.Dispose()
+
+                let! temporary =
+                    QuicClientBind.withProfile path source (fun selected ->
+                        use document = JsonDocument.Parse(File.ReadAllText selected)
+                        let endpoint = document.RootElement.GetProperty "peer"
+                        Assert.Equal("127.0.0.1:90", endpoint.GetProperty("peer").GetString())
+                        let address = IPEndPoint.Parse(nonNull (endpoint.GetProperty("bind").GetString()))
+                        Assert.Equal(IPAddress.Loopback, address.Address)
+                        Assert.False(configured.Equals address)
+                        use replacement = new UdpClient(address)
+                        Task.FromResult selected)
+
+                Assert.False(File.Exists temporary)
+                Assert.Equal(profile, File.ReadAllText path)
+                occupied.Close()
+                let reservation, preferredSource = QuicClientBind.reserve path
+                reservation.Dispose()
+                let! preferred = QuicClientBind.withProfile path preferredSource Task.FromResult
+                Assert.Equal(path, preferred)
+            finally
+                directory.Delete(true)
+        }
+
     let private waitFor predicate =
         task {
             let deadline = Stopwatch.StartNew()

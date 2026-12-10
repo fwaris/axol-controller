@@ -293,9 +293,41 @@ module TaskProgressGuards =
            reversing = guards.Reversing
            rejections = guards.Rejections |}
 
+module CycleGuardSettings =
+    // Wire values are integers in the units shown, so settings survive JSON round trips exactly.
+    let controls =
+        [ "pose_gap_ms", "Maximum joint feedback gap across exposure (ms)", [ 50; 75; 100 ], 100
+          "pose_offset_ms", "Maximum camera-to-joint sample offset (ms)", [ 25; 50 ], 50
+          "progress_cycles", "Cycles before evaluating motion progress", [ 2; 3 ], 3
+          "response_percent", "Minimum measured response (% of commanded movement)", [ 20; 30; 40 ], 20
+          "rejection_count", "Consecutive rejected plans before pausing", [ 1; 2; 3 ], 3
+          "extra_body_mm", "Additional swept body and cross-arm clearance (mm)", [ 0; 2; 5 ], 0
+          "camera_skew_ms", "Maximum camera exposure skew (ms)", [ 75; 100; 150 ], 150
+          "capture_age_ms", "Maximum age of live camera feedback (ms)", [ 250; 400; 500 ], 500
+          "transfer_ms", "Maximum camera snapshot transfer age (ms)", [ 2000; 3500; 5000 ], 5000
+          "cycle_seconds", "Maximum cycle duration (seconds)", [ 4; 6; 8 ], 8
+          "travel_mm", "Maximum hand travel per cycle (mm)", [ 10; 20; 30 ], 30
+          "jaw_permille", "Maximum endpoint jaw error (% of full travel)", [ 5; 10 ], 10
+          "reserve_mm", "Minimum endpoint clearance above the scene margin (mm)", [ 5; 8; 10 ], 5
+          "stable_ms", "Continuous in-tolerance feedback (ms)", [ 200; 300; 500 ], 200
+          "age_s", "Maximum observation age (seconds)", [ 10; 20; 30 ], 30
+          "start_joint_mdeg", "Maximum start joint drift (degrees)", [ 250; 500 ], 500
+          "start_jaw_permille", "Maximum start jaw drift (% of full travel)", [ 10; 20 ], 20 ]
+
+    let displayValue key (value: int) =
+        match key with
+        | "jaw_permille"
+        | "start_jaw_permille" -> sprintf "%g" (float value / 10.)
+        | "start_joint_mdeg" -> sprintf "%g" (float value / 1000.)
+        | _ -> string value
+
+    let defaults =
+        controls |> List.map (fun (key, _, _, value) -> key, value) |> Map.ofList
+
 type TaskWorkspace =
     { Page: WorkspacePage
       Preparation: PreparationState
+      FormTaskId: Guid option
       Draft: string
       DoneWhen: string
       LimitText: string
@@ -310,6 +342,9 @@ type TaskWorkspace =
       CartesianContinuitySupported: bool
       ProgressGuards: TaskProgressGuards
       ProgressGuardsSupported: bool
+      CycleGuards: Map<string, int>
+      EndpointPositionMm: int
+      TaskGuardLimitsSupported: bool
       SequentialSupported: bool
       CartesianStrategy: TaskExecutionStrategy
       CycleReport: string
@@ -343,6 +378,7 @@ type TaskWorkspace =
       DiagnosticVerbosity: DiagnosticVerbosity }
 
 type WorkspaceMessage =
+    | PolicyBackends of PolicyBackendAction
     | Preparation of PreparationMessage
     | SelectWorkspacePage of WorkspacePage
     | TaskDraftChanged of string
@@ -363,6 +399,8 @@ type WorkspaceMessage =
     | StartPreparedTask of Guid
     | StartSingleTask of Guid
     | PreviewContinuousTask of Guid
+    | CycleGuardChanged of string * int
+    | EndpointPositionChanged of int
     | TaskProgressGuardsChanged of TaskProgressGuards
     | TaskStrategyChanged of TaskExecutionStrategy
     | CycleEvidenceWritten of Result<unit, string>
@@ -438,6 +476,21 @@ type WorkspaceEffect =
 module TaskWorkspace =
     [<Literal>]
     let JointTargetPolicy = "range_margin_10pct_v1"
+
+    let completionCondition (instruction: string) (doneWhen: string) =
+        if String.IsNullOrWhiteSpace doneWhen then
+            instruction.Trim()
+        else
+            doneWhen.Trim()
+
+    let motionPrompt (card: TaskCard) =
+        let instruction = card.Instruction.Trim()
+        let condition = completionCondition instruction card.DoneWhen
+
+        if condition = instruction then
+            instruction
+        else
+            $"{instruction}\nDone when: {condition}"
 
     let requiresVerifier (mode: TaskExecutionMode) (completion: TaskCompletionMode) : bool =
         mode = ContinuousTask && completion = DetectCompletion
@@ -570,6 +623,7 @@ module TaskWorkspace =
     let empty =
         { Page = TasksPage
           Preparation = Preparation.empty
+          FormTaskId = None
           Draft = ""
           DoneWhen = ""
           LimitText = "120"
@@ -584,6 +638,9 @@ module TaskWorkspace =
           CartesianContinuitySupported = false
           ProgressGuards = TaskProgressGuards.defaults
           ProgressGuardsSupported = false
+          CycleGuards = CycleGuardSettings.defaults
+          EndpointPositionMm = 4
+          TaskGuardLimitsSupported = false
           SequentialSupported = false
           CartesianStrategy = ObserveMoveHold
           CycleReport = ""
@@ -843,6 +900,7 @@ module TaskWorkspaceStore =
     let saveTo path (workspace: TaskWorkspace) (policy: PolicyTrial) =
         let cards =
             workspace.Cards
+            |> List.filter (fun card -> Some card.Id <> workspace.FormTaskId)
             |> List.map (fun c ->
                 {| id = string c.Id
                    instruction = c.Instruction
@@ -855,6 +913,9 @@ module TaskWorkspaceStore =
         let json =
             JsonSerializer.Serialize(
                 {| version = 1
+                   draft_instruction = workspace.Draft
+                   draft_condition = workspace.DoneWhen
+                   draft_limit = workspace.LimitText
                    cards = cards
                    show_visualization = workspace.ShowVisualization
                    show_raw_actions = workspace.ShowRawActions
@@ -865,6 +926,9 @@ module TaskWorkspaceStore =
                    stop_reversing = workspace.ProgressGuards.Reversing
                    stop_rejections = workspace.ProgressGuards.Rejections
                    minimum_tip_height_enabled = workspace.TipHeightEnabled
+                   cycle_guards = workspace.CycleGuards
+                   endpoint_position_mm = workspace.EndpointPositionMm
+                   cartesian_streaming = (workspace.CartesianStrategy = ExperimentalStreaming)
                    continuous_default = (workspace.DraftMode = ContinuousTask)
                    automatic_completion = (workspace.CompletionMode = DetectCompletion)
                    start_pose = workspace.StartPose |> Option.map string |> Option.defaultValue ""
@@ -873,6 +937,9 @@ module TaskWorkspaceStore =
                    verifier_model = workspace.VerifierModel
                    table_height = policy.TableHeight
                    table_footprint = policy.TableFootprint
+                   policy_backends =
+                    policy.Backends
+                    |> List.map (fun entry -> {| name = entry.Name; url = entry.Url |})
                    policy_endpoint = policy.Endpoint |}
             )
 
@@ -939,7 +1006,66 @@ module TaskWorkspaceStore =
                 | true, value when value.ValueKind = JsonValueKind.False -> false
                 | _ -> fallback
 
+            let draftText name fallback =
+                match root.TryGetProperty(name: string) with
+                | true, value when value.ValueKind = JsonValueKind.String ->
+                    value.GetString() |> Option.ofObj |> Option.defaultValue ""
+                | _ -> fallback
+
+            let latest = List.tryLast cards
+
+            let savedEndpoint =
+                let saved = text "policy_endpoint" root
+
+                if root.TryGetProperty "policy_backends" |> fst then
+                    saved
+                else
+                    PolicyEndpoint.migrate saved
+
+            let endpoint =
+                PolicyEndpoint.normalize savedEndpoint |> Result.defaultValue savedEndpoint
+
+            let backends =
+                match root.TryGetProperty "policy_backends" with
+                | true, entries when entries.ValueKind = JsonValueKind.Array ->
+                    entries.EnumerateArray()
+                    |> Seq.fold
+                        (fun saved entry ->
+                            if entry.ValueKind <> JsonValueKind.Object then
+                                saved
+                            else
+                                match entry.TryGetProperty "name", entry.TryGetProperty "url" with
+                                | (true, n), (true, u) when
+                                    n.ValueKind = JsonValueKind.String && u.ValueKind = JsonValueKind.String
+                                    ->
+                                    match
+                                        PolicyEndpoint.validate
+                                            saved
+                                            None
+                                            { Name = nonNull (n.GetString())
+                                              Url = nonNull (u.GetString()) }
+                                    with
+                                    | Ok value -> saved @ [ value ]
+                                    | Error _ -> saved
+                                | _ -> saved)
+                        []
+                | _ -> PolicyEndpoint.defaults
+
+            let backends =
+                if backends |> List.exists (fun entry -> entry.Url = endpoint) then
+                    backends
+                else
+                    backends @ [ { Name = endpoint; Url = endpoint } ]
+
             { TaskWorkspace.empty with
+                Draft = draftText "draft_instruction" (latest |> Option.map _.Instruction |> Option.defaultValue "")
+                DoneWhen = draftText "draft_condition" (latest |> Option.map _.DoneWhen |> Option.defaultValue "")
+                LimitText =
+                    draftText
+                        "draft_limit"
+                        (latest
+                         |> Option.map (fun c -> string c.LimitSeconds)
+                         |> Option.defaultValue TaskWorkspace.empty.LimitText)
                 ShowVisualization = preference "show_visualization" true
                 ShowRawActions = preference "show_raw_actions" false
                 DiagnosticVerbosity =
@@ -964,6 +1090,35 @@ module TaskWorkspaceStore =
                         |> Option.defaultValue ""
                         |> TaskTableMode.parse
                     | _ -> ModelLed
+                CycleGuards =
+                    CycleGuardSettings.controls
+                    |> List.map (fun (key, _, choices, fallback) ->
+                        let value =
+                            match root.TryGetProperty "cycle_guards" with
+                            | true, obj when obj.ValueKind = JsonValueKind.Object ->
+                                match obj.TryGetProperty(key: string) with
+                                | true, n when n.ValueKind = JsonValueKind.Number ->
+                                    match n.TryGetInt32() with
+                                    | true, v when List.contains v choices -> v
+                                    | _ -> fallback
+                                | _ -> fallback
+                            | _ -> fallback
+
+                        key, value)
+                    |> Map.ofList
+                EndpointPositionMm =
+                    match root.TryGetProperty "endpoint_position_mm" with
+                    | true, value when
+                        value.ValueKind = JsonValueKind.Number
+                        && (value.TryGetInt32() = (true, 3) || value.TryGetInt32() = (true, 4))
+                        ->
+                        value.GetInt32()
+                    | _ -> TaskWorkspace.empty.EndpointPositionMm
+                CartesianStrategy =
+                    if preference "cartesian_streaming" false then
+                        ExperimentalStreaming
+                    else
+                        ObserveMoveHold
                 DraftMode =
                     if preference "continuous_default" false then
                         ContinuousTask
@@ -989,4 +1144,5 @@ module TaskWorkspaceStore =
                         |> PolicyTrial.tableHeightOrDefault
                     | _ -> PolicyTrial.defaultTableHeight
                 TableFootprint = text "table_footprint" root
-                Endpoint = text "policy_endpoint" root |> PolicyEndpoint.migrate }
+                Backends = backends
+                Endpoint = endpoint }

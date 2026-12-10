@@ -14,90 +14,47 @@ open Axol.Client
 open Xunit
 
 module ViewTests =
-    let private assertTaskCardsKeepTheirIdentityAfterEditing () =
+    let private assertSingleTaskForm () =
         let initial = TaskFixtures.ready ReviewInference
 
-        let current =
-            { initial.Workspace.Cards.Head with
-                Instruction = "Current cup task" }
-
-        let older =
-            { TaskFixtures.card ContinuousTask with
-                Instruction = "Older cup task" }
-
-        let pending = System.Collections.Generic.Queue<Msg>()
-        let host = ContentControl()
-        let observation = ObservationPanel(StackPanel(), MotionCanvas())
-        let mutable previous = None
-
-        let mutable model =
+        let model =
             { initial with
                 Workspace =
                     { initial.Workspace with
-                        Cards = [ current; older ] } }
+                        Draft = "Pick up the cup" } }
 
-        let render () =
-            observation.Update(model, pending.Enqueue)
-            let next = WorkspaceView.view model pending.Enqueue observation
-            Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, previous, Some next)
-            previous <- Some next
-            Dispatcher.UIThread.RunJobs()
-
-        let controls () =
-            host.GetVisualDescendants() |> Seq.toList
-
-        let modes () =
-            controls ()
-            |> List.choose (function
-                | :? ComboBox as combo when
-                    combo.Name
-                    |> Option.ofObj
-                    |> Option.exists (fun name -> name.StartsWith("TaskMode-"))
-                    ->
-                    Some combo
-                | _ -> None)
-
-        render ()
-        let window = Window(Content = host, Width = 1360., Height = 940.)
+        let host = ContentControl()
+        let observation = ObservationPanel(StackPanel(), MotionCanvas())
+        let pending = ResizeArray<Msg>()
+        let view = WorkspaceView.view model pending.Add observation
+        Avalonia.FuncUI.VirtualDom.VirtualDom.updateRoot (host, None, Some view)
+        let window = Window(Content = host)
 
         try
             window.Show()
             Dispatcher.UIThread.RunJobs()
-            Assert.Equal(2, (modes ()).Length)
-            let edited, effects = TaskState.update (EditTask older.Id) model
-            Assert.Single effects |> ignore
-            Assert.Contains(SaveTaskWorkspace, effects)
-            model <- edited
-            render ()
-            Assert.Equal(older.Instruction, model.Workspace.Draft)
-            Assert.Single(model.Workspace.Cards) |> ignore
+            let controls = host.GetVisualDescendants() |> Seq.toList
 
-            for mode in [ ContinuousTask; ReviewInference; ContinuousTask; ReviewInference ] do
-                model <- TaskState.update (TaskModeChanged mode) model |> fst
-                render ()
-                let combo = Assert.Single(modes ())
-                Assert.Equal("TaskMode-" + string current.Id, combo.Name)
-                Assert.Equal(0, combo.SelectedIndex)
+            let button name =
+                controls
+                |> List.pick (function
+                    | :? Button as b when b.Name = name -> Some b
+                    | _ -> None)
 
-                let buttons =
-                    controls ()
-                    |> List.choose (function
-                        | :? Button as value -> Some value
-                        | _ -> None)
+            let preview = button "PreviewDraft"
+            Assert.True preview.IsEnabled
+            preview.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
+            Assert.Contains(Operator PreviewOperatorDraft, pending)
+            button "StartDraft" |> ignore
 
-                let preview =
-                    Assert.Single(buttons |> List.filter (fun b -> b.Name = "PreviewDraft"))
-
-                Assert.Equal("Preview", string preview.Content)
-                Assert.True preview.IsEnabled
-                Assert.DoesNotContain(buttons, fun b -> b.Name = "EditTask-" + string older.Id)
-
-                let edit =
-                    Assert.Single(buttons |> List.filter (fun b -> b.Name = "EditTask-" + string current.Id))
-
-                pending.Clear()
-                edit.RaiseEvent(Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent))
-                Assert.Contains(Work(EditTask current.Id), pending)
+            Assert.DoesNotContain(
+                controls,
+                fun c ->
+                    match c with
+                    | :? TextBlock as label -> label.Text = "Saved tasks"
+                    | :? Button as b -> (string b.Name).StartsWith("EditTask-")
+                    | _ -> false
+            )
         finally
             window.Close()
 
@@ -518,7 +475,12 @@ module ViewTests =
             while pending.Count > 0 && processed < 40 do
                 let message = pending.Dequeue()
                 messages.Add(sprintf "%A" message)
-                model <- ControllerState.update message model |> fst
+
+                model <-
+                    match message with
+                    | Work action -> TaskState.update action model |> fst
+                    | _ -> ControllerState.update message model |> fst
+
                 render ()
                 processed <- processed + 1
 
@@ -573,6 +535,17 @@ module ViewTests =
             drain ()
             Assert.Equal("http://model-server:8000/v1", model.ArmWorkspace.Chat.BaseUrl)
             Assert.Equal("cosmos-edge-test", model.ArmWorkspace.Chat.Model)
+
+            let backends =
+                window.GetVisualDescendants()
+                |> Seq.pick (function
+                    | :? ComboBox as item when item.Name = "PolicyBackendSelector" -> Some item
+                    | _ -> None)
+
+            backends.SelectedIndex <- 1
+            drain ()
+            Assert.Equal(PolicyEndpoint.blazeUrl, model.Policy.Endpoint)
+            Assert.Equal("http://model-server:8000/v1", model.ArmWorkspace.Chat.BaseUrl)
             showPage ManualPage
             pending.Enqueue(OpenRobotSection RobotJoints)
             drain ()
@@ -1666,9 +1639,9 @@ module ViewTests =
         |> ignore
 
         assertJointControlsDoNotJump ()
-        EndpointToleranceViewTests.``endpoint setting renders consistently and cannot edit an online session`` ()
+        EndpointToleranceViewTests.``endpoint setting renders consistently while idle`` ()
         assertGripperClearanceSurvivesRestart ()
-        assertTaskCardsKeepTheirIdentityAfterEditing ()
+        assertSingleTaskForm ()
         assertTimeoutRestoresControlsWithoutResizing ()
         PreparationUiTests.verifyFixedSizes ()
         ReadyPoseUiTests.captureComparison ()

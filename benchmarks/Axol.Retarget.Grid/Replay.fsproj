@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><AssemblyName>Axol.Preflight.Replay</AssemblyName><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../../src/Axol.Client/Axol.Client.fsproj"/><Compile Include="Grid.fs"/><Compile Include="Program.fs"/></ItemGroup></Project>

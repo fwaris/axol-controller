@@ -26,6 +26,12 @@ class SessionControlTests(unittest.TestCase):
             return received
         self.assertEqual({"quic_session": nonce}, bootstrap(""))
         self.assertEqual(values, json.loads(bootstrap(" " + json.dumps(values))["camera_channel"]))
+        negotiated = bootstrap(" " + json.dumps(dict(values, controllerPort=48071)))
+        self.assertEqual(48071, negotiated["controller_port"])
+        self.assertEqual(values, json.loads(negotiated["camera_channel"]))
+        for port in (True, 0, 65536):
+            with self.assertRaises(ValueError):
+                bootstrap(" " + json.dumps(dict(values, controllerPort=port)))
         for invalid in (dict(values, keepAliveMs=0), dict(values, retentionMs=True), dict(values, unknown=2)):
             with self.assertRaises(ValueError):
                 bootstrap(" " + json.dumps(invalid))

@@ -60,13 +60,16 @@ module WorkspaceView =
     let private row children : IView =
         WrapPanel.create [ WrapPanel.children children ]
 
-    let private field name title value enabled changed dispatch : IView =
+    let private fieldWithHint hint name title value enabled changed dispatch : IView =
         StackPanel.create
             [ StackPanel.spacing 10.
               StackPanel.children
                   [ label title 12. true
                     TextBox.create
                         [ TextBox.name name
+                          if not (String.IsNullOrEmpty hint) then
+                              TextBox.watermark hint
+                          TextBox.textWrapping TextWrapping.Wrap
                           TextBox.text value
                           TextBox.isEnabled enabled
                           TextBox.onTextChanged (
@@ -77,6 +80,9 @@ module WorkspaceView =
                           ) ] ] ]
         |> View.withKey name
         :> IView
+
+    let private field name title value enabled changed dispatch =
+        fieldWithHint "" name title value enabled changed dispatch
 
     let private scroll (content: IView) : IView =
         ScrollViewer.create
@@ -110,6 +116,16 @@ module WorkspaceView =
         let work = model.Workspace
         let available = work.Run.IsNone
 
+        let validTime =
+            match Int32.TryParse work.LimitText with
+            | true, seconds -> seconds >= 1 && seconds <= 600
+            | _ -> false
+
+        let validText = work.Draft.Length <= 1000 && work.DoneWhen.Length <= 1000
+
+        let validDraft =
+            validTime && validText && not (String.IsNullOrWhiteSpace work.Draft)
+
         let canStart =
             available
             && model.ReleasedArm.IsNone
@@ -121,27 +137,33 @@ module WorkspaceView =
 
         scroll (
             stack
-                [ label
-                      (if work.TableMode = ModelLed then
-                           "Table model off"
-                       else
-                           "Measured table model")
-                      12.
-                      true
-                  if work.TipHeightEnabled then
-                      label
-                          (match PolicyTrial.minimumTipHeight model.Policy with
-                           | Ok height -> $"Elbows and grippers ≥ {height + Axol.Motion.SurfacePolicy.Margin:F3} m"
-                           | Error _ -> "Set tabletop estimate in Setup")
-                          12.
-                          true
-                  match work.MotionReady with
-                  | ServiceSingleChunk ->
-                      label "Cartesian model · One chunk trial; returns to hold after each Start." 13. true
-                  | ServiceCartesianContinuous -> label "Cartesian model · One chunk or Continuous." 13. true
+                [ match work.MotionReady with
                   | ServicePreviewOnly reason -> label reason 13. true
                   | _ -> ()
                   field "TaskComposer" "What should Axol do?" work.Draft available (TaskDraftChanged >> Work) dispatch
+                  fieldWithHint
+                      (if String.IsNullOrWhiteSpace work.Draft then
+                           "Uses the task instruction"
+                       else
+                           work.Draft.Trim())
+                      "TaskCondition"
+                      "Done when (optional)"
+                      work.DoneWhen
+                      available
+                      (TaskConditionChanged >> Work)
+                      dispatch
+                  field
+                      "TaskLimit"
+                      "Time limit (seconds, 1–600)"
+                      work.LimitText
+                      available
+                      (TaskLimitChanged >> Work)
+                      dispatch
+                  if not validTime then
+                      label "Enter a whole number from 1 to 600 seconds." 12. false
+                  if not validText then
+                      label "Instruction and Done when can each contain up to 1,000 characters." 12. false
+                  label "Execution mode" 12. true
                   row
                       [ button
                             "OneChunkMode"
@@ -164,12 +186,24 @@ module WorkspaceView =
                             (Work(TaskModeChanged ContinuousTask))
                             dispatch ]
                   if work.DraftMode = ContinuousTask then
-                      label (TaskWorkspace.completionDescription work.CompletionMode) 12. true
+                      label "Continuous completion" 12. true
+
+                      row
+                          [ for mode, title in
+                                [ StopOrTimeLimit, "Stop / time limit"
+                                  DetectCompletion, "Automatic goal detection" ] do
+                                button
+                                    (string mode)
+                                    title
+                                    available
+                                    (if mode = work.CompletionMode then "#285C57" else "#24364D")
+                                    (Work(TaskCompletionModeChanged mode))
+                                    dispatch ]
                   row
                       [ button
                             "PreviewDraft"
                             "Preview"
-                            (available && not (String.IsNullOrWhiteSpace work.Draft))
+                            (available && validDraft)
                             "#24364D"
                             (Operator PreviewOperatorDraft)
                             dispatch
@@ -180,7 +214,7 @@ module WorkspaceView =
                              else
                                  "Initialize grippers & Start")
                             (canStart
-                             && not (String.IsNullOrWhiteSpace work.Draft)
+                             && validDraft
                              && (work.MotionReady <> ServiceSingleChunk || work.DraftMode = ReviewInference))
                             "#285C57"
                             (Operator StartOperatorDraft)
@@ -188,71 +222,6 @@ module WorkspaceView =
                         button "OpenPosePanel" "Set pose" available "#24364D" (OpenRobotSection RobotPoses) dispatch ]
                   if canStart && not model.Operator.GrippersInitialized then
                       label "First task start may calibrate and open cold grippers." 12. true
-                  details
-                      "TaskOptions"
-                      "Task options"
-                      [ field
-                            "TaskCondition"
-                            "Done when"
-                            work.DoneWhen
-                            available
-                            (TaskConditionChanged >> Work)
-                            dispatch
-                        field
-                            "TaskLimit"
-                            "Time limit (seconds)"
-                            work.LimitText
-                            available
-                            (TaskLimitChanged >> Work)
-                            dispatch ]
-                      model
-                      dispatch
-                  for item in work.Cards do
-                      card
-                          ("TaskCard-" + string item.Id)
-                          [ label item.Instruction 16. false
-                            ComboBox.create
-                                [ ComboBox.name ("TaskMode-" + string item.Id)
-                                  ComboBox.dataItems [ "One chunk"; "Continuous" ]
-                                  ComboBox.selectedIndex (if item.Mode = ContinuousTask then 1 else 0)
-                                  ComboBox.isEnabled available
-                                  ComboBox.onSelectedIndexChanged (fun index ->
-                                      if index >= 0 then
-                                          let mode = if index = 1 then ContinuousTask else ReviewInference
-
-                                          if mode <> item.Mode then
-                                              dispatch (Work(TaskCardModeChanged(item.Id, mode)))) ]
-                            :> IView
-                            label
-                                (TaskWorkspace.modeName item.Mode + " · " + TaskWorkspace.cardStatus item.Status)
-                                12.
-                                true
-                            if item.Mode = ContinuousTask then
-                                label (TaskWorkspace.completionDescription work.CompletionMode) 12. true
-                            if
-                                item.Status = AttentionTask
-                                && work.Status = WorkspaceIdle
-                                && item.Evidence <> ""
-                            then
-                                label ("Last task attempt · " + item.Evidence) 12. true
-                            row
-                                [ action
-                                      ("VisualizeTask-" + string item.Id)
-                                      "Preview"
-                                      available
-                                      (VisualizeTask item.Id)
-                                      dispatch
-                                  action
-                                      ("StartTask-" + string item.Id)
-                                      (if model.Operator.GrippersInitialized then
-                                           "Start"
-                                       else
-                                           "Initialize grippers & Start")
-                                      (canStart
-                                       && (work.MotionReady <> ServiceSingleChunk || item.Mode = ReviewInference))
-                                      (StartSingleTask item.Id)
-                                      dispatch
-                                  action ("EditTask-" + string item.Id) "Edit" available (EditTask item.Id) dispatch ] ]
                   match model.Operator.Stage with
                   | OperatorProblem _ ->
                       row
@@ -264,6 +233,7 @@ module WorkspaceView =
     let private setup (model: Model) dispatch =
         let work = model.Workspace
         let editable = work.Run.IsNone
+        let canChangeBackend = PolicyBackendSelection.canChange model
 
         scroll (
             stack
@@ -279,13 +249,138 @@ module WorkspaceView =
                       [ ControllerView.connectionSettings model dispatch ]
                       model
                       dispatch
-                  details "SetupCosmos" "Cosmos" (ArmView.cosmosSettings model dispatch) model dispatch
+                  details
+                      "SetupCosmos"
+                      "Cosmos models"
+                      [ label "Motion policy" 16. false
+                        label "Cartesian execution" 12. true
+                        ComboBox.create
+                            [ ComboBox.name "CartesianExecutionStrategy"
+                              ComboBox.dataItems [ "Observe → Move → Hold"; "Streaming handoffs (experimental)" ]
+                              ComboBox.selectedIndex (if work.CartesianStrategy = ObserveMoveHold then 0 else 1)
+                              ComboBox.isEnabled (work.Run.IsNone && editable)
+                              ComboBox.onSelectedIndexChanged (fun index ->
+                                  if index >= 0 then
+                                      let strategy = if index = 0 then ObserveMoveHold else ExperimentalStreaming
+
+                                      if strategy <> work.CartesianStrategy then
+                                          dispatch (Work(TaskStrategyChanged strategy))) ]
+                        :> IView
+                        label "Policy-serving backend" 12. true
+                        PolicyView.backendSelector model dispatch
+                        label model.Policy.Endpoint 12. true
+                        row
+                            [ action
+                                  "AddPolicyBackend"
+                                  "Add"
+                                  canChangeBackend
+                                  (PolicyBackends(BeginBackendEdit false))
+                                  dispatch
+                              action
+                                  "EditPolicyBackend"
+                                  "Edit"
+                                  canChangeBackend
+                                  (PolicyBackends(BeginBackendEdit true))
+                                  dispatch
+                              action
+                                  "RemovePolicyBackend"
+                                  "Remove"
+                                  (canChangeBackend && model.Policy.Backends.Length > 1)
+                                  (PolicyBackends RemoveBackend)
+                                  dispatch ]
+                        match model.Policy.BackendDraft with
+                        | Some draft ->
+                            field
+                                "PolicyBackendName"
+                                "Backend name"
+                                draft.Entry.Name
+                                canChangeBackend
+                                (ChangeBackendName >> PolicyBackends >> Work)
+                                dispatch
+
+                            field
+                                "TaskMotionEndpoint"
+                                "Loopback HTTP base URL"
+                                draft.Entry.Url
+                                canChangeBackend
+                                (ChangeBackendUrl >> PolicyBackends >> Work)
+                                dispatch
+
+                            row
+                                [ action
+                                      "SavePolicyBackend"
+                                      "Save and select"
+                                      canChangeBackend
+                                      (PolicyBackends SaveBackend)
+                                      dispatch
+                                  action
+                                      "CancelPolicyBackend"
+                                      "Cancel"
+                                      canChangeBackend
+                                      (PolicyBackends CancelBackendEdit)
+                                      dispatch ]
+
+                            match model.Policy.BackendError with
+                            | Some reason -> label reason 12. false
+                            | None -> ()
+                        | None -> ()
+                        Button.create
+                            [ Button.content "Motion policy settings"
+                              Button.isEnabled editable
+                              Button.onClick (fun _ -> BackendSettingsWindow.showInference ()) ]
+                        :> IView
+                        action "CheckTaskServices" "Retry models" editable CheckTaskServices dispatch
+                        if model.Policy.Endpoint = PolicyEndpoint.blazeUrl then
+                            label "Start the rust-cosmos Blaze server locally, then select Retry models." 12. true
+                        elif model.Policy.Endpoint = PolicyEndpoint.defaultUrl then
+                            button
+                                "StartPolicyServer"
+                                "Start local vLLM server"
+                                editable
+                                "#24364D"
+                                PolicyStartServer
+                                dispatch
+                        label (readiness "Motion" work.MotionReady) 12. true
+                        label "Completion verifier" 16. false
+                        field
+                            "TaskVisionUrl"
+                            "Completion endpoint"
+                            work.VerifierUrl
+                            editable
+                            (VerifierUrlChanged >> Work)
+                            dispatch
+
+                        field
+                            "TaskVisionModel"
+                            "Completion model"
+                            work.VerifierModel
+                            editable
+                            (VerifierModelChanged >> Work)
+                            dispatch
+                        label
+                            (if work.CompletionMode = StopOrTimeLimit then
+                                 "Completion detection · off"
+                             else
+                                 readiness "Completion" work.VerifierReady)
+                            12.
+                            true
+                        label "Arm chat and navigation" 16. false
+                        yield! ArmView.cosmosSettings model dispatch ]
+                      model
+                      dispatch
                   details
                       "SetupGuards"
                       "Guards"
-                      [ yield!
-                            ControllerView.remoteTimeoutSettings model.Settings (model.Session.Stage = Offline) dispatch
+                      [ if not editable then
+                            label "End the current task to edit its guards. You can keep the robot connected." 12. true
+                        yield! ControllerView.remoteTimeoutSettings model.Settings editable dispatch
                         ControllerView.taskCompletionSettings model dispatch
+                        Button.create
+                            [ Button.content "Joint speed, acceleration and hand speed limits"
+                              Button.isEnabled editable
+                              Button.onClick (fun _ ->
+                                  BackendSettingsWindow.show model.Settings.Transport (model.Session.Stage = Offline)) ]
+                        :> IView
                         label "Scene height clearance" 16. false
                         row
                             [ button
@@ -359,6 +454,29 @@ module WorkspaceView =
                                 "#24364D"
                                 (Operator SaveOperatorTable)
                                 dispatch
+                        details
+                            "SetupCycleThresholds"
+                            "Task and motion thresholds"
+                            [ label
+                                  "Camera, observation and start-pose limits apply to task execution. Cycle budgets, progress and endpoint checks apply to Observe → Move → Hold. Additional swept clearance applies to workstation-solved joint chunks."
+                                  12.
+                                  true
+                              for key, title, choices, _ in CycleGuardSettings.controls do
+                                  label title 14. false
+
+                                  ComboBox.create
+                                      [ ComboBox.name ("Guard-" + key)
+                                        ComboBox.dataItems (choices |> List.map (CycleGuardSettings.displayValue key))
+                                        ComboBox.selectedIndex (List.findIndex ((=) work.CycleGuards[key]) choices)
+                                        ComboBox.isEnabled editable
+                                        ComboBox.onSelectedIndexChanged (fun i ->
+                                            match List.tryItem i choices with
+                                            | Some value when value <> work.CycleGuards[key] ->
+                                                dispatch (Work(CycleGuardChanged(key, value)))
+                                            | _ -> ()) ]
+                                  :> IView ]
+                            model
+                            dispatch
                         let guards = work.ProgressGuards
 
                         let toggle name title enabled change =
@@ -375,7 +493,7 @@ module WorkspaceView =
 
                         toggle
                             "MeasuredResponseGuard"
-                            "Stop after three commands with little measured response"
+                            "Stop after commands with little measured response"
                             guards.MeasuredResponse
                             (fun value -> { guards with MeasuredResponse = value })
 
@@ -385,17 +503,18 @@ module WorkspaceView =
                         toggle "ReversingGuard" "Stop after reversing moves" guards.Reversing (fun value ->
                             { guards with Reversing = value })
 
-                        toggle "RejectedGuard" "Stop after three rejected plans" guards.Rejections (fun value ->
+                        toggle "RejectedGuard" "Stop after consecutive rejected plans" guards.Rejections (fun value ->
                             { guards with Rejections = value })
 
                         label "Preferences apply on the next task. Each rejected route stays blocked." 12. true
 
                         details
                             "SetupAlwaysOnChecks"
-                            "Always-on checks"
+                            "Enforced interlocks and validation checks (read-only)"
                             [ for title, owner in
                                   [ "Joint reference validity", "SDK and adapter"
-                                    "Measured joint feedback age", "Adapter"
+                                    "Measured joint feedback age (100 ms)", "Adapter"
+                                    "Servo loop gap (50 ms)", "Adapter"
                                     "Released arm movement", "Adapter"
                                     "Exclusive arm ownership", "Adapter"
                                     "Contact detection", "SDK and adapter"
@@ -437,84 +556,6 @@ module WorkspaceView =
                       "SetupAdvanced"
                       "Advanced"
                       [ details
-                            "SetupModels"
-                            "Models"
-                            [ label "Cartesian execution" 12. true
-                              ComboBox.create
-                                  [ ComboBox.name "CartesianExecutionStrategy"
-                                    ComboBox.dataItems [ "Observe → Move → Hold"; "Streaming handoffs (experimental)" ]
-                                    ComboBox.selectedIndex (if work.CartesianStrategy = ObserveMoveHold then 0 else 1)
-                                    ComboBox.isEnabled (work.Run.IsNone && editable)
-                                    ComboBox.onSelectedIndexChanged (fun index ->
-                                        if index >= 0 then
-                                            let strategy = if index = 0 then ObserveMoveHold else ExperimentalStreaming
-
-                                            if strategy <> work.CartesianStrategy then
-                                                dispatch (Work(TaskStrategyChanged strategy))) ]
-                              :> IView
-                              label "Continuous completion" 12. true
-                              ComboBox.create
-                                  [ ComboBox.name "TaskCompletionMode"
-                                    ComboBox.dataItems [ "Stop / time limit"; "Automatic goal detection" ]
-                                    ComboBox.selectedIndex (if work.CompletionMode = DetectCompletion then 1 else 0)
-                                    ComboBox.isEnabled editable
-                                    ComboBox.onSelectedIndexChanged (fun index ->
-                                        if index >= 0 then
-                                            let mode = if index = 1 then DetectCompletion else StopOrTimeLimit
-
-                                            if mode <> work.CompletionMode then
-                                                dispatch (Work(TaskCompletionModeChanged mode))) ]
-                              :> IView
-                              field
-                                  "TaskMotionEndpoint"
-                                  "Motion model (vLLM)"
-                                  model.Policy.Endpoint
-                                  editable
-                                  PolicyEndpointChanged
-                                  dispatch
-                              Button.create
-                                  [ Button.content "Policy backend settings"
-                                    Button.isEnabled editable
-                                    Button.onClick (fun _ ->
-                                        BackendSettingsWindow.show
-                                            model.Settings.Transport
-                                            (model.Session.Stage = Offline)) ]
-                              :> IView
-                              if work.CompletionMode = DetectCompletion then
-                                  field
-                                      "TaskVisionUrl"
-                                      "Completion endpoint"
-                                      work.VerifierUrl
-                                      editable
-                                      (VerifierUrlChanged >> Work)
-                                      dispatch
-
-                                  field
-                                      "TaskVisionModel"
-                                      "Completion model"
-                                      work.VerifierModel
-                                      editable
-                                      (VerifierModelChanged >> Work)
-                                      dispatch
-                              action "CheckTaskServices" "Retry models" editable CheckTaskServices dispatch
-                              button
-                                  "StartPolicyServer"
-                                  "Start motion model"
-                                  editable
-                                  "#24364D"
-                                  PolicyStartServer
-                                  dispatch
-                              label (readiness "Motion" work.MotionReady) 12. true
-                              label
-                                  (if work.CompletionMode = StopOrTimeLimit then
-                                       "Completion detection · off"
-                                   else
-                                       readiness "Completion" work.VerifierReady)
-                                  12.
-                                  true ]
-                            model
-                            dispatch
-                        details
                             "OperatorDiagnostics"
                             "Diagnostics"
                             [ label "Desktop log verbosity" 14. false

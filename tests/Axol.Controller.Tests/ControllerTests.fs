@@ -893,7 +893,7 @@ module ControllerTests =
         Assert.False updated.Policy.SceneClear
 
     [<Fact>]
-    let ``remote timeout change persists only offline and cannot grant motion`` () =
+    let ``remote timeout change persists while idle and cannot grant motion`` () =
         let initial = offlineModel ()
         let changed, effects = ControllerState.update (RemoteTimeoutChanged 2000) initial
         Assert.Equal(2000, changed.Settings.RemoteTimeoutMilliseconds)
@@ -918,8 +918,8 @@ module ControllerTests =
                 Session = Connected None }
 
         let ignored, effects = ControllerState.update (RemoteTimeoutChanged 250) online
-        Assert.Equal(2000, ignored.Settings.RemoteTimeoutMilliseconds)
-        Assert.Empty effects
+        Assert.Equal(250, ignored.Settings.RemoteTimeoutMilliseconds)
+        Assert.Single effects |> ignore
         let invalid, effects = ControllerState.update (RemoteTimeoutChanged 2001) initial
         Assert.Equal(500, invalid.Settings.RemoteTimeoutMilliseconds)
         Assert.True(invalid.Error.IsSome)
@@ -927,7 +927,7 @@ module ControllerTests =
 
 
     [<Fact>]
-    let ``endpoint tolerance saves offline and cannot change a live session or grant authority`` () =
+    let ``endpoint tolerance saves while connected and idle without granting authority`` () =
         let initial = offlineModel ()
 
         let changed, effects =
@@ -957,8 +957,8 @@ module ControllerTests =
         let ignored, effects =
             ControllerState.update (EndpointJointToleranceChanged 0.90) online
 
-        Assert.Equal(0.75, ignored.Settings.EndpointJointToleranceDegrees)
-        Assert.Empty effects
+        Assert.Equal(0.90, ignored.Settings.EndpointJointToleranceDegrees)
+        Assert.Single effects |> ignore
 
         let invalid, effects =
             ControllerState.update (EndpointJointToleranceChanged 1.01) initial

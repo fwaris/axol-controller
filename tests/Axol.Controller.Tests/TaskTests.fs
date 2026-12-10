@@ -488,6 +488,77 @@ module TaskTests =
         | Ok _ -> failwith "Invalid table geometry must stay blocked"
 
     [<Fact>]
+    let cycleGuardSelectionsRoundTripAndLockDuringExecution () =
+        let folder = Directory.CreateTempSubdirectory("AxolGuards")
+        let path = Path.Combine(folder.FullName, "tasks.json")
+
+        try
+            let initial = TaskFixtures.ready ReviewInference
+            let mutable model = initial
+
+            for key, _, choices, original in CycleGuardSettings.controls do
+                let other = choices |> List.find ((<>) original)
+                let next, effects = TaskState.update (CycleGuardChanged(key, other)) model
+                Assert.Contains(SaveTaskWorkspace, effects)
+                Assert.Equal(other, next.Workspace.CycleGuards[key])
+                model <- next
+                let invalid, rejected = TaskState.update (CycleGuardChanged(key, -1)) model
+                Assert.Empty rejected
+                Assert.Equal(other, invalid.Workspace.CycleGuards[key])
+
+            TaskWorkspaceStore.saveTo path model.Workspace model.Policy
+            let restored, _ = TaskWorkspaceStore.loadFrom path
+            Assert.True(restored.CycleGuards = model.Workspace.CycleGuards)
+            let running = TaskFixtures.started ContinuousTask
+
+            let ignored, effects =
+                TaskState.update (CycleGuardChanged("stable_ms", 500)) running
+
+            Assert.Empty effects
+            Assert.True(ignored.Workspace.CycleGuards = running.Workspace.CycleGuards)
+        finally
+            folder.Delete(true)
+
+    [<Fact>]
+    let taskFormAutosavesExactTextAndClearedFieldsAcrossRestarts () =
+        let directory = Directory.CreateTempSubdirectory("AxolTaskForm")
+        let path = Path.Combine(directory.FullName, "tasks.json")
+
+        try
+            let initial = TaskFixtures.ready ReviewInference
+            let mutable model = initial
+
+            for change in
+                [ TaskDraftChanged "  Pick up the cup  "
+                  TaskConditionChanged "cup is lifted"
+                  TaskLimitChanged "1x" ] do
+                let changed, effects = TaskState.update change model
+                Assert.Contains(SaveTaskWorkspace, effects)
+                model <- changed
+                TaskWorkspaceStore.saveTo path model.Workspace model.Policy
+
+            let restored, _ = TaskWorkspaceStore.loadFrom path
+            Assert.Equal("  Pick up the cup  ", restored.Draft)
+            Assert.Equal("cup is lifted", restored.DoneWhen)
+            Assert.Equal("1x", restored.LimitText)
+            Assert.True(restored.Run.IsNone)
+
+            TaskWorkspaceStore.saveTo
+                path
+                { restored with
+                    Draft = ""
+                    DoneWhen = ""
+                    LimitText = ""
+                    FormTaskId = Some restored.Cards.Head.Id }
+                model.Policy
+
+            let cleared, _ = TaskWorkspaceStore.loadFrom path
+            Assert.Equal(("", "", ""), (cleared.Draft, cleared.DoneWhen, cleared.LimitText))
+            Assert.Empty cleared.Cards
+        finally
+            directory.Delete(true)
+
+    [<Fact>]
     let defaultTableHeightIsAnEstimateWithoutWorkspaceAuthority () =
         Assert.Equal("0.762", PolicyTrial.empty.TableHeight)
         Assert.True(PolicyTrial.workspace PolicyTrial.empty |> Result.isError)
@@ -573,6 +644,13 @@ module TaskTests =
                 | _ -> None)
 
         use document = JsonDocument.Parse payload
+        let card = model.Workspace.Cards.Head
+
+        Assert.Equal(
+            card.Instruction + "\nDone when: " + card.DoneWhen,
+            document.RootElement.GetProperty("task").GetString()
+        )
+
         Assert.True(document.RootElement.GetProperty("preview_first").GetBoolean())
         Assert.Equal("continuous", document.RootElement.GetProperty("mode").GetString())
 
@@ -1192,10 +1270,16 @@ module TaskUiTests =
         Assert.False old.Workspace.ModelLedSupported
 
     [<Fact>]
-    let workstationCartesianRequiresSolvedJointCapability () =
+    let cartesianRequiresWorkstationClearanceForTheSelectedBackend () =
         let ready = TaskFixtures.ready ReviewInference
 
-        for version in [ None; Some 2; Some 1 ] do
+        for jetson, version, clearance, expected in
+            [ false, None, None, false
+              false, Some 2, None, false
+              false, Some 1, None, true
+              true, Some 1, None, false
+              true, None, Some 1, false
+              true, Some 1, Some 1, true ] do
             let wire =
                 JsonSerializer.Serialize
                     {| kind = "task_capabilities"
@@ -1203,10 +1287,12 @@ module TaskUiTests =
                        continuous = true
                        return_to_start = true
                        cartesian_execution_version = 1
+                       named_pose_backend = jetson
+                       jetson_workstation_clearance_version = clearance
                        solved_joint_version = version |}
 
             let negotiated, _ = TaskState.update (TaskWireReceived wire) ready
-            Assert.Equal<bool>((version = Some 1), negotiated.Workspace.CartesianSupported)
+            Assert.Equal<bool>(expected, negotiated.Workspace.CartesianSupported)
 
     [<Fact>]
     let taskTableChoiceCannotChangeDuringARunOrGrantAuthority () =
@@ -1488,10 +1574,79 @@ module TaskUiTests =
             { model.Policy with
                 Endpoint = "http://127.0.0.1:8011" }
 
+        let legacy = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText path) |> nonNull
+        legacy.AsObject().Remove("policy_backends") |> ignore
+        File.WriteAllText(path, legacy.ToJsonString())
+
         let restored, policy = TaskWorkspaceStore.loadFrom path
         Assert.Equal("http://127.0.0.1:8009", policy.Endpoint)
         Assert.True restored.Run.IsNone
         Assert.Equal(NotChecked, restored.MotionReady)
+
+    [<Fact>]
+    let policyBackendHotSwitchPersistsAndRejectsStaleReadiness () =
+        let model = TaskFixtures.ready ReviewInference
+
+        let apply action state =
+            TaskState.update (PolicyBackends action) state
+
+        let edit action state = apply action state |> fst
+
+        let draft =
+            model
+            |> edit (BeginBackendEdit false)
+            |> edit (ChangeBackendName "Lab")
+            |> edit (ChangeBackendUrl "http://localhost:8011/")
+
+        Assert.Equal(model.Policy.Endpoint, draft.Policy.Endpoint)
+        let selected, effects = apply SaveBackend draft
+        Assert.Equal("http://localhost:8011", selected.Policy.Endpoint)
+        Assert.Equal(model.Session, selected.Session)
+        Assert.Contains(ProbeTaskMotion selected.Policy.Endpoint, effects)
+        Assert.DoesNotContain(FreezeTaskTransports, effects)
+        Assert.Equal(CheckingService, selected.Workspace.MotionReady)
+
+        let stale, _ =
+            TaskState.update (TaskMotionChecked(model.Policy.Endpoint, ServiceReady)) selected
+
+        Assert.Equal(CheckingService, stale.Workspace.MotionReady)
+
+        let path =
+            Path.Combine(Path.GetTempPath(), "Axol.Tests", Guid.NewGuid().ToString(), "tasks.json")
+
+        TaskWorkspaceStore.saveTo path selected.Workspace selected.Policy
+        let _, restored = TaskWorkspaceStore.loadFrom path
+        Assert.Equal(selected.Policy.Endpoint, restored.Endpoint)
+        Assert.Equal<PolicyBackend list>(selected.Policy.Backends, restored.Backends)
+
+        let renamed =
+            selected
+            |> edit (BeginBackendEdit true)
+            |> edit (ChangeBackendName "Lab 2")
+            |> edit SaveBackend
+
+        Assert.Equal("Lab 2", (List.last renamed.Policy.Backends).Name)
+
+        let duplicate =
+            renamed
+            |> edit (BeginBackendEdit true)
+            |> edit (ChangeBackendUrl PolicyEndpoint.blazeUrl)
+            |> edit SaveBackend
+
+        Assert.True(duplicate.Policy.BackendError.IsSome)
+        let deleted = edit RemoveBackend renamed
+        Assert.Equal(PolicyEndpoint.defaultUrl, deleted.Policy.Endpoint)
+        Assert.Equal<PolicyBackend list>(PolicyEndpoint.defaults, deleted.Policy.Backends)
+        let running = TaskFixtures.started ContinuousTask
+
+        for action in
+            [ SelectBackend PolicyEndpoint.blazeUrl
+              RemoveBackend
+              BeginBackendEdit true
+              SaveBackend ] do
+            let same, effects = apply action running
+            Assert.Equal(running.Policy, same.Policy)
+            Assert.Empty effects
 
     let private boundedPlanPayload runId =
         let plan = TaskFixtures.preview
@@ -2032,6 +2187,19 @@ module TaskUiTests =
             Assert.Empty effects
             Assert.Equal(canceled.Operator, late.Operator)
 
+    [<Theory>]
+    [<InlineData("")>]
+    [<InlineData("  ")>]
+    [<InlineData("Pick up the bottle.")>]
+    let conditionDefaultsToInstructionWithoutRepeatingIt condition =
+        let card =
+            { TaskFixtures.card ContinuousTask with
+                Instruction = "Pick up the bottle."
+                DoneWhen = condition }
+
+        Assert.Equal(card.Instruction, TaskWorkspace.motionPrompt card)
+        Assert.Equal(card.Instruction, TaskWorkspace.completionCondition card.Instruction card.DoneWhen)
+
     let assertCartesianPreviewOnlyControls () =
         let initial = TaskFixtures.ready ReviewInference
 
@@ -2058,10 +2226,18 @@ module TaskUiTests =
                     | :? Button as b when b.Name = name -> Some b
                     | _ -> None)
 
+            for name in [ "TaskComposer"; "TaskCondition"; "TaskLimit" ] do
+                let field =
+                    window.GetVisualDescendants()
+                    |> Seq.pick (function
+                        | :? TextBox as box when box.Name = name -> Some box
+                        | _ -> None)
+
+                Assert.True(field.IsEffectivelyVisible)
+                Assert.True(field.IsEnabled)
+
             Assert.False((button "StartDraft").IsEnabled)
-            Assert.False((button ("StartTask-" + string model.Workspace.Cards.Head.Id)).IsEnabled)
             Assert.True((button "PreviewDraft").IsEnabled)
-            Assert.True((button ("VisualizeTask-" + string model.Workspace.Cards.Head.Id)).IsEnabled)
             Assert.True((button "OpenPosePanel").IsEnabled)
         finally
             window.Close()
@@ -2524,7 +2700,7 @@ module ContinuousInferenceTests =
         Assert.Empty effects
 
     [<Fact>]
-    let ``Axol task sends absolute tool alignments and jaw targets`` () =
+    let ``Axol task requires workstation clearance before sending targets`` () =
         let initial = running ()
         let run = initial.Workspace.Run.Value
         let observation = Guid.NewGuid()
@@ -2555,16 +2731,11 @@ module ContinuousInferenceTests =
             TaskState.update (CartesianTaskInferenceReady(run.Id, observation, 1., Ok prediction)) model
 
         match effects with
-        | [ SendTaskCommand(id, "task_predict", payload) ] ->
+        | [ SubmitCartesianTask(id, observed, _, actual, _, _) ] ->
             Assert.Equal(run.Id, id)
-            use doc = JsonDocument.Parse payload
-            let targets = doc.RootElement.GetProperty("tool_targets")
-            Assert.Equal(32, targets.GetArrayLength())
-            Assert.Equal(0.21, targets.[0].[0].GetDouble(), 10)
-            Assert.Equal(-0.22, targets.[0].[10].GetDouble(), 10)
-            Assert.Equal(0.4, targets.[0].[9].GetDouble())
-            Assert.Equal(0.6, targets.[0].[19].GetDouble())
-        | _ -> failwithf "Expected only a Jetson prediction command, got %A" effects
+            Assert.Equal(observation, observed)
+            Assert.Equal(prediction, actual)
+        | _ -> failwithf "Expected workstation clearance, got %A" effects
 
     [<Fact>]
     let ``Prediction acknowledgement starts another capture while validation and motion survive`` () =
@@ -3780,7 +3951,7 @@ module TaskLoopRejectionTests =
 
                 match next.Workspace.Status with
                 | WorkspaceAttention text ->
-                    Assert.Contains("three planning attempts", text)
+                    Assert.Contains("3 planning attempts", text)
                     Assert.Contains(reason, text)
                 | other -> failwithf "Unexpected status %A" other
 
@@ -3803,7 +3974,7 @@ module SequentialCycleUiTests =
                    return_to_start = true
                    sequential_cycle_version = version
                    endpoint_hold_version = 2
-                   endpoint_tolerance_version = 1
+                   endpoint_tolerance_version = 2
                    endpoint_joint_tolerance_degrees = 0.60 |}
 
         let updated, _ =
@@ -3825,7 +3996,7 @@ module SequentialCycleUiTests =
                    return_to_start = true
                    sequential_cycle_version = 2
                    endpoint_hold_version = (if version = 0 then None else Some version)
-                   endpoint_tolerance_version = 1
+                   endpoint_tolerance_version = 2
                    endpoint_joint_tolerance_degrees = 0.60 |}
 
         let after, _ =
@@ -3976,18 +4147,29 @@ module SequentialCycleUiTests =
         let second, _ = TaskState.update rejected (awaiting first)
         let third, _ = TaskState.update rejected (awaiting second)
         Assert.Equal(2, second.Workspace.Run.Value.PlanningRejections)
-        Assert.Contains("three rejected cycles", third.Workspace.Notice)
+        Assert.Contains("3 rejected cycles", third.Workspace.Notice)
         Assert.NotEqual(WorkspaceActive, third.Workspace.Status)
 
     [<Fact>]
-    let ``Changing strategy is session local and cannot authorize motion`` () =
+    let ``Changing Cartesian strategy persists across restarts and cannot authorize motion`` () =
         let initial = TaskFixtures.ready ReviewInference
         Assert.Equal(ObserveMoveHold, initial.Workspace.CartesianStrategy)
 
         let changed, effects =
             TaskState.update (TaskStrategyChanged ExperimentalStreaming) initial
 
-        Assert.Empty effects
+        Assert.Equal<WorkspaceEffect list>([ SaveTaskWorkspace ], effects)
+        let folder = Directory.CreateTempSubdirectory("AxolCartesianStrategy")
+        let path = Path.Combine(folder.FullName, "tasks.json")
+
+        try
+            for selected in [ changed; initial ] do
+                TaskWorkspaceStore.saveTo path selected.Workspace selected.Policy
+                let restored, _ = TaskWorkspaceStore.loadFrom path
+                Assert.Equal(selected.Workspace.CartesianStrategy, restored.CartesianStrategy)
+        finally
+            folder.Delete(true)
+
         Assert.Equal(ExperimentalStreaming, changed.Workspace.CartesianStrategy)
         Assert.Equal(initial.Arms, changed.Arms)
         let running, _ = preparing ()
@@ -4002,9 +4184,9 @@ module SequentialCycleUiTests =
 module EndpointToleranceCapabilityTests =
     [<Theory>]
     [<InlineData(0, 0.75, false)>]
-    [<InlineData(1, 0.75, true)>]
-    [<InlineData(1, 0.60, false)>]
-    [<InlineData(2, 0.75, false)>]
+    [<InlineData(2, 0.75, true)>]
+    [<InlineData(2, 0.60, false)>]
+    [<InlineData(1, 0.75, false)>]
     let ``sequential capability must advertise the exact session joint tolerance`` version advertised expected =
         let initial = TaskFixtures.ready ContinuousTask
 
@@ -4037,7 +4219,20 @@ module EndpointToleranceCapabilityTests =
 
 
 module EndpointToleranceViewTests =
-    let ``endpoint setting renders consistently and cannot edit an online session`` () =
+    [<Fact>]
+    let ``active tasks keep their guard settings`` () =
+        let running = TaskFixtures.started ContinuousTask
+
+        for change in
+            [ RemoteTimeoutChanged 100
+              LiveTrackingChanged 10
+              TableReadyElbowSpeedChanged 0.05
+              EndpointJointToleranceChanged 0.1 ] do
+            let updated, effects = ControllerState.update change running
+            Assert.Equal(running.Settings, updated.Settings)
+            Assert.Empty effects
+
+    let ``endpoint setting renders consistently while idle`` () =
         for width, height in [ 1000., 730.; 1360., 940.; 1600., 760. ] do
             for online in [ false; true ] do
                 let model =
@@ -4073,18 +4268,17 @@ module EndpointToleranceViewTests =
                             | _ -> None)
 
                     Assert.Equal("0.015", string speed.SelectedItem)
-                    Assert.Equal(not online, speed.IsEnabled)
+                    Assert.True speed.IsEnabled
                     Assert.Equal("0.60", string choice.SelectedItem)
-                    Assert.Equal(not online, choice.IsEnabled)
+                    Assert.True choice.IsEnabled
                     Assert.True(choice.Bounds.Width > 0. && choice.Bounds.Height > 0.)
                     Assert.Empty messages
 
-                    if not online then
-                        speed.SelectedIndex <- 2
-                        choice.SelectedIndex <- 13
-                        Dispatcher.UIThread.RunJobs()
-                        Assert.Contains(TableReadyElbowSpeedChanged 0.020, messages)
-                        Assert.Contains(EndpointJointToleranceChanged 0.75, messages)
+                    speed.SelectedIndex <- 2
+                    choice.SelectedIndex <- 13
+                    Dispatcher.UIThread.RunJobs()
+                    Assert.Contains(TableReadyElbowSpeedChanged 0.020, messages)
+                    Assert.Contains(EndpointJointToleranceChanged 0.75, messages)
                 finally
                     window.Close()
 

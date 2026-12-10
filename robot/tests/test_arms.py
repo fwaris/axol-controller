@@ -232,6 +232,23 @@ class InterlockSnapshotTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_guard_edit_reaches_next_plan_in_same_generation(self):
+        await self.enable()
+        generation = self.controller.state.generation
+        guards = dict(tracking_tenths=15, endpoint_degrees=.35, elbow_speed=.025)
+        reply = await self.send("guarded_plan", action={"kind": "hold"}, **guards)
+        self.assertTrue(reply["ok"], reply["error"])
+        await self.controller.operation
+        self.assertEqual(generation, self.controller.state.generation)
+        self.assertEqual("ready", self.controller.state.phase)
+        self.assertEqual(1.5, self.controller.live_tracking_degrees)
+        self.assertEqual(.35, self.controller.tasks.endpoint_joint_tolerance)
+        self.assertEqual(.025, self.controller.planning_session.elbow_speed)
+        invalid = await self.send("guarded_plan", action={"kind": "hold"}, **dict(guards, tracking_tenths=25, endpoint_degrees=float("nan")))
+        self.assertFalse(invalid["ok"])
+        self.assertEqual(1.5, self.controller.live_tracking_degrees)
+        self.assertEqual(.35, self.controller.tasks.endpoint_joint_tolerance)
+
     async def test_repeated_plans_reuse_worker_but_disconnect_discards_it(self):
         await self.enable()
         for _ in range(2):

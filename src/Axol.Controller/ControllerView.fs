@@ -86,7 +86,7 @@ module ControllerView =
                             dispatch (RemoteTimeoutChanged value)) ]
           :> IView
           label
-              "Maximum time arms and wheels can continue without fresh movement authority. Applies on reconnect."
+              "Maximum time arms and wheels can continue without fresh movement authority. Editing saves the timeout for the next connection."
               muted
               12. ]
 
@@ -290,7 +290,11 @@ module ControllerView =
                                                       button "Copy errors" true (CopyErrorText details) dispatch ]
                                             if model.SettingsOpen && not model.Simulation then
                                                 card
-                                                    [ yield! remoteTimeoutSettings settings offline dispatch
+                                                    [ yield!
+                                                          remoteTimeoutSettings
+                                                              settings
+                                                              model.Workspace.Run.IsNone
+                                                              dispatch
                                                       yield! connectionFields model dispatch ]
                                             card
                                                 [ label "HOLD SHIFT +" accent 13.0
@@ -350,7 +354,7 @@ module ControllerView =
                               |> List.tryFindIndex ((=) model.Settings.TableReadyElbowRadPerSec)
                               |> Option.defaultValue -1
                           )
-                          ComboBox.isEnabled (model.Session.Stage = Offline)
+                          ComboBox.isEnabled (model.Workspace.Run.IsNone)
                           ComboBox.onSelectedIndexChanged (fun index ->
                               if index >= 0 then
                                   match List.tryItem index Axol.Motion.TableReadyElbowSpeed.choices with
@@ -358,19 +362,32 @@ module ControllerView =
                                       dispatch (TableReadyElbowSpeedChanged value)
                                   | _ -> ()) ]
                     :> IView
-                    label "Applies to both elbows when planning Table Ready in the next session." muted 12.
+                    label "Applies to both elbows when planning Table Ready on the next pose request." muted 12.
                     label "Live joint tracking tolerance (degrees)" text 14.
                     ComboBox.create
                         [ ComboBox.name "LiveTrackingTolerance"
                           ComboBox.dataItems [ for tenths in 10..30 -> sprintf "%.1f°" (float tenths / 10.) ]
                           ComboBox.selectedIndex (model.Settings.LiveTrackingTenths - 10)
-                          ComboBox.isEnabled (model.Session.Stage = Offline)
+                          ComboBox.isEnabled (model.Workspace.Run.IsNone)
                           ComboBox.onSelectedIndexChanged (fun i ->
                               if i >= 0 && i <= 20 && i + 10 <> model.Settings.LiveTrackingTenths then
                                   dispatch (LiveTrackingChanged(i + 10))) ]
                     :> IView
-                    label "Pose, policy and single-arm tracking during movement. Applies at the next session." muted 12.
-                    label "Task endpoint joint tolerance (degrees)" text 14.
+                    label
+                        "Pose, policy and single-arm tracking during movement. Applies to the next motion request."
+                        muted
+                        12.
+                    label "Maximum hand position error at cycle end (mm)" text 14.
+                    ComboBox.create
+                        [ ComboBox.name "EndpointPositionTolerance"
+                          ComboBox.dataItems [ "3 mm"; "4 mm" ]
+                          ComboBox.selectedIndex (model.Workspace.EndpointPositionMm - 3)
+                          ComboBox.isEnabled model.Workspace.Run.IsNone
+                          ComboBox.onSelectedIndexChanged (fun index ->
+                              if index >= 0 && index <= 1 && index + 3 <> model.Workspace.EndpointPositionMm then
+                                  dispatch (Work(EndpointPositionChanged(index + 3)))) ]
+                    :> IView
+                    label "Maximum endpoint angular error (degrees)" text 14.
                     ComboBox.create
                         [ ComboBox.name "EndpointJointTolerance"
                           ComboBox.dataItems (
@@ -379,17 +396,17 @@ module ControllerView =
                                   value.ToString("F2", Globalization.CultureInfo.InvariantCulture))
                           )
                           ComboBox.selectedIndex (choices |> List.findIndex ((=) value))
-                          ComboBox.isEnabled (model.Session.Stage = Offline)
+                          ComboBox.isEnabled (model.Workspace.Run.IsNone)
                           ComboBox.onSelectedIndexChanged (fun index ->
                               if index >= 0 && index < choices.Length && choices[index] <> value then
                                   dispatch (EndpointJointToleranceChanged choices[index])) ]
                     :> IView
                     label
-                        "All 14 arm joints. Default 0.60 degrees. Disconnect to edit; saves automatically and applies on reconnect."
+                        "Each of the 14 arm joints and each hand’s orientation must be within this angle of its target. Default 0.60°. Saves automatically for the next task."
                         muted
                         12.
                     label
-                        "Task completion only. Live tracking, hand position/orientation and clearance checks remain separate."
+                        "This setting controls task completion. Hand position, jaw, clearance and live tracking have separate limits."
                         muted
                         12. ] ]
         :> IView

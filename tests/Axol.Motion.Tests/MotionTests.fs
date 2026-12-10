@@ -280,6 +280,30 @@ type MotionTests() =
         Assert.False(result.TryGetProperty("native_reset") |> fst)
 
     [<Fact>]
+    member _.NativePreflightChecksJointRequestIntegrity() =
+        let action =
+            {| kind = "joint"
+               side = "left"
+               joint = "shoulder_1"
+               delta_rad = 0.001 |}
+
+        let request = Fixture.request action
+        let plan = Fixture.run action
+
+        let check value =
+            WorkstationPreflight.desktop Fixture.model request (Fixture.element {| |}) value CancellationToken.None
+
+        Assert.Equal(plan.GetRawText(), (check plan).GetRawText())
+        let changed = System.Text.Json.Nodes.JsonNode.Parse(plan.GetRawText()) |> nonNull
+        changed["digest"] <- System.Text.Json.Nodes.JsonValue.Create("changed")
+
+        let ex =
+            Assert.Throws<InvalidOperationException>(fun () ->
+                check (JsonSerializer.SerializeToElement changed) |> ignore)
+
+        Assert.Contains("integrity", ex.Message)
+
+    [<Fact>]
     member _.``Display only geometry preserves 33 native rows without executable authority``() =
         let unusual =
             Fixture.native
@@ -3687,8 +3711,10 @@ module WorkstationClearanceTests =
         Assert.Contains("Measured task start", Option.get error)
         Assert.Contains("right_e1", Option.get error)
 
-    [<Fact>]
-    let retargetRecordedSequentialElbowApproach () =
+    [<Theory>]
+    [<InlineData(false)>]
+    [<InlineData(true)>]
+    let retargetRecordedSequentialElbowApproach projectJaws =
         use profile =
             JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
 
@@ -3701,6 +3727,12 @@ module WorkstationClearanceTests =
 
         let state = MotionJson.numbers 16 (capture.RootElement.GetProperty "state")
         let first = MotionJson.numbers 20 (capture.RootElement.GetProperty "first")
+
+        let first =
+            if projectJaws then
+                first |> List.updateAt 9 -0.125 |> List.updateAt 19 1.21875
+            else
+                first
 
         let anchor =
             CartesianActions.measured model state
@@ -3765,8 +3797,8 @@ module WorkstationClearanceTests =
                 Assert.Equal(current[15], endpoint[15])
                 follow (remaining - 1) endpoint
             else
-                Assert.Equal(target.Left.Jaw, endpoint[7])
-                Assert.Equal(target.Right.Jaw, endpoint[15])
+                Assert.Equal(Math.Clamp(target.Left.Jaw, 0., 1.), endpoint[7])
+                Assert.Equal(Math.Clamp(target.Right.Jaw, 0., 1.), endpoint[15])
                 let actual = measured endpoint
 
                 for hand, goal in [ actual.Left, target.Left; actual.Right, target.Right ] do
@@ -3775,3 +3807,29 @@ module WorkstationClearanceTests =
                     Assert.InRange(dp.Z, -0.001, TaskSurfaceRetarget.maximumLift)
 
         follow 32 row
+
+    [<Fact>]
+    let malformedFinalTargetRejectsTheChunkBeforeApprovingAnApproach () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        use capture =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sequential-elbow-target.json")))
+
+        let model = MotionModel.loadWithIk true Fixture.cache profile.RootElement
+        let state = MotionJson.numbers 16 (capture.RootElement.GetProperty "state")
+        let first = MotionJson.numbers 20 (capture.RootElement.GetProperty "first")
+        let anchor = CartesianActions.measured model state |> Result.defaultWith failwith
+
+        let binding =
+            Fixture.element
+                {| geometry_id = model.Id
+                   anchor = CartesianActions.encode anchor
+                   actions = List.replicate 31 first @ [ List.replicate 20 0. ] |}
+
+        let error =
+            Assert.Throws<InvalidOperationException>(fun () ->
+                CartesianPlanner.solveJointChunk true model state binding CancellationToken.None
+                |> ignore)
+
+        Assert.Contains("Cosmos row 31: Degenerate rotation column", error.Message)

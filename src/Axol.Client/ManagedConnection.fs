@@ -77,7 +77,7 @@ type private ConnectionMessage =
     | ShutdownFinished of Guid * SessionFeedback
     | TransportEnded of Guid option * string option
     | ReadSnapshot of AsyncReplyChannel<SessionSnapshot>
-    | ReadArmAccess of AsyncReplyChannel<ArmAccess option>
+    | ReadArmAccess of AsyncReplyChannel<(ArmAccess * RemoteLinkTimeout) option>
     | ReadMode of AsyncReplyChannel<RobotConnectionMode>
 
 module private ConnectionLifecycle =
@@ -301,7 +301,7 @@ type ManagedConnection
                                                   TaskEndpoint = Uri $"ws://127.0.0.1:{uri.Port + 2}/task-plan"
                                                   Token = "simulation" }))
 
-                            reply.Reply access
+                            reply.Reply(access |> Option.map (fun arm -> arm, operation.RemoteTimeout))
                             state
                         | _, ReadArmAccess reply ->
                             reply.Reply None
@@ -399,7 +399,8 @@ type ManagedConnection
     member _.Snapshot = agent.PostAndReply ReadSnapshot
     member _.Mode = agent.PostAndReply ReadMode
     member this.Simulation = this.Mode.IsSimulation
-    member _.ArmAccess = agent.PostAndReply ReadArmAccess
+    member _.ArmAccessAndTimeout = agent.PostAndReply ReadArmAccess
+    member this.ArmAccess = this.ArmAccessAndTimeout |> Option.map fst
 
     member _.Connect(settings, secrets, ?mode) =
         let selected =

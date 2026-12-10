@@ -75,6 +75,34 @@ module ArmFixtures =
         (listener.LocalEndpoint :?> IPEndPoint).Port
 
 module MathNetProtocolTests =
+    [<Fact>]
+    let ``idle guard edits accompany task start and leave Stop independent`` () =
+        let settings =
+            { ConnectionSettings.defaults with
+                LiveTrackingTenths = 15
+                EndpointJointToleranceDegrees = 0.35
+                TableReadyElbowRadPerSec = 0.025 }
+
+        let encode command =
+            ArmProtocol.encodeWithGuards
+                (Some settings)
+                None
+                None
+                (ArmFixtures.telemetry ())
+                1L
+                ArmAuthority.empty
+                command
+
+        use start = JsonDocument.Parse(encode (TaskCommand("task_begin", "{}")))
+        Assert.Equal("guarded_task_begin", start.RootElement.GetProperty("kind").GetString())
+        Assert.Equal(15, start.RootElement.GetProperty("tracking_tenths").GetInt32())
+        Assert.Equal(0.35, start.RootElement.GetProperty("endpoint_degrees").GetDouble())
+        Assert.Equal(0.025, start.RootElement.GetProperty("elbow_speed").GetDouble())
+
+        use stop = JsonDocument.Parse(encode StopArmMovement)
+        Assert.Equal("stop", stop.RootElement.GetProperty("kind").GetString())
+        Assert.False(stop.RootElement.TryGetProperty("elbow_speed") |> fst)
+
     [<Theory>]
     [<InlineData(false)>]
     [<InlineData(true)>]

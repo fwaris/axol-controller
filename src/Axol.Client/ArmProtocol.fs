@@ -279,7 +279,8 @@ module ArmProtocol =
         | ArmConnectionRefused reason -> Error("Arm connection refused: " + reason)
         | error -> Error("Invalid arm reply: " + error.Message)
 
-    let private encodeCore
+    let encodeWithGuards
+        (guards: ConnectionSettings option)
         (renewal: (ArmRemoteGrant * float) option)
         (remote: ArmRemoteGrant option)
         (status: ArmTelemetry)
@@ -329,7 +330,14 @@ module ArmProtocol =
             | ArmStatus -> "status"
             | ArmPulse -> "pulse"
 
-        writer.WriteString("kind", kind)
+        match guards, kind with
+        | Some settings,
+          ("plan" | "start" | "task_begin" | "task_return" | "policy_review" | "task_operator_preview" | "task_operator_pose" | "task_operator_stereo_review" | "task_operator_stereo_move" | "task_operator_splay_move" | "task_preparation_start") ->
+            writer.WriteString("kind", "guarded_" + kind)
+            writer.WriteNumber("tracking_tenths", settings.LiveTrackingTenths)
+            writer.WriteNumber("endpoint_degrees", settings.EndpointJointToleranceDegrees)
+            writer.WriteNumber("elbow_speed", settings.TableReadyElbowRadPerSec)
+        | _ -> writer.WriteString("kind", kind)
 
         match command with
         | TaskCommand(_, payload) ->
@@ -345,6 +353,9 @@ module ArmProtocol =
                           "kind"
                           "can_move"
                           "age_ms"
+                          "tracking_tenths"
+                          "endpoint_degrees"
+                          "elbow_speed"
                           "authority_id"
                           "lease_renewal"
                           "authority_epoch"
@@ -499,10 +510,10 @@ module ArmProtocol =
         stream.ToArray()
 
     let encode status sequence authority command =
-        encodeCore None None status sequence authority command
+        encodeWithGuards None None None status sequence authority command
 
     let encodeRemote grant status sequence authority command =
-        encodeCore None (Some grant) status sequence authority command
+        encodeWithGuards None None (Some grant) status sequence authority command
 
     let encodeRenewal grant age status sequence authority command =
-        encodeCore (Some(grant, age)) None status sequence authority command
+        encodeWithGuards None (Some(grant, age)) None status sequence authority command

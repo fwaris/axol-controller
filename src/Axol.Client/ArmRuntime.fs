@@ -182,6 +182,7 @@ type ArmAcknowledgement =
 
 /// Serialized DU lifecycle; mutable sockets remain entirely at this IO boundary.
 type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
+    let mutable guardSettings: ConnectionSettings option = None
     let changed = Event<ArmSnapshot>()
     let statusChanged = Event<ArmTelemetry>()
     let policyReceived = Event<ArmTelemetry * string>()
@@ -291,12 +292,16 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                                             | _ -> None
 
                                         let bytes =
-                                            match grant, renewal with
-                                            | Some value, _ ->
-                                                ArmProtocol.encodeRemote value state sequence authority command
-                                            | _, Some(value, age, _) ->
-                                                ArmProtocol.encodeRenewal value age state sequence authority command
-                                            | _ -> ArmProtocol.encode state sequence authority command
+                                            let renewal = renewal |> Option.map (fun (value, age, _) -> value, age)
+
+                                            ArmProtocol.encodeWithGuards
+                                                (lock feedGate (fun () -> guardSettings))
+                                                renewal
+                                                grant
+                                                state
+                                                sequence
+                                                authority
+                                                command
 
                                         use budget =
                                             CancellationTokenSource.CreateLinkedTokenSource job.Cancellation.Token
@@ -574,6 +579,9 @@ type ArmRuntime(?acknowledged: ArmAcknowledgement -> unit) =
                 }
 
             loop (ArmIdle("Connect to read arm positions; wheels and arms stay disarmed", None)))
+
+    member _.ConfigureMotionGuards(settings) =
+        lock feedGate (fun () -> guardSettings <- Some settings)
 
     member _.Changed = changed.Publish
     member _.StatusChanged = statusChanged.Publish

@@ -136,6 +136,14 @@ def validate_limits(limits):
         raise ValueError("Finite positive controller task motion limits required")
 
 
+def effective_solved_limits(limits):
+    validate_limits(limits)
+    velocity = min(.5 * MAX_VEL, limits["velocity"])
+    return dict(velocity=velocity, elbow=min(velocity, limits["elbow"]),
+                acceleration=min(.5 * MAX_ACCEL, limits["acceleration"]),
+                tip=min(.5 * MAX_TIP_SPEED, limits["tip"]))
+
+
 def solved_task(model,solver,profile,request,chunk):
     from native_actions import validate_native
     from arm_model import vector
@@ -167,6 +175,9 @@ def solved_task(model,solver,profile,request,chunk):
             if np.any((jaws < 0) | (jaws > 1)):
                 raise ValueError("Measured grippers outside the unit interval")
             source[7], source[15] = jaws.tolist()
+        if "task_constraints" in action:
+            from task_completion import check_observed_pose, cycle_limits
+            check_observed_pose(source, action["state"], cycle_limits(action.get("task_constraints") or action))
     fraction = chunk.get("approach_fraction")
     if fraction is not None:
         from sequential_cycle import strategy
@@ -192,6 +203,8 @@ def solved_preview_action(observation, state, run_id, chunk, age):
                   preview_strategy=observation["preview_strategy"], age_seconds=age,
                   measured_start=state[:7]+state[8:15], workspace=observation.get("workspace"),
                   table_mode=observation.get("table_mode","model_led"))
+    if "task_constraints" in observation:
+        action["task_constraints"] = observation["task_constraints"]
     return bind_height(action, observation)
 
 
@@ -228,19 +241,21 @@ def timed_task(model,solver,profile,request,rows,limits,began,binding=None,raw=N
     if sequential: rows=ordered_rows(source,rows)
     # Conservative initial clock; verify derivatives and both hand speeds after blending.
     delta = np.abs(np.diff(np.vstack((source,rows)),axis=0))
-    velocity = np.full(14,min(.5*MAX_VEL,limits["velocity"]))
-    velocity[[3,10]] = np.minimum(velocity[[3,10]],limits["elbow"])
-    acceleration = min(.5*MAX_ACCEL,limits["acceleration"])
-    tip_speed = min(.5*MAX_TIP_SPEED,limits["tip"])
+    effective = effective_solved_limits(limits)
+    velocity = np.full(14, effective["velocity"])
+    velocity[[3,10]] = effective["elbow"]
+    acceleration, tip_speed = effective["acceleration"], effective["tip"]
     spans = np.maximum.reduce([np.full(len(rows),1/RATE), 2*(delta[:,ARM_SLOTS]/velocity).max(axis=1),
         np.sqrt(6*delta[:,ARM_SLOTS].max(axis=1)/acceleration), 2*delta[:,GRIP_SLOTS].max(axis=1)/.1,
         np.sqrt(6*delta[:,GRIP_SLOTS].max(axis=1)/.2)])
     splice = action.get("splice")
     offset = splice["elapsed"] if splice else 0.
     budget = action["observation_budget"]
-    window = min(24.,29.-budget["age_seconds"]-(splice["handoff_delay"] if splice else 0.))
+    from task_completion import cycle_limits
+    guards=cycle_limits(action.get("task_constraints") or action)
+    window = min(24.,guards["age_s"]-1.-budget["age_seconds"]-(splice["handoff_delay"] if splice else 0.))
     window-=budget.get("delivery_reserve_seconds",0.)
-    if sequential: window=min(window-ENDPOINT_HOLD_SECONDS,MAX_SECONDS-ENDPOINT_HOLD_SECONDS)
+    if sequential: window=min(window-ENDPOINT_HOLD_SECONDS,guards["cycle_seconds"]-ENDPOINT_HOLD_SECONDS)
     blend = 1. if splice else 0.
     for attempt in range(10):
         # Observe/move/hold requests the next observation after settling. Only
@@ -265,7 +280,7 @@ def timed_task(model,solver,profile,request,rows,limits,began,binding=None,raw=N
                 raise ValueError("Cartesian prefix exceeds hand speed reserve")
             if sequential:
                 from sequential_cycle import MAX_TRAVEL
-                if np.any(np.linalg.norm(np.diff(hands,axis=0),axis=2).sum(axis=0)>MAX_TRAVEL):
+                if np.any(np.linalg.norm(np.diff(hands,axis=0),axis=2).sum(axis=0)>guards["travel_mm"]/1000.):
                     raise ValueError("Sequential travel exceeds controller cycle budget")
             break
         except ValueError:

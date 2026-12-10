@@ -94,17 +94,22 @@ class ProgressTests(unittest.TestCase):
         class Model:
             def transforms(self, _): return None
         errors=dict(maximum_joint_change_deg=.4, displacement_mm=[1.,0.],
-                    rotation_deg=[.65,0.], jaw_change=[0.,0.])
+                    rotation_deg=[.60,0.], jaw_change=[0.,0.])
         state=np.zeros(16)
         with patch('sequential_cycle.describe', return_value=errors), \
              patch('tip_height.lows', return_value=[('finger',.586)]):
             response=endpoint_response(Model(),state,state,.57)
             self.assertTrue(response['settled'])
+            for measured, maximum, accepted in [(.740,1.,True),(.740,.70,False),(1.,1.,True),(1.001,1.,False)]:
+                with self.subTest(measured=measured, maximum=maximum), patch.dict(errors, rotation_deg=[0.,measured]):
+                    result=endpoint_response(Model(),state,state,.57,maximum)
+                    self.assertEqual(accepted,result['settled'])
+                    self.assertEqual(maximum,result['orientation_tolerance_deg'])
             with patch.dict(errors,{'rotation_deg':[.651,0.], 'displacement_mm':[3.1,0.]}):
                 response=endpoint_response(Model(),state,state,.57)
                 self.assertFalse(response['settled'])
                 reason=endpoint_failure_summary(response)
-                self.assertIn('hand orientation error 0.651 deg (maximum 0.650 deg)',reason)
+                self.assertIn('hand orientation error 0.651 deg (maximum 0.600 deg)',reason)
                 self.assertIn('hand position error 3.100 mm (maximum 3.000 mm)',reason)
                 self.assertNotIn('joint error',reason)
         self.assertIn('0.20 seconds',endpoint_failure_summary(dict(
@@ -294,7 +299,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         receipts=list(self.c.tasks.deliveries)
         self.assertEqual('rejected',receipts[-2]['stage'])
         self.assertEqual('task_failed',receipts[-1]['kind'])
-        self.assertIn('three rejected cycles',receipts[-1]['reason'])
+        self.assertIn('3 rejected cycles',receipts[-1]['reason'])
         self.assertIsNone(self.c.tasks.run)
         self.assertEqual(0,self.c.state.last_authority)
         self.assertIsNone(self.c.policy_delivery)
@@ -390,7 +395,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1.5,plan['endpoint_hold']['seconds'])
         self.assertLessEqual(endpoint_hold(plan),6.5)
         started=self.c.state.started
-        def response(*args, full_arm=False):
+        def response(*args, full_arm=False, position_mm=None, limits=None):
             ready=self.now-started >= endpoint_hold(plan)+1.05
             return dict(settled=ready,joint_error_deg=.4,position_error_mm=1.,
                 orientation_error_deg=.55 if ready else .6557,jaw_error=0.,surface_clearance_m=.009)
@@ -406,7 +411,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
     async def test_entering_tolerance_too_late_still_rejects_with_stability_and_last_blocker(self):
         _,plan=await self.planned_cycle(continuous=False)
         started=self.c.state.started
-        def response(*args, full_arm=False):
+        def response(*args, full_arm=False, position_mm=None, limits=None):
             ready=self.now-started >= plan['duration']-.10
             return dict(settled=ready,joint_error_deg=.494,position_error_mm=1.68,
                 orientation_error_deg=.587 if ready else .6557,jaw_error=0.,surface_clearance_m=.0094)
@@ -472,7 +477,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.c.tasks.run)
         failure=self.c.policy_delivery
         self.assertEqual('task_failed',failure['kind'])
-        self.assertIn('hand orientation error 0.651 deg (maximum 0.650 deg)',failure['reason'])
+        self.assertIn('hand orientation error 0.651 deg (maximum 0.600 deg)',failure['reason'])
 
     async def test_orientation_failure_reports_the_actual_limit_and_holds(self):
         _,plan=await self.planned_cycle(continuous=False)
@@ -483,7 +488,7 @@ class SequentialExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('holding',self.c.state.phase)
         self.assertIsNone(self.c.tasks.run)
         self.assertEqual(0,self.c.state.last_authority)
-        self.assertIn('hand orientation error 0.651 deg (maximum 0.650 deg)',self.c.state.reason)
+        self.assertIn('hand orientation error 0.651 deg (maximum 0.600 deg)',self.c.state.reason)
         self.assertNotIn('joint error',self.c.state.reason)
         rejected=next(r for r in self.c.tasks.deliveries if r.get('stage')=='rejected')
         self.assertIn('hand orientation error',rejected['reason'])

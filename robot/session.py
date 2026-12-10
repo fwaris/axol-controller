@@ -35,6 +35,11 @@ def authorize_stdin(stream, output, planning=None, livekit=None):
             raise ValueError("Invalid QUIC session binding")
         if camera:
             values = json.loads(camera)
+            if isinstance(values, dict) and "controllerPort" in values:
+                port = values.pop("controllerPort")
+                if type(port) is not int or not 1 <= port <= 65535:
+                    raise ValueError("Invalid QUIC controller source port")
+                livekit["controller_port"] = port
             if (not isinstance(values, dict) or set(values) != {"admissionMs", "retentionMs", "partialTimeoutMs", "keepAliveMs"}
                     or not all(type(v) is int and 1 <= v <= 60000 for v in values.values()) or not 100 <= values["keepAliveMs"] <= 4000):
                 raise ValueError("Invalid QUIC camera configuration")
@@ -373,7 +378,9 @@ def run_session(args):
                 root=Path(__file__).parent
                 if 'camera_channel' in args.livekit:
                     environment['AXOL_QUIC_CAMERA_CHANNEL'] = args.livekit['camera_channel']
-                bridge=subprocess.Popen([report['interpreter'],'-u',str(root/'quic_bridge.py'),'--base-port',str(args.port)],
+                port_option = (['--controller-port', str(args.livekit['controller_port'])]
+                               if 'controller_port' in args.livekit else [])
+                bridge=subprocess.Popen([report['interpreter'],'-u',str(root/'quic_bridge.py'),'--base-port',str(args.port),*port_option],
                     stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=sys.stderr,env=environment,start_new_session=True)
                 bridges.append(bridge)
                 bridge.stdin.write((args.livekit['quic_session']+'\n').encode());bridge.stdin.flush()

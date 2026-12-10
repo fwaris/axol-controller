@@ -22,6 +22,7 @@ type ServedPolicyContract =
       GeometryId: string
       Representation: PolicyRepresentation
       Channels: int
+      SupportsCartesianRtc: bool
       Execution: PolicyExecution
       Json: JsonElement }
 
@@ -109,6 +110,9 @@ module PolicyContract =
           GeometryId = geometry
           Representation = representation
           Channels = channels
+          SupportsCartesianRtc =
+            MotionJson.optional "cartesian_rtc_version" value
+            |> Option.exists (fun v -> v.GetInt32() = 2)
           Execution = execution
           Json = contract.Clone() }
 
@@ -175,3 +179,60 @@ module PolicyContract =
             invalidOp "Policy observation geometry, identity or timestamp mismatch"
 
         id, seen
+
+    /// Convert the robot-clock samples of the admitted parent into this capture's tool frame.
+    let successorReference (contract: ServedPolicyContract) (observation: JsonElement) (anchor: float list) =
+        match observation.TryGetProperty "committed_reference" with
+        | false, _ -> None
+        | true, _ when not contract.SupportsCartesianRtc -> None
+        | true, reference ->
+            let id, exposure = binding contract observation
+            let text (key: string) (v: JsonElement) = MotionJson.text (v.GetProperty key)
+            let num (key: string) (v: JsonElement) = MotionJson.number (v.GetProperty key)
+
+            if
+                contract.Execution <> ContinuousChunks
+                || contract.Representation <> AnchoredToolActions
+                || text "observation_id" reference <> id
+                || text "parent_plan_id" reference <> text "parent_plan_id" observation
+                || text "generation" reference <> text "generation" observation
+                || text "run_id" reference <> text "run_id" observation
+                || num "capture_time_s" reference <> exposure
+            then
+                invalidOp "RTC parent, observation or policy binding differs"
+
+            let values = reference.GetProperty("samples").EnumerateArray() |> Seq.toList
+            let n = reference.GetProperty("committed_steps").GetInt32()
+            let handoff = num "start_at" reference
+
+            let expected =
+                values
+                |> List.indexed
+                |> List.filter (fun (i, _) -> exposure + float i / 15. < handoff)
+                |> List.length
+
+            if values.Length > 32 || n < 1 || n >= values.Length || n <> expected then
+                invalidOp "Invalid committed RTC window"
+
+            let decode row =
+                CartesianActions.decode row |> Result.defaultWith invalidOp
+
+            let origin = decode anchor
+
+            let rows =
+                values
+                |> List.map (
+                    MotionJson.numbers 16
+                    >> toolState contract.GeometryId
+                    >> decode
+                    >> CartesianActions.relative origin
+                    >> CartesianActions.encode
+                )
+
+            Some(
+                JsonSerializer.SerializeToNode
+                    {| version = 2
+                       contract_id = contract.Id
+                       committed_steps = n
+                       reference = rows |}
+            )

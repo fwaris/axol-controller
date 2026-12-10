@@ -12,6 +12,41 @@ module SolvedPreflightTests =
     let load name =
         JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, name)))
 
+    [<Fact>]
+    let ``desktop pins task start overrides across planning offers`` () =
+        use services = new TaskServices()
+        let run = Guid.NewGuid()
+
+        let policy =
+            {| version = 1
+               run_id = run
+               joint_deg = 0.75 |}
+
+        let action = JsonSerializer.SerializeToElement {| task_constraints = policy |}
+
+        let require id value =
+            services.RequireTaskConstraints(id, value)
+
+        Assert.Throws<InvalidOperationException>(fun () -> require run action) |> ignore
+
+        services.ObserveTaskStart(
+            JsonSerializer.Serialize
+                {| kind = "task_begun"
+                   run_id = run
+                   task_constraints = policy |}
+        )
+
+        require run action
+
+        let changed =
+            JsonSerializer.SerializeToElement {| task_constraints = {| policy with joint_deg = 0.60 |} |}
+
+        Assert.Throws<InvalidOperationException>(fun () -> require run changed)
+        |> ignore
+
+        Assert.Throws<InvalidOperationException>(fun () -> require (Guid.NewGuid()) action)
+        |> ignore
+
     let revision =
         lazy
             (let info = Diagnostics.ProcessStartInfo(WorkstationPreflight.python ())
@@ -30,6 +65,7 @@ module SolvedPreflightTests =
     [<InlineData(0)>]
     [<InlineData(1)>]
     [<InlineData(2)>]
+    [<InlineData(3)>]
     let recordedCameraApproachRequiresAnAlternative (index: int) =
         use profile = load "sdk-0237-motion-profile.json"
         use cases = load "solved-camera-replay.json"
@@ -60,7 +96,7 @@ module SolvedPreflightTests =
         | Ok() -> failwith "Workstation accepted the SDK-rejected original"
         | Error why ->
             printfn "Recorded %s; workstation %s" (entry.GetProperty("receipt").GetString() |> nonNull) why
-            Assert.Contains("right_wrist_camera/s1", why)
+            Assert.Contains((if index = 3 then "negligible" else "right_wrist_camera/s1"), why)
 
         let solve searchModel fraction =
             CartesianPlanner.solveJointChunkWithin fraction true searchModel state (entry.GetProperty "binding") token
@@ -82,7 +118,11 @@ module SolvedPreflightTests =
         let first = MotionJson.numbers 16 ((repaired.GetProperty "rows")[0])
         Assert.True(List.map2 (fun a b -> abs (a - b)) first state |> List.max > 0.001)
 
-        Assert.Equal(0.125, repaired.GetProperty("approach_fraction").GetDouble())
+        if index = 3 then
+            Assert.True(repaired.GetProperty("approach_fraction").GetDouble() >= 0.0625)
+        else
+            Assert.Equal(0.125, repaired.GetProperty("approach_fraction").GetDouble())
+
         Assert.Equal(state[7], first[7])
         Assert.Equal(state[15], first[15])
 
@@ -164,3 +204,44 @@ module SolvedPreflightTests =
             Assert.Equal(Ok(), SolvedPreflight.validate model false next nextChunk token)
             let after = MotionJson.numbers 16 ((nextChunk.GetProperty "rows")[0])
             Assert.True(List.map2 (fun a b -> abs (a - b)) after current |> List.max > 0.001)
+
+
+    [<Fact>]
+    let ``batch swept check matches the first SDK pair and failing sample`` () =
+        use profile = load "sdk-0237-motion-profile.json"
+
+        let model =
+            MotionModel.loadWithIk true (Path.Combine(AppContext.BaseDirectory, "preflight-models")) profile.RootElement
+
+        let definition =
+            profile.RootElement.GetProperty("definition").GetString() |> nonNull
+
+        use parsed = JsonDocument.Parse definition
+
+        let fixtures =
+            parsed.RootElement.GetProperty("fixtures").EnumerateArray() |> Seq.toArray
+
+        let rows =
+            fixtures |> Array.map (fun f -> MotionJson.numbers 14 (f.GetProperty "q"))
+
+        let path = JsonSerializer.SerializeToElement rows
+
+        for last in 0 .. rows.Length do
+            let margins = Array.init rows.Length (fun i -> if i = last then 0.05 else 0.)
+
+            let reference =
+                rows
+                |> Array.indexed
+                |> Array.tryPick (fun (i, q) ->
+                    MotionModel.timedBodyViolation model q margins[i]
+                    |> Option.map (fun (a, b, d, f) -> i, a, b, d, f))
+
+            match reference, SweptBody.check model path margins CancellationToken.None with
+            | None, None -> ()
+            | Some(i, a, b, d, f), Some(j, c, e, m, n) ->
+                Assert.Equal(i, j)
+                Assert.Equal(a, c)
+                Assert.Equal(b, e)
+                Assert.InRange(abs (d - m), 0., 1e-10)
+                Assert.Equal(f, n)
+            | _ -> failwith "Native and reference swept checks disagree"

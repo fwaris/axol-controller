@@ -38,7 +38,7 @@ class TaskCompletionTests(unittest.TestCase):
         with patch('sequential_cycle.describe',return_value=errors),patch('tip_height.lows',return_value=[('finger',.588)]):
             self.assertTrue(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,.6)['settled'])
             self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,.5)['settled'])
-            for key,value in [('displacement_mm',[3.001,0.]),('rotation_deg',[.651,0.]),('jaw_change',[.011,0.])]:
+            for key,value in [('displacement_mm',[3.001,0.]),('rotation_deg',[1.001,0.]),('jaw_change',[.011,0.])]:
                 with patch.dict(errors,{key:value}):self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,1.)['settled'])
             with patch('tip_height.lows',return_value=[('finger',.584)]):self.assertFalse(endpoint_response(FixedTools(),np.zeros(16),np.zeros(16),.57,1.)['settled'])
         response=dict(joint_error_deg=.7,position_error_mm=0.,orientation_error_deg=0.,jaw_error=0.,surface_clearance_m=.01)
@@ -56,6 +56,29 @@ class TaskCompletionTests(unittest.TestCase):
                     self.assertEqual(expected,response['settled'])
                     self.assertEqual(3.,response['position_tolerance_mm'])
                     if not expected:self.assertIn('maximum 3.000 mm',endpoint_failure_summary(response))
+
+    def test_cycle_limits_are_bounded_and_complete(self):
+        from task_completion import CYCLE_DEFAULTS, CYCLE_GUARD_CHOICES, cycle_limits
+        for name, choices in CYCLE_GUARD_CHOICES.items():
+            for v in choices:
+                self.assertEqual(v,cycle_limits(dict(task_guard_limits=dict(CYCLE_DEFAULTS, **{name:v})))[name])
+            for v in (True, -1, 99999):
+                with self.assertRaises(ValueError):
+                    cycle_limits(dict(task_guard_limits=dict(CYCLE_DEFAULTS, **{name:v})))
+        with self.assertRaises(ValueError):
+            cycle_limits(dict(task_guard_limits={}))
+
+    def test_position_choices_and_recorded_december_endpoint(self):
+        from task_completion import position_tolerance
+        for bad in (None, False, 0, 3.5, 5, float("nan")):
+            with self.assertRaises(ValueError):
+                position_tolerance(dict(endpoint_position_tolerance_mm=bad))
+        errors = dict(maximum_joint_change_deg=.756731, displacement_mm=[3.8616433908233705,0.], rotation_deg=[.9884120838618973,0.], jaw_change=[0.,0.])
+        with patch("sequential_cycle.describe", return_value=errors):
+            for limit in (3, 4):
+                result = endpoint_response(FixedTools(), np.zeros(16), np.zeros(16), None, 1., position_mm=limit)
+                self.assertEqual(result["settled"], limit == 4)
+                self.assertEqual(result["position_tolerance_mm"], limit)
 
     def test_reported_cup_endpoint_passes_real_fk_with_all_other_criteria_unchanged(self):
         from arm_model import Model
@@ -91,12 +114,12 @@ class SessionToleranceContractTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ,{'AXOL_CONTROLLER_ENDPOINT_JOINT_DEGREES':'.75'}):executor=TaskExecutor(owner)
         with patch.dict(os.environ,{'AXOL_CONTROLLER_ENDPOINT_JOINT_DEGREES':'.60'}):
             await executor.handle(dict(kind='task_capabilities'))
-            self.assertEqual(1,owner.policy_delivery['endpoint_tolerance_version'])
+            self.assertEqual(2,owner.policy_delivery['endpoint_tolerance_version'])
             self.assertEqual(.75,owner.policy_delivery['endpoint_joint_tolerance_degrees'])
             message=dict(kind='task_begin',source_epoch=2,execution_intent='one_chunk',
                 desktop_plan_version=1,execution_strategy='observe_move_hold_v1',sequential_cycle_version=2,endpoint_hold_version=2,
-                endpoint_tolerance_version=1,endpoint_joint_tolerance_degrees=.75)
-            for changes in [dict(endpoint_tolerance_version=None),dict(endpoint_tolerance_version=2),
+                endpoint_tolerance_version=2,endpoint_joint_tolerance_degrees=.75)
+            for changes in [dict(endpoint_tolerance_version=None),dict(endpoint_tolerance_version=1),
                     dict(endpoint_joint_tolerance_degrees=None),dict(endpoint_joint_tolerance_degrees=.60),
                     dict(endpoint_joint_tolerance_degrees=True),dict(endpoint_joint_tolerance_degrees=float('nan'))]:
                 with self.subTest(changes=changes),self.assertRaisesRegex(ValueError,'does not match this session'):
