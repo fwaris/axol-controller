@@ -1,0 +1,7 @@
+{
+    "rust-analyzer.linkedProjects": [
+        "native/axol-backend/Cargo.toml",
+        "native/axol-jetson/Cargo.toml",
+        "benchmarks/Axol.Retarget.Grid/primary/Cargo.toml"
+    ]
+}

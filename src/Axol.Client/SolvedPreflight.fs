@@ -95,19 +95,46 @@ module internal SolvedPreflight =
             else
                 request
 
+        let message =
+            {| profile_id = model.ProfileId
+               elapsed = (elapsed: float)
+               urdf = model.UrdfPath
+               preview = preview
+               request = numericalRequest
+               chunk = chunk |}
+
+        let native = WorkstationPreflight.nativeTaskScene model
+
         let response =
-            WorkstationPreflight.runSolved
-                (JsonSerializer.Serialize
-                    {| profile_id = model.ProfileId
-                       elapsed = (elapsed: float)
-                       urdf = model.UrdfPath
-                       preview = preview
-                       request = numericalRequest
-                       chunk = chunk |})
-                token
+            if native then
+                WorkstationPreflight.checkSolvedTask model (JsonSerializer.SerializeToUtf8Bytes message) token
+            else
+                WorkstationPreflight.runSolved (JsonSerializer.Serialize message) token
 
         match MotionJson.optional "rejected" response with
         | Some reason -> Error(Validator(MotionJson.text reason))
+        | None when native ->
+            match MotionJson.optional "first" response with
+            | None -> Ok(MotionJson.number (response.GetProperty "latest_submission_elapsed"))
+            | Some pair ->
+                let first, second =
+                    MotionJson.text pair, MotionJson.text (response.GetProperty "second")
+
+                let sample = response.GetProperty("sample").GetInt32()
+
+                let num name =
+                    MotionJson.number (response.GetProperty(name: string))
+
+                let distance, required = num "distance", num "required"
+
+                Error(
+                    Body(
+                        first,
+                        second,
+                        num "reserve",
+                        $"SDK body clearance: {first}/{second} at sample {sample}: {distance * 1000.:F3} mm; requires {required * 1000.:F3} mm"
+                    )
+                )
         | None ->
             let path = response.GetProperty "path"
 
@@ -177,6 +204,17 @@ module internal SolvedPreflight =
             finally
                 total.Stop()
 
+    [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    type private SolvePrefix = delegate of float * int * nativeint -> int
+
+    [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    type private ValidatePrefix = delegate of int -> int
+
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_admit_task(int sequential, SolvePrefix solve, ValidatePrefix validate)
+
     let chooseMeasured
         (timing: Measurements)
         snapshotAt
@@ -195,50 +233,80 @@ module internal SolvedPreflight =
         let state = MotionJson.numbers 16 (action.GetProperty "state")
         let arms = state[..6] @ state[8..14]
 
-        let rec attempt searchModel fraction repairsLeft originalFailure =
-            let rows, residuals, diagnostic, approach =
-                timing.Solve(fun () -> solve searchModel fraction)
+        let mutable searchModel = model
+        let mutable solved = None
+        let mutable lastRejection = None
+        let mutable result = None
+        let mutable failure = None
 
-            if List.isEmpty rows then
-                match originalFailure with
-                | Some why when sequential && fraction > 0.015625 -> attempt searchModel (fraction * 0.5) 0 (Some why)
-                | _ ->
-                    invalidOp (
-                        originalFailure
-                        |> Option.orElse diagnostic
-                        |> Option.defaultValue "No complete joint row"
-                    )
-            else
-                let rec tryPrefix candidates previousFailure =
-                    let chunk = makeChunk candidates approach
+        // Exceptions (including cancellation) must stay on the managed side of the ABI.
+        let boundary f =
+            try
+                f ()
+            with ex ->
+                failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex)
+                -1
+
+        let solvePrefix =
+            SolvePrefix(fun fraction repair output ->
+                boundary (fun () ->
+                    if repair <> 0 then
+                        match lastRejection with
+                        | Some(Body(first, second, reserve, _)) ->
+                            searchModel <- MotionModel.reserveBodyPair model arms first second reserve
+                        | _ -> invalidOp "Body repair requires a rejected pair"
+
+                    let rows, residuals, diagnostic, approach =
+                        timing.Solve(fun () -> solve searchModel fraction)
+
+                    solved <- Some(rows, residuals, diagnostic, approach)
+                    System.Runtime.InteropServices.Marshal.Copy([| defaultArg approach fraction |], 0, output, 1)
+
+                    if List.isEmpty rows then
+                        if lastRejection.IsNone then
+                            invalidOp (defaultArg diagnostic "No complete joint row")
+
+                    List.length rows))
+
+        let validatePrefix =
+            ValidatePrefix(fun count ->
+                boundary (fun () ->
+                    let rows, residuals, diagnostic, approach = Option.get solved
+                    let chunk = makeChunk (List.take count rows) approach
 
                     match timing.Validate(fun () -> evaluate (elapsed ()) model preview request chunk token) with
                     | Ok deadline ->
                         if elapsed () >= deadline then
                             invalidOp "Workstation planning snapshot expired; request a fresh observation"
 
-                        chunk,
-                        List.take (List.length candidates) residuals,
-                        (previousFailure |> Option.orElse diagnostic),
-                        approach,
-                        deadline
-                    | Error failure ->
-                        let why = reason failure
+                        result <-
+                            Some(
+                                chunk,
+                                List.take count residuals,
+                                (lastRejection |> Option.map reason |> Option.orElse diagnostic),
+                                approach,
+                                deadline
+                            )
 
-                        match failure with
-                        | Body(first, second, reserve, _) when repairsLeft > 0 ->
-                            // A changed posture can increase joint travel and the required swept clearance.
-                            let alternate = MotionModel.reserveBodyPair model arms first second reserve
-                            attempt alternate (defaultArg approach fraction) (repairsLeft - 1) (Some why)
-                        | _ when List.length candidates > 1 ->
-                            tryPrefix (List.take ((List.length candidates + 1) / 2) candidates) (Some why)
-                        | _ when sequential && (defaultArg approach fraction) > 0.015625 ->
-                            attempt searchModel (min fraction (defaultArg approach fraction) * 0.5) 0 (Some why)
-                        | _ -> invalidOp $"Workstation trajectory preflight: {why}"
+                        0
+                    | Error rejection ->
+                        lastRejection <- Some rejection
 
-                tryPrefix rows originalFailure
+                        match rejection with
+                        | Body _ -> 2
+                        | Validator _ -> 1))
 
-        timing.Plan(fun () -> attempt model 1. (if sequential then 3 else 1) None)
+        timing.Plan(fun () ->
+            let status =
+                axol_admit_task ((if sequential then 1 else 0), solvePrefix, validatePrefix)
+
+            failure |> Option.iter (fun ex -> ex.Throw())
+
+            match status, result, lastRejection, solved with
+            | 0, Some accepted, _, _ -> accepted
+            | _, _, Some rejection, Some([], _, _, _) -> invalidOp (reason rejection)
+            | _, _, Some rejection, _ -> invalidOp $"Workstation trajectory preflight: {reason rejection}"
+            | _ -> invalidOp "Invalid native task admission result")
 
     let choose snapshotAt model preview request sequential solve makeChunk token =
         chooseMeasured (Measurements()) snapshotAt model preview request sequential solve makeChunk token

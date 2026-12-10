@@ -72,6 +72,38 @@ class JetsonPoseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"No Table Ready posture"):
                     scene_default_pose_target(profile,model,dict(action,table_ready_goal_height=1.5))
 
+    def test_table_transfer_reverses_the_checked_waypoints(self):
+        from tempfile import TemporaryDirectory
+        from test_raised_ready import sdk_fixture
+        from preparation_geometry import CARRY_POLICY, DEFAULT_POSE_POLICY
+        from jetson_pose import named_pose, transfer_points
+
+        with TemporaryDirectory() as folder:
+            model, bundle = sdk_fixture(folder)
+            vr = DEFAULT_DESTINATIONS["vr_ready"]
+            start = default_pose_target(vr, model.id)
+            for destination in ("table_ready", "vr_ready", "table_ready_splayed", "vr_ready"):
+                profile = DEFAULT_DESTINATIONS[destination]
+                goal = default_pose_target(profile, model.id)
+                points = transfer_points(model, start, goal, profile)
+                self.assertEqual(len(points), 4)
+                if profile == vr:
+                    np.testing.assert_array_equal(points, forward[::-1])
+                else:
+                    forward = points
+                action = dict(kind=profile, model_id=model.id, request_id="table-transfer",
+                              default_pose_policy=DEFAULT_POSE_POLICY, carry_policy=CARRY_POLICY,
+                              preparation_binding=dict(location="at_table", carry_policy=CARRY_POLICY,
+                                                       default_pose_policy=DEFAULT_POSE_POLICY),
+                              workspace=dict(near=.32, far=1.5, left=1., right=-1., height=.57))
+                with patch("app_motion_model.collision_context", return_value=(model, None, None, model.names)), patch(
+                        "app_motion_model.model_bundle", return_value=bundle):
+                    accepted = named_pose(dict(action=action, start=start.tolist()), True, self.limits)
+                path = np.array(accepted["path"])
+                for waypoint in points:
+                    self.assertLess(np.min(np.max(np.abs(path - waypoint), axis=1)), 1e-8)
+                start = goal
+
     def test_direct_clock_preserves_endpoints_and_elbow_limit(self):
         model = Model()
         goal = default_pose_target(DEFAULT_DESTINATIONS["vr_ready"], model.id)

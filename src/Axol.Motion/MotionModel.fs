@@ -31,6 +31,12 @@ module SurfacePolicy =
     [<Literal>]
     let GeometryId = "b671d9f0ffdd49342019ab4b5882f5cf2cf6cbd7c923db82cfec72bd7ca72e01"
 
+type BodyRepair =
+    { Links: string list
+      Capsules: CollisionPairRule list
+      Boxes: CollisionPairRule list
+      Reserve: float }
+
 type MotionModel =
     { UrdfPath: string
       RustNumerics: bool
@@ -56,11 +62,12 @@ type MotionModel =
       MinimumTipHeight: float option
       TableReady: float list option
       TableReadySplayed: float list option
+      VrTableRoute: JsonElement option
       FullArmTableLevels: Map<string, float list list>
       TableReadySplayedLevels: float list list
       TrainingReady: float list
       TrainingBaseline: float list
-      RepairGap: (string -> Map<string, Pose> -> float) option
+      BodyRepair: BodyRepair option
       FrameProvider: (float list -> Map<string, Pose>) option }
 
 module MotionJson =
@@ -226,7 +233,50 @@ module MotionModel =
 
         capsulePairs @ boxPairs
 
-    let collisionMeasurements model frames = measureCollisions false 0. model frames
+    let private nativeDistances =
+        System.Runtime.CompilerServices.ConditionalWeakTable<
+            MotionModel,
+            System.Func<Map<string, Pose>, struct (string * string * float * float) list>
+         >()
+
+    let private rustMeasurements model frames =
+        let evaluate =
+            nativeDistances.GetValue(
+                model,
+                fun key ->
+                    let links =
+                        (key.Shapes |> List.map _.Link) @ (key.BoxShapes |> List.map _.Link)
+                        |> List.distinct
+                        |> List.toArray
+
+                    let rules = key.PairRules @ key.BoxRules
+                    let packed = NativePairs.pack links key.Shapes key.BoxShapes rules
+                    let capsules = List.toArray key.ShapeNames
+                    let boxes = key.BoxShapes |> List.map _.Name |> List.toArray
+                    let nc = key.PairRules.Length
+
+                    let labels =
+                        rules
+                        |> List.mapi (fun i r ->
+                            capsules[r.First],
+                            (if i < nc then capsules[r.Second] else boxes[r.Second]),
+                            r.MinimumDistance)
+                        |> List.toArray
+
+                    System.Func<_, _>(fun positions ->
+                        let distances = NativePairs.evaluate links packed nc positions
+
+                        Array.map2 (fun (a, b, floor) d -> struct (a, b, d, floor)) labels distances
+                        |> Array.toList)
+            )
+
+        evaluate.Invoke frames
+
+    let collisionMeasurements model frames =
+        if model.RustNumerics then
+            rustMeasurements model frames
+        else
+            measureCollisions false 0. model frames
 
     let internal collisionCandidates model frames = measureCollisions true 0. model frames
 
@@ -237,6 +287,26 @@ module MotionModel =
                 Some(first, second, distance, minimum + reserve)
             else
                 None)
+
+    // A custom or replaced checker must continue to certify its own edges.
+    let private sdkEdges =
+        System.Runtime.CompilerServices.ConditionalWeakTable<CollisionChecker, objnull array * (float * float)>()
+
+    let private sources model : objnull array =
+        [| box model.Robot
+           box model.NativeJoints
+           box model.Shapes
+           box model.BoxShapes
+           box model.PairRules
+           box model.BoxRules |]
+
+    let internal sdkEdgeParameters model =
+        match sdkEdges.TryGetValue model.Collision with
+        | true, (original, parameters) when
+            Array.forall2 (fun a b -> obj.ReferenceEquals(a, b)) original (sources model)
+            ->
+            Some parameters
+        | _ -> None
 
     let withCollisionRules (model: MotionModel) rules boxRules =
         let capsuleChecker =
@@ -287,11 +357,30 @@ module MotionModel =
                 |> List.map (fun shape -> SdkBodyCollision.searchError shape.Shape)
                 |> List.max
 
-            { configured with
-                Collision =
-                    { capsuleChecker with
-                        Configuration = report
-                        Edge = SdkBodyCollision.edge reach searchError model.NativeJoints report } }
+            let result =
+                { configured with
+                    Collision =
+                        { capsuleChecker with
+                            Configuration = report
+                            Edge =
+                                if model.RustNumerics && NativeFrames.isCanonical model.FrameProvider then
+                                    NativePairs.edge
+                                        model.Robot
+                                        model.NativeJoints
+                                        model.Shapes
+                                        model.BoxShapes
+                                        rules
+                                        boxRules
+                                        model.ShapeNames
+                                        reach
+                                        searchError
+                                else
+                                    SdkBodyCollision.edge reach searchError model.NativeJoints report } }
+
+            if model.RustNumerics && NativeFrames.isCanonical model.FrameProvider then
+                sdkEdges.Add(result.Collision, (sources result, (reach, searchError)))
+
+            result
 
     /// Keep a moving pair clear of the observed sweep allowance while fitting
     /// another posture. The measured start remains eligible for a departure.
@@ -348,18 +437,31 @@ module MotionModel =
                       yield model.Shapes[rule.First].Link
                       yield model.BoxShapes[rule.Second].Link ]
 
-            let gap (side: string) frames =
-                if
-                    movingLinks
-                    |> List.exists (fun link -> link.StartsWith(side + "_", StringComparison.Ordinal))
-                then
-                    collisionMeasurements pairModel frames
-                    |> List.map (fun struct (_, _, d, f) -> d - f - (reserve - extra))
-                    |> List.min
-                else
-                    1.
+            { configured with
+                BodyRepair =
+                    Some
+                        { Links = movingLinks
+                          Capsules = pairModel.PairRules
+                          Boxes = pairModel.BoxRules
+                          Reserve = reserve - extra } }
 
-            { configured with RepairGap = Some gap }
+    let activeRepair model side =
+        model.BodyRepair
+        |> Option.filter (fun repair ->
+            repair.Links
+            |> List.exists (fun link -> link.StartsWith(side + "_", StringComparison.Ordinal)))
+
+    let repairGap model side frames =
+        match activeRepair model side with
+        | None -> 1.
+        | Some repair ->
+            collisionMeasurements
+                { model with
+                    PairRules = repair.Capsules
+                    BoxRules = repair.Boxes }
+                frames
+            |> List.map (fun struct (_, _, distance, floor) -> distance - floor - repair.Reserve)
+            |> List.min
 
     /// Authenticate the immutable model definition by its exact serialized bytes;
     /// all geometry and per-pair rules participate in this fingerprint.
@@ -650,6 +752,10 @@ module MotionModel =
           TableReadySplayed =
             MotionJson.optional "table_ready_splayed_joints" training
             |> Option.map (MotionJson.numbers 14)
+          VrTableRoute =
+            MotionJson.optional "vr_table_routes" training
+            |> Option.bind (MotionJson.optional id)
+            |> Option.map _.Clone()
           FullArmTableLevels =
             MotionJson.optional "table_ready_full_arm_levels" training
             |> Option.bind (MotionJson.optional id)
@@ -669,7 +775,7 @@ module MotionModel =
             |> Option.defaultValue []
           TrainingReady = arms (training.GetProperty "native_state")
           TrainingBaseline = arms (training.GetProperty "baseline_state")
-          RepairGap = None
+          BodyRepair = None
           FrameProvider =
             if useRust then
                 Some(NativeFrames.provider robot names)

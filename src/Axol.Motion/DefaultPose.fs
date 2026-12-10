@@ -112,3 +112,28 @@ module DefaultPose =
             |> List.tryFind (fun q -> snd (lowest model (MotionModel.frames model q)) >= settledFloor)
             |> Option.defaultWith (fun () ->
                 invalidOp $"No calibrated Table ready posture clears {settledFloor:F3} m with settling reserve.")
+
+    let transferRoute model start pose goal =
+        model.VrTableRoute
+        |> Option.bind (fun route ->
+            let rows name =
+                (route.GetProperty(name: string)).EnumerateArray()
+                |> Seq.map (MotionJson.numbers 14)
+                |> Seq.toList
+
+            let near setting a b =
+                let tolerance =
+                    MotionJson.number (route.GetProperty(setting: string)) * Math.PI / 180.
+
+                List.forall2 (fun x y -> abs (x - y) <= tolerance) a b
+
+            let vr = target model VrReady
+            let endpoints = rows "table_endpoints"
+            let via = rows "waypoints"
+
+            if isTable pose && List.contains goal endpoints && near "near_vr_degrees" start vr then
+                Some([ start ] @ (if start = vr then [] else [ vr ]) @ via @ [ goal ])
+            elif pose = VrReady && List.exists (near "near_table_degrees" start) endpoints then
+                Some([ start ] @ List.rev via @ [ vr ])
+            else
+                None)

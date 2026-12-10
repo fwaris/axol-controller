@@ -117,11 +117,15 @@ fn validate(
     acc: f64,
     tip: f64,
     travel_limit: Option<f64>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<[Vec3; 2]>> {
     let mut speeds = [0.; 16];
     let mut travel = [0.; 2];
     let mut tips: Vec<[Vec3; 2]> = Vec::with_capacity(samples.len());
     for (i, [q, v, a]) in samples.iter().enumerate() {
+        if i % 32 == 0 && cancelled() {
+            return Err("Planning cancelled".into());
+        }
         for j in 0..16 {
             if ![q[j], v[j], a[j]].into_iter().all(f64::is_finite) {
                 return Err("Non-finite task trajectory".into());
@@ -166,6 +170,10 @@ fn validate(
     Ok(tips)
 }
 pub fn retime(v: &Value) -> Result<Value> {
+    retime_cancellable(v, &|| false)
+}
+
+pub(crate) fn retime_cancellable(v: &Value, cancelled: &dyn Fn() -> bool) -> Result<Value> {
     let source = row(&v["source"])?;
     let rows: Vec<Row> = serde_json::from_value(v["rows"].clone())?;
     if rows.is_empty() || rows.len() > 64 {
@@ -241,6 +249,9 @@ pub fn retime(v: &Value) -> Result<Value> {
         Some(number(&v["travel_limit"])?)
     };
     for attempt in 0..10 {
+        if cancelled() {
+            return Err("Planning cancelled".into());
+        }
         if spans.iter().sum::<f64>() > 3600. {
             return Err("Invalid continuous waypoint clock".into());
         }
@@ -258,7 +269,7 @@ pub fn retime(v: &Value) -> Result<Value> {
             blend,
             duration,
         );
-        match validate(&samples, &chains, &vel, acc, tip, travel) {
+        match validate(&samples, &chains, &vel, acc, tip, travel, cancelled) {
             Ok(tips) => {
                 if let Some(start) = join {
                     let curve = Reference::new(source, &rows, &spans);

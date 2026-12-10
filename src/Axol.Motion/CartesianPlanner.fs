@@ -50,10 +50,10 @@ module CartesianPlanner =
         =
         let anchor =
             { Left =
-                { Pose = Geometry.forward left state[..6]
+                { Pose = NativeIk.forward left state[..6]
                   Jaw = state[7] }
               Right =
-                { Pose = Geometry.forward right state[8..14]
+                { Pose = NativeIk.forward right state[8..14]
                   Jaw = state[15] } }
 
         let supplied = MotionJson.numbers 20 (binding.GetProperty "anchor")
@@ -66,28 +66,8 @@ module CartesianPlanner =
 
         let source = binding.GetProperty "actions"
 
-        if source.GetArrayLength() <> 32 then
-            invalidOp "Expected 32 Cartesian source rows"
-
-        let targets =
-            source.EnumerateArray()
-            |> Seq.mapi (fun index item ->
-                token.ThrowIfCancellationRequested()
-
-                let decoded =
-                    MotionJson.numbers 20 item
-                    |> CartesianActions.decode
-                    |> Result.defaultWith (fun why -> invalidOp $"Cosmos row {index}: {why}")
-
-                // Project policy jaw channels before IK and clearance searches, as in native policy execution.
-                { Left =
-                    { decoded.Left with
-                        Jaw = Math.Clamp(decoded.Left.Jaw, 0., 1.) }
-                  Right =
-                    { decoded.Right with
-                        Jaw = Math.Clamp(decoded.Right.Jaw, 0., 1.) } }
-                |> CartesianActions.absolute anchor)
-            |> Seq.toList
+        token.ThrowIfCancellationRequested()
+        let packedTargets = CartesianActions.taskTargets anchor source
 
         let options =
             { Solver.defaults with
@@ -96,28 +76,6 @@ module CartesianPlanner =
                 OrientationTolerance = Math.PI / 1800.
                 MaxStep = 0.2
                 OrientationWeight = 0.1 }
-
-        let solve side chain seed (target: ToolAction) =
-            if target.Jaw < 0. || target.Jaw > 1. then
-                Error $"{side} gripper outside [0,1]"
-            else
-                match NativeIk.solve options chain target.Pose seed with
-                | Failed(NoConvergence best) ->
-                    Error
-                        $"{side} IK residual {best.PositionError * 1000.:F3} mm, {best.OrientationError * 180. / Math.PI:F3} deg"
-                | Failed _ -> Error $"{side} IK invalid input"
-                | Solved solution ->
-                    let actual = Geometry.forward chain solution.Angles
-
-                    let mm =
-                        Geometry.norm (Geometry.subtract actual.Position target.Pose.Position) * 1000.
-
-                    let degrees = angle actual.Orientation target.Pose.Orientation * 180. / Math.PI
-
-                    if not (Double.IsFinite mm && Double.IsFinite degrees) || mm > 1. || degrees > 5. then
-                        Error $"{side} FK residual {mm:F3} mm, {degrees:F3} deg"
-                    else
-                        Ok(solution.Angles @ [ target.Jaw ], (mm, degrees))
 
         let checkEdge seed row =
             match scene with
@@ -147,278 +105,31 @@ module CartesianPlanner =
                     ->
                     Error error.Message
 
-        let alternatives side chain seed target original =
-            seq {
-                yield original
-
-                match scene with
-                | None -> ()
-                | Some model ->
-                    let offset = if side = "left" then 0 else 7
-
-                    for index in [ 2; 0; 1; 3 ] do
-                        for displacement in [ -0.15; 0.15; -0.35; 0.35 ] do
-                            token.ThrowIfCancellationRequested()
-                            let limit = model.Limits[offset + index]
-
-                            let adjusted =
-                                seed
-                                |> List.mapi (fun i q ->
-                                    if i = index then
-                                        Math.Clamp(q + displacement, limit.Lower, limit.Upper)
-                                    else
-                                        q)
-
-                            match solve side chain adjusted target with
-                            | Ok candidate -> yield candidate
-                            | Error _ -> ()
-            }
-            |> Seq.cache
-
-        let select seed (target: DualToolAction) leftSolution rightSolution =
-            let validate (l, le) (r, re) =
-                let row = l @ r
-                checkEdge seed row |> Result.map (fun () -> row, (le, re))
-
-            match validate leftSolution rightSolution with
-            | Ok row -> Ok row
-            | Error initial ->
-                let ls = alternatives "left" left seed[..6] target.Left leftSolution
-                let rs = alternatives "right" right seed[8..14] target.Right rightSolution
-                // Try changing only the limiting arm before trying both together.
-                let candidates =
-                    seq {
-                        for r in Seq.skip 1 rs do
-                            yield leftSolution, r
-
-                        for l in Seq.skip 1 ls do
-                            yield l, rightSolution
-
-                        for l in Seq.skip 1 ls do
-                            for r in Seq.skip 1 rs do
-                                yield l, r
-                    }
-
-                candidates
-                |> Seq.tryPick (fun (l, r) ->
-                    token.ThrowIfCancellationRequested()
-                    validate l r |> Result.toOption)
-                |> Option.map Ok
-                |> Option.defaultValue (Error initial)
-
-        let solvePair (seed: float list) (target: DualToolAction) =
-            match solve "left" left seed[..6] target.Left, solve "right" right seed[8..14] target.Right with
-            | Ok l, Ok r -> select seed target l r
-            | Error why, _
-            | _, Error why -> Error why
-
-        // Search world-Z corrections independently. Preserve XY, orientation,
-        // source row ordering and jaw commands. Certify the combined transition.
-        let search = Stopwatch.StartNew()
-
-        let withClearance hasPrefix (seed: float list) (target: DualToolAction) =
-            let fitPair model =
+        let fit side seed pose =
+            scene
+            |> Option.bind (fun model ->
+                let name, offset, chain = if side = 0 then "left", 0, left else "right", 7, right
                 let floor = SurfaceClearance.minimum model |> Option.get
+                TaskSurfaceRetarget.fitClearWrist model name offset chain (arms seed) pose floor token)
 
-                let fit side offset chain (tool: ToolAction) =
-                    TaskSurfaceRetarget.fitClearWrist model side offset chain (arms seed) tool.Pose floor token
-                    |> Option.map (fun q ->
-                        let pose = Geometry.forward chain q
-
-                        q @ [ tool.Jaw ],
-                        (Geometry.norm (Geometry.subtract pose.Position tool.Pose.Position) * 1000.,
-                         angle pose.Orientation tool.Pose.Orientation * 180. / Math.PI))
-
-                match fit "left" 0 left target.Left, fit "right" 7 right target.Right with
-                | Some(l, le), Some(r, re) when checkEdge seed (l @ r) |> Result.isOk -> Some(Ok(l @ r, (le, re)))
-                | _ -> None
-
-            let solved =
-                match scene with
-                | Some model when
-                    shortCycle
-                    && target.Left.Jaw >= 0.
-                    && target.Left.Jaw <= 1.
-                    && target.Right.Jaw >= 0.
-                    && target.Right.Jaw <= 1.
-                    ->
-                    match solve "left" left seed[..6] target.Left, solve "right" right seed[8..14] target.Right with
-                    | Ok(l, le), Ok(r, re) when checkEdge seed (l @ r) |> Result.isOk -> Ok(l @ r, (le, re))
-                    | _ ->
-                        fitPair model
-                        |> Option.defaultWith (fun () ->
-                            if hasPrefix then
-                                Error "Next row needs a new clearance-aware approach"
-                            else
-                                solvePair seed target)
-                | _ -> solvePair seed target
-
-            match solved, scene with
-            | Error original, Some model when not (shortCycle && hasPrefix) ->
-                let candidates side offset chain (tool: ToolAction) =
-                    seq {
-                        for step in 0 .. int (round (TaskSurfaceRetarget.maximumLift / TaskSurfaceRetarget.pathReserve)) do
-                            token.ThrowIfCancellationRequested()
-                            let dz = float step * TaskSurfaceRetarget.pathReserve
-
-                            let raised =
-                                { tool with
-                                    Pose =
-                                        { tool.Pose with
-                                            Position = Geometry.add tool.Pose.Position (Geometry.v 0. 0. dz) } }
-
-                            let warm = seed[offset .. offset + 6]
-                            let mutable found = false
-
-                            for delta in [ 0.; -0.35; 0.35; -0.7; 0.7 ] do
-                                if not found && search.Elapsed.TotalSeconds < TaskSurfaceRetarget.ikBudgetSeconds then
-                                    let limit = model.Limits[(if offset = 0 then 0 else 7) + 2]
-
-                                    let hint =
-                                        warm
-                                        |> List.mapi (fun i q ->
-                                            if i = 2 then
-                                                Math.Clamp(q + delta, limit.Lower, limit.Upper)
-                                            else
-                                                q)
-
-                                    match solve side chain hint raised with
-                                    | Ok(q, (_, degrees)) ->
-                                        let row = if offset = 0 then q @ seed[8..] else seed[..7] @ q
-
-                                        if checkEdge seed row |> Result.isOk then
-                                            let actual = Geometry.forward chain q[..6]
-
-                                            let mm =
-                                                Geometry.norm (Geometry.subtract actual.Position tool.Pose.Position)
-                                                * 1000.
-
-                                            found <- true
-                                            yield q, (mm, degrees)
-                                    | Error _ -> ()
-                    }
-                    |> Seq.cache
-
-                let ls = candidates "left" 0 left target.Left
-                let rs = candidates "right" 8 right target.Right
-
-                seq {
-                    for l, le in ls do
-                        for r, re in rs do
-                            let row = l @ r
-
-                            if checkEdge seed row |> Result.isOk then
-                                yield row, (le, re)
-                }
-                |> Seq.tryHead
-                |> Option.map Ok
-                |> Option.defaultValue (
-                    Error $"No clear target within the permitted vertical correction. Original target: {original}"
-                )
-            | result, _ -> result
-
-        let rec loop index (seed: float list) rows residuals remaining =
-            token.ThrowIfCancellationRequested()
-
-            match remaining with
-            | [] -> List.rev rows, List.rev residuals, None
-            | target :: tail ->
-                match withClearance (index > 0) seed target with
-                | Ok(row, errors) -> loop (index + 1) row (row :: rows) (errors :: residuals) tail
-                | Error why -> List.rev rows, List.rev residuals, Some $"Cosmos row {index}: {why}"
-
-        let approach () =
-            let requested = targets.Head
-
-            let distance (a: ToolAction) (b: ToolAction) =
-                Geometry.norm (Geometry.subtract a.Pose.Position b.Pose.Position)
-
-            let travel =
-                max (distance anchor.Left requested.Left) (distance anchor.Right requested.Right)
-
-            let tryFraction fraction =
-                let approachHand (start: ToolAction) (finish: ToolAction) correction =
-                    let pose = TaskSurfaceRetarget.mixPose fraction start.Pose finish.Pose
-
-                    { Pose =
-                        { pose with
-                            Position = Geometry.add pose.Position (Geometry.v 0. 0. correction) }
-                      Jaw = start.Jaw }
-
-                let fit model side offset chain start finish =
-                    let nominal = approachHand start finish 0.
-                    let floor = SurfaceClearance.minimum model |> Option.get
-
-                    TaskSurfaceRetarget.fitClearWrist model side offset chain (arms state) nominal.Pose floor token
-                    |> Option.bind (fun q ->
-                        let tool =
-                            { nominal with
-                                Pose = Geometry.forward chain q }
-
-                        let dp = Geometry.subtract tool.Pose.Position nominal.Pose.Position
-                        let correction = angle tool.Pose.Orientation nominal.Pose.Orientation
-
-                        let change =
-                            List.map2 (fun a b -> abs (a - b)) q ((arms state)[offset .. offset + 6])
-                            |> List.max
-
-                        if
-                            sqrt (dp.X * dp.X + dp.Y * dp.Y) <= 0.001
-                            && dp.Z >= -0.001
-                            && dp.Z <= TaskSurfaceRetarget.maximumLift
-                            && correction <= Math.PI / 36.
-                            && change <= 0.30
-                            && distance start tool <= 0.029
-                        then
-                            let jaw = if fraction = 1. then finish.Jaw else start.Jaw
-
-                            Some(
-                                q @ [ jaw ],
-                                (distance tool finish * 1000.,
-                                 angle tool.Pose.Orientation finish.Pose.Orientation * 180. / Math.PI)
-                            )
-                        else
-                            None)
-
-                scene
-                |> Option.bind (fun model ->
-                    match
-                        fit model "left" 0 left anchor.Left requested.Left,
-                        fit model "right" 7 right anchor.Right requested.Right
-                    with
-                    | Some(l, le), Some(r, re) when checkEdge state (l @ r) |> Result.isOk ->
-                        Some([ l @ r ], [ (le, re) ], None, (if fraction = 1. then None else Some fraction))
-                    | _ -> None)
-
-            let exactFitsCycle =
-                travel <= 0.029
-                && match solvePair state requested with
-                   | Ok(row, _) -> List.map2 (fun a b -> abs (a - b)) (arms state) (arms row) |> List.max <= 0.30
-                   | Error _ -> false
-
-            if maximumFraction = 1. && exactFitsCycle then
-                None
-            else
-                [ 1.; 0.75; 0.5; 0.25; 0.125; 0.0625; 0.03125; 0.015625 ]
-                |> Seq.filter (fun f ->
-                    requested.Left.Jaw >= 0.
-                    && requested.Left.Jaw <= 1.
-                    && requested.Right.Jaw >= 0.
-                    && requested.Right.Jaw <= 1.
-                    && travel > 0.001
-                    && f <= maximumFraction
-                    && f * travel <= 0.029)
-                |> Seq.tryPick tryFraction
-
-        match checkEdge state state with
-        | Error why -> [], [], Some $"Measured task start: {why}", None
-        | Ok() ->
-            (if shortCycle then approach () else None)
-            |> Option.defaultWith (fun () ->
-                if maximumFraction < 1. then
-                    [], [], Some "No smaller clearance-aware approach fits this cycle", None
-                else
-                    let rows, errors, failure = loop 0 state [] [] targets in rows, errors, failure, None)
+        MotionGeometry.withTaskScene scene TaskSurfaceRetarget.options (fun geometry ->
+            NativeIk.taskPrefix
+                options
+                left
+                right
+                state
+                (CartesianActions.pack anchor)
+                packedTargets
+                (scene |> Option.map _.Limits)
+                geometry
+                shortCycle
+                maximumFraction
+                TaskSurfaceRetarget.pathReserve
+                TaskSurfaceRetarget.maximumLift
+                TaskSurfaceRetarget.ikBudgetSeconds
+                checkEdge
+                fit
+                token)
 
     let solveJointChunkWithin maximumFraction shortCycle (model: MotionModel) state (binding: JsonElement) token =
         if

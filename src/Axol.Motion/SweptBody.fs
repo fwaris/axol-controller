@@ -8,38 +8,7 @@ open System.Text.Json
 open FsIK
 
 module SweptBody =
-    [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type private Point = { X: float; Y: float; Z: float }
-
-    [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type private Shape =
-        { Link: int
-          A: Point
-          B: Point
-          Radius: float }
-
-    [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type private BoxShape =
-        { Link: int
-          Offset: Point
-          W: float
-          X: float
-          Y: float
-          Z: float
-          Half: Point }
-
-    [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type private Rule =
-        { First: int
-          Second: int
-          Floor: float }
-
-    [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type private Violation =
-        { Sample: int
-          Rule: int
-          Distance: float
-          Required: float }
+    open NativePairs
 
     [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
     type private Cancelled = delegate of unit -> int
@@ -82,41 +51,8 @@ module SweptBody =
     let private buildScene (model: MotionModel) =
         let tree, links = NativeFrames.tree model.Robot model.NativeJoints
 
-        let indices =
-            links |> Array.indexed |> Array.map (fun (i, s) -> s, i) |> Map.ofArray
-
-        let point (p: Vec3) = { X = p.X; Y = p.Y; Z = p.Z }
-
-        let shapes =
-            model.Shapes
-            |> List.map (fun s ->
-                { Link = indices[s.Link]
-                  A = point s.Shape.A
-                  B = point s.Shape.B
-                  Radius = s.Shape.Radius })
-            |> List.toArray
-
-        let boxes =
-            model.BoxShapes
-            |> List.map (fun b ->
-                let q = b.Pose.Orientation
-
-                { Link = indices[b.Link]
-                  Offset = point b.Pose.Position
-                  W = q.W
-                  X = q.X
-                  Y = q.Y
-                  Z = q.Z
-                  Half = point b.HalfExtent })
-            |> List.toArray
-
-        let rules =
-            model.PairRules @ model.BoxRules
-            |> List.map (fun r ->
-                { First = r.First
-                  Second = r.Second
-                  Floor = r.MinimumDistance })
-            |> List.toArray
+        let shapes, boxes, rules =
+            pack links model.Shapes model.BoxShapes (model.PairRules @ model.BoxRules)
 
         { Tree = tree
           Shapes = shapes

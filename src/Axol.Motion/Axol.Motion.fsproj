@@ -4,6 +4,7 @@
     <Compile Include="CollisionBounds.fs" />
     <Compile Include="NativeCollision.fs" /><Compile Include="SdkBodyCollision.fs" />
     <Compile Include="NativeFrames.fs" /><Compile Include="NativeIk.fs" />
+    <Compile Include="NativePairs.fs" />
     <Compile Include="MotionModel.fs" /><Compile Include="SweptBody.fs" />
     <Compile Include="CartesianActions.fs" />
     <Compile Include="SurfaceClearance.fs" />

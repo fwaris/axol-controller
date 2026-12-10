@@ -948,9 +948,27 @@ type DefaultPoseTests() =
 
         let model =
             { sdk with
+                VrTableRoute = Some(calibration.RootElement.GetProperty("vr_table_routes").GetProperty(sdk.Id))
                 TableReadySplayed = Some target }
 
         let start = DefaultPose.target model VrReady
+
+
+        let forward =
+            DefaultPose.transferRoute model start TableReadySplayed target |> Option.get
+
+        let reverse = DefaultPose.transferRoute model target VrReady start |> Option.get
+        Assert.Equal<float list list>(List.rev forward, reverse)
+        Assert.Equal(4, forward.Length)
+
+        let settled =
+            start
+            |> List.mapi (fun joint value -> if joint = 0 then value + 0.02 else value)
+
+        Assert.Equal<float list list>(
+            settled :: forward,
+            DefaultPose.transferRoute model settled TableReadySplayed target |> Option.get
+        )
 
         let request =
             Fixture.json
@@ -982,6 +1000,7 @@ type DefaultPoseTests() =
             result.GetProperty("preparation_preview").GetProperty("stages").EnumerateArray()
 
         let durations = 0. :: (stages |> Seq.map MotionJson.number |> Seq.toList)
+        Assert.True(durations.Length >= forward.Length)
         Assert.InRange(List.last durations, 0., 600.)
 
         for previous, current in List.pairwise durations do
@@ -3710,6 +3729,43 @@ module WorkstationClearanceTests =
         Assert.Empty rows
         Assert.Contains("Measured task start", Option.get error)
         Assert.Contains("right_e1", Option.get error)
+
+    [<Fact>]
+    let substitutedEdgeGuardRemainsAuthoritativeForCosmos () =
+        use profile =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sdk-0237-motion-profile.json")))
+
+        use capture =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sequential-elbow-target.json")))
+
+        let sdk = MotionModel.loadWithIk true Fixture.cache profile.RootElement
+
+        let model =
+            { sdk with
+                MinimumTipHeight = Some 0.570
+                Collision =
+                    { sdk.Collision with
+                        Edge = fun _ _ _ -> Error "custom edge veto" } }
+
+        let state = MotionJson.numbers 16 (capture.RootElement.GetProperty "state")
+        let first = MotionJson.numbers 20 (capture.RootElement.GetProperty "first")
+
+        let anchor =
+            CartesianActions.measured model state
+            |> Result.defaultWith failwith
+            |> CartesianActions.encode
+
+        let binding =
+            Fixture.element
+                {| geometry_id = model.Id
+                   anchor = anchor
+                   actions = List.replicate 32 first |}
+
+        let rows, _, failure, _ =
+            CartesianPlanner.solveJointChunk true model state binding CancellationToken.None
+
+        Assert.Empty rows
+        Assert.Equal(Some "Measured task start: custom edge veto", failure)
 
     [<Theory>]
     [<InlineData(false)>]

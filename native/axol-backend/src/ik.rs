@@ -182,3 +182,247 @@ pub unsafe extern "C" fn axol_ik_solve(
     ]);
     code
 }
+
+/// Resume an ordered vertical correction search on one arm. Each level yields
+/// its first valid seed. The caller can lazily join left/right candidates.
+pub(crate) unsafe fn next_lift(
+    chain: *const Chain,
+    seed: *const [f64; 7],
+    target: *const [f64; 7],
+    options: *const [f64; 4],
+    iterations: i32,
+    lower: f64,
+    upper: f64,
+    dz: f64,
+    levels: i32,
+    cursor: *mut i32,
+    remaining: f64,
+    verify: impl Fn(*const f64) -> i32,
+    cancelled: extern "C" fn() -> i32,
+    output: *mut [f64; 9],
+) -> i32 {
+    if chain.is_null()
+        || seed.is_null()
+        || target.is_null()
+        || options.is_null()
+        || cursor.is_null()
+        || output.is_null()
+        || ![lower, upper, dz, remaining].iter().all(|x| x.is_finite())
+        || lower > upper
+        || dz <= 0.
+        || levels < 1
+    {
+        return -1;
+    }
+    let seed = unsafe { &*seed };
+    let original = unsafe { *target };
+    let started = std::time::Instant::now();
+    let cursor = unsafe { &mut *cursor };
+    if *cursor < 0 || *cursor > levels {
+        return -1;
+    }
+    while *cursor < levels {
+        let mut goal = original;
+        goal[2] += f64::from(*cursor) * dz;
+        *cursor += 1;
+        for delta in [0., -0.35, 0.35, -0.7, 0.7] {
+            if cancelled() != 0 {
+                return 2;
+            }
+            if started.elapsed().as_secs_f64() >= remaining {
+                return 1;
+            }
+            let mut hint = *seed;
+            hint[2] = (hint[2] + delta).clamp(lower, upper);
+            let mut result = [0.; 10];
+            let status = unsafe {
+                axol_ik_solve(
+                    chain,
+                    hint.as_ptr(),
+                    7,
+                    goal.as_ptr(),
+                    options.cast(),
+                    iterations,
+                    0,
+                    0.,
+                    result.as_mut_ptr(),
+                )
+            };
+            if status != 0 {
+                continue;
+            }
+            let Ok(pose) = unsafe { &*chain }.forward(&result[..7]) else {
+                return -1;
+            };
+            let residual = (pose.position - Vec3::from_row_slice(&goal[..3])).norm() * 1000.;
+            let rotation =
+                UnitQuaternion::new_unchecked(Quaternion::new(goal[3], goal[4], goal[5], goal[6]));
+            let degrees = (2.
+                * (pose.orientation.inverse() * rotation)
+                    .w
+                    .abs()
+                    .min(1.)
+                    .acos())
+            .to_degrees();
+            if !residual.is_finite() || !degrees.is_finite() || residual > 1. || degrees > 5. {
+                continue;
+            }
+            match verify(result.as_ptr()) {
+                0 => continue,
+                1 => {
+                    let out = unsafe { &mut *output };
+                    out[..7].copy_from_slice(&result[..7]);
+                    out[7] = (pose.position - Vec3::from_row_slice(&original[..3])).norm() * 1000.;
+                    out[8] = degrees;
+                    return 0;
+                }
+                _ => return -1,
+            }
+        }
+    }
+    1
+}
+
+/// Search the calibrated posture order. Try changing the right arm, then the
+/// left, then both. Cache only IK solutions that pass Cartesian FK tolerances.
+pub(crate) unsafe fn posture_pair(
+    left: *const Chain,
+    right: *const Chain,
+    seed: *const [f64; 14],
+    goals: *const [f64; 14],
+    original: *const [[f64; 9]; 2],
+    lower: *const [f64; 14],
+    upper: *const [f64; 14],
+    options: *const [f64; 4],
+    iterations: i32,
+    check: impl Fn(*const f64) -> i32,
+    cancel: extern "C" fn() -> i32,
+    out: *mut [[f64; 9]; 2],
+) -> i32 {
+    if left.is_null()
+        || right.is_null()
+        || seed.is_null()
+        || goals.is_null()
+        || original.is_null()
+        || lower.is_null()
+        || upper.is_null()
+        || options.is_null()
+        || out.is_null()
+    {
+        return -1;
+    }
+    let (seed, goals, original, lower, upper) =
+        unsafe { (&*seed, &*goals, &*original, &*lower, &*upper) };
+    if lower
+        .iter()
+        .zip(upper)
+        .any(|(a, b)| !a.is_finite() || !b.is_finite() || a > b)
+    {
+        return -1;
+    }
+    let accept = |pair: [[f64; 9]; 2]| -> Result<bool, i32> {
+        if cancel() != 0 {
+            return Err(2);
+        }
+        match check(pair.as_ptr().cast()) {
+            0 => Ok(false),
+            1 => {
+                unsafe { *out = pair };
+                Ok(true)
+            }
+            _ => Err(-1),
+        }
+    };
+    let search = || -> Result<i32, i32> {
+        let mut saved: [Vec<[f64; 9]>; 2] = Default::default();
+        for side in [1, 0] {
+            let chain = if side == 0 { left } else { right };
+            let offset = side * 7;
+            let goal = &goals[offset..offset + 7];
+            for joint in [2, 0, 1, 3] {
+                for displacement in [-0.15, 0.15, -0.35, 0.35] {
+                    if cancel() != 0 {
+                        return Err(2);
+                    }
+                    let mut hint: [f64; 7] = seed[offset..offset + 7].try_into().map_err(|_| -1)?;
+                    hint[joint] = (hint[joint] + displacement)
+                        .clamp(lower[offset + joint], upper[offset + joint]);
+                    let mut result = [0.; 10];
+                    if unsafe {
+                        axol_ik_solve(
+                            chain,
+                            hint.as_ptr(),
+                            7,
+                            goal.as_ptr(),
+                            options.cast(),
+                            iterations,
+                            0,
+                            0.,
+                            result.as_mut_ptr(),
+                        )
+                    } != 0
+                    {
+                        continue;
+                    }
+                    let pose = unsafe { &*chain }.forward(&result[..7]).map_err(|_| -1)?;
+                    let mm = (pose.position - Vec3::from_row_slice(&goal[..3])).norm() * 1000.;
+                    let rot = UnitQuaternion::new_unchecked(Quaternion::new(
+                        goal[3], goal[4], goal[5], goal[6],
+                    ));
+                    let angle = (2. * (pose.orientation.inverse() * rot).w.abs().min(1.).acos())
+                        .to_degrees();
+                    if !mm.is_finite() || !angle.is_finite() || mm > 1. || angle > 5. {
+                        continue;
+                    }
+                    let mut candidate = [0.; 9];
+                    candidate[..7].copy_from_slice(&result[..7]);
+                    candidate[7] = mm;
+                    candidate[8] = angle;
+                    let mut pair = *original;
+                    pair[side] = candidate;
+                    if accept(pair)? {
+                        return Ok(0);
+                    }
+                    saved[side].push(candidate);
+                }
+            }
+        }
+        for l in &saved[0] {
+            for r in &saved[1] {
+                if accept([*l, *r])? {
+                    return Ok(0);
+                }
+            }
+        }
+        Ok(1)
+    };
+    search().unwrap_or_else(|err| err)
+}
+
+/// Forward verification on the very same immutable chain as the IK solve.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn axol_ik_forward(
+    chain: *const Chain,
+    joints: *const f64,
+    n: usize,
+    out: *mut [f64; 7],
+) -> i32 {
+    if chain.is_null() || joints.is_null() || out.is_null() {
+        return -1;
+    }
+    let chain = unsafe { &*chain };
+    if chain.names().len() != n {
+        return -1;
+    }
+    let q = unsafe { slice::from_raw_parts(joints, n) };
+    if !q.iter().all(|a| a.is_finite()) {
+        return -1;
+    }
+    let Ok(pose) = chain.forward(q) else {
+        return -1;
+    };
+    let p = pose.position;
+    let r = pose.orientation.quaternion();
+    unsafe { *out = [p.x, p.y, p.z, r.w, r.i, r.j, r.k] };
+    0
+}

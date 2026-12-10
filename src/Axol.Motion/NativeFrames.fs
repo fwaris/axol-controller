@@ -65,10 +65,16 @@ module internal NativeFrames =
 
         tree, links
 
+    let private canonical =
+        System.Runtime.CompilerServices.ConditionalWeakTable<float list -> Map<string, Pose>, obj>()
+
+    let isCanonical provider =
+        provider |> Option.exists (fun f -> canonical.TryGetValue(f) |> fst)
+
     let provider robot names =
         let tree, links = tree robot names
 
-        fun (angles: float list) ->
+        let evaluate (angles: float list) =
             if angles.Length <> List.length names then
                 invalidArg "angles" "Invalid joint count"
 
@@ -88,3 +94,52 @@ module internal NativeFrames =
                 links
                 output
             |> Map.ofArray
+
+        canonical.Add(evaluate, obj ())
+        evaluate
+
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type private Vertex = { X: float; Y: float; Z: float }
+
+    [<DllImport("axol_camera", CallingConvention = CallingConvention.Cdecl)>]
+    extern int private axol_vertex_bounds(
+        Frame frame,
+        Vertex[] points,
+        unativeint count,
+        int heightOnly,
+        [<Out>] float[] bounds
+    )
+
+    let private vertices =
+        System.Runtime.CompilerServices.ConditionalWeakTable<Vec3 list, Vertex array>()
+
+    let vertexBounds heightOnly (pose: Pose) (points: Vec3 list) =
+        if points.IsEmpty then
+            invalidArg "points" "Empty geometry"
+
+        let packed =
+            vertices.GetValue(
+                points,
+                fun vs -> vs |> List.map (fun v -> { Vertex.X = v.X; Y = v.Y; Z = v.Z }) |> List.toArray
+            )
+
+        let p, q = pose.Position, pose.Orientation
+
+        let frame =
+            { Frame.X = p.X
+              Y = p.Y
+              Z = p.Z
+              W = q.W
+              I = q.X
+              J = q.Y
+              K = q.Z }
+
+        let bounds = Array.zeroCreate<float> 6
+
+        if
+            axol_vertex_bounds (frame, packed, unativeint packed.Length, (if heightOnly then 1 else 0), bounds)
+            <> 0
+        then
+            invalidArg "points" "Invalid surface geometry or link pose"
+
+        bounds

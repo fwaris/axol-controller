@@ -121,6 +121,11 @@ module PosePlanner =
             let action = input.GetProperty "action"
             let start = MotionJson.numbers 14 (input.GetProperty "start")
 
+            let transfer =
+                DefaultPose.parse (MotionJson.text (action.GetProperty "kind"))
+                |> Option.bind (fun pose ->
+                    DefaultPose.transferRoute model start pose (DefaultPose.targetForAction model action pose))
+
             let needsLift =
                 match model.MinimumTipHeight with
                 | None -> false
@@ -130,7 +135,7 @@ module PosePlanner =
 
             if (MotionJson.optional "raised_ready_policy" action).IsSome then
                 return raisedPlan options.TableReadyElbowRadPerSec model request input context token
-            elif not needsLift then
+            elif not needsLift || transfer.IsSome then
                 return! PreparationPlanner.plan options model request input context report token
             else
                 if

@@ -141,7 +141,20 @@ module MotionGeometry =
           MinimumZ = lo.Z }
 
     let boundsFromFrames (model: MotionModel) (frames: Map<string, Pose>) : SweepBounds =
-        boxesFromFrames model frames |> List.collect snd |> extrema |> sweepBounds
+        if model.RustNumerics then
+            let bounds =
+                model.Envelope
+                |> List.map (fun box -> NativeFrames.vertexBounds false frames[box.Link] box.Corners)
+
+            let minAt i =
+                bounds |> List.map (fun b -> b[i]) |> List.min
+
+            let maxAt i =
+                bounds |> List.map (fun b -> b[i]) |> List.max
+
+            sweepBounds (Geometry.v (minAt 0) (minAt 1) (minAt 2), Geometry.v (maxAt 3) (maxAt 4) (maxAt 5))
+        else
+            boxesFromFrames model frames |> List.collect snd |> extrema |> sweepBounds
 
     let bounds (model: MotionModel) (q: float list) =
         MotionModel.frames model q |> boundsFromFrames model
@@ -360,6 +373,176 @@ module MotionGeometry =
 
         MotionModel.frames model q
         |> fun frames -> checkFrames model frames reference limits table
+
+    [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    type private PlanWithScene = delegate of nativeint -> unit
+
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_with_task_scene(
+        NativeFrames.Mounted[] tree,
+        unativeint n,
+        unativeint[] links,
+        float[] limits,
+        NativePairs.Shape[] shapes,
+        unativeint ns,
+        NativePairs.BoxShape[] boxes,
+        unativeint nb,
+        NativePairs.Rule[] rules,
+        unativeint nc,
+        unativeint nr,
+        SurfaceClearance.Hull[] envelopes,
+        unativeint ne,
+        NativePairs.Point[] corners,
+        unativeint nv,
+        int[] groups,
+        SurfaceClearance.Hull[] surfaces,
+        unativeint nh,
+        NativePairs.Point[] vertices,
+        unativeint np,
+        float floor,
+        float radius,
+        float reach,
+        float uncertainty,
+        NativePairs.Rule[] repairs,
+        unativeint nrc,
+        unativeint nrr,
+        int active,
+        float reserve,
+        float[] wristOptions,
+        int iterations,
+        PlanWithScene run
+    )
+
+    let private withSdkScene (model: MotionModel) (wrist: Options) (reach, uncertainty) plan =
+        let tree, links = NativeFrames.tree model.Robot model.NativeJoints
+
+        let index name =
+            Array.findIndex ((=) name) links |> unativeint
+
+        let skeleton =
+            [| for side in [ "left"; "right" ] do
+                   for suffix in [ "s2"; "s3"; "e1"; "e2"; "w0"; "w1"; "w2"; "gripper" ] -> index (side + "_" + suffix) |]
+
+        let shapes, boxes, rules =
+            NativePairs.pack links model.Shapes model.BoxShapes (model.PairRules @ model.BoxRules)
+
+        let points = ResizeArray<NativePairs.Point>()
+
+        let hulls =
+            model.Envelope
+            |> List.map (fun box ->
+                let start = points.Count
+
+                for p in box.Corners do
+                    points.Add { X = p.X; Y = p.Y; Z = p.Z }
+
+                ({ Frame = index box.Link
+                   Offset = unativeint start
+                   Count = unativeint box.Corners.Length }
+                : SurfaceClearance.Hull))
+            |> Array.ofList
+
+        let vertices = points.ToArray()
+
+        let groups =
+            model.Envelope
+            |> List.map (fun box ->
+                let side =
+                    if box.Link.StartsWith("left_") then 1
+                    elif box.Link.StartsWith("right_") then -1
+                    else 0
+
+                if box.Link.EndsWith("_gripper") then 2 * side else side)
+            |> Array.ofList
+
+        let limits =
+            model.Limits |> Seq.collect (fun l -> [ l.Lower; l.Upper ]) |> Array.ofSeq
+
+        let surface = SurfaceClearance.taskHulls model
+
+        let repairs, nrc, mask, reserve =
+            match model.BodyRepair with
+            | None -> [||], 0, 0, 0.
+            | Some r ->
+                let _, _, repairs =
+                    NativePairs.pack links model.Shapes model.BoxShapes (r.Capsules @ r.Boxes)
+
+                let side name bit =
+                    if (MotionModel.activeRepair model name).IsSome then
+                        bit
+                    else
+                        0
+
+                repairs, r.Capsules.Length, (side "left" 1 ||| side "right" 2), r.Reserve
+
+        let mutable result = None
+        let mutable failure = None
+
+        let run =
+            PlanWithScene(fun address ->
+                try
+                    result <- Some(plan address)
+                with ex ->
+                    failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex))
+
+        let code =
+            axol_with_task_scene (
+                tree,
+                unativeint tree.Length,
+                skeleton,
+                limits,
+                shapes,
+                unativeint shapes.Length,
+                boxes,
+                unativeint boxes.Length,
+                rules,
+                unativeint model.PairRules.Length,
+                unativeint rules.Length,
+                hulls,
+                unativeint hulls.Length,
+                vertices,
+                unativeint vertices.Length,
+                groups,
+                surface.Hulls,
+                unativeint surface.Hulls.Length,
+                surface.Points,
+                unativeint surface.Points.Length,
+                Option.get (SurfaceClearance.minimum model),
+                model.SurfaceRadius,
+                reach,
+                uncertainty,
+                repairs,
+                unativeint nrc,
+                unativeint repairs.Length,
+                mask,
+                reserve,
+                [| wrist.PositionTolerance
+                   wrist.OrientationTolerance
+                   wrist.MaxStep
+                   wrist.OrientationWeight |],
+                wrist.MaxIterations,
+                run
+            )
+
+        failure |> Option.iter (fun ex -> ex.Throw())
+
+        match code, result with
+        | 0, Some value -> value
+        | _ -> invalidOp "Invalid native task scene"
+
+    let internal withTaskScene scene wrist plan =
+        match scene with
+        | Some model when
+            model.RustNumerics
+            && NativeFrames.isCanonical model.FrameProvider
+            && model.DepthScene.IsNone
+            ->
+            match MotionModel.sdkEdgeParameters model with
+            | Some parameters -> withSdkScene model wrist parameters plan
+            | None -> plan 0n
+        | _ -> plan 0n
 
     let checkPath
         (model: MotionModel)

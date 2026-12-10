@@ -17,6 +17,14 @@ module SurfaceClearance =
     let minimum (model: MotionModel) =
         model.MinimumTipHeight |> Option.map (fun h -> h + SurfacePolicy.Margin)
 
+    let private lowestVertex model frame points =
+        if model.RustNumerics then
+            (NativeFrames.vertexBounds true frame points)[2]
+        else
+            points
+            |> List.map (fun p -> (Geometry.add frame.Position (Geometry.rotate frame.Orientation p)).Z)
+            |> List.min
+
     let lowestGripper (model: MotionModel) (frames: Map<string, Pose>) =
         if
             model.Surfaces.Length <> 6
@@ -28,10 +36,7 @@ module SurfaceClearance =
         |> List.map (fun part ->
             let frame = frames[part.Link]
 
-            part.Name,
-            (part.Vertices
-             |> List.map (fun p -> (Geometry.add frame.Position (Geometry.rotate frame.Orientation p)).Z)
-             |> List.min))
+            part.Name, lowestVertex model frame part.Vertices)
         |> List.minBy snd
 
     let private minByHeight a b = if snd a <= snd b then a else b
@@ -46,9 +51,7 @@ module SurfaceClearance =
 
         let frame = frames[link]
 
-        envelope.Corners
-        |> List.map (fun point -> (Geometry.add frame.Position (Geometry.rotate frame.Orientation point)).Z)
-        |> List.min
+        lowestVertex model frame envelope.Corners
 
     let private lowestElbow model frames =
         minByHeight ("left_elbow", elbowHeight model frames "left") ("right_elbow", elbowHeight model frames "right")
@@ -61,9 +64,7 @@ module SurfaceClearance =
         let frameLow link points =
             let frame = Map.find link frames
 
-            points
-            |> List.map (fun point -> (Geometry.add frame.Position (Geometry.rotate frame.Orientation point)).Z)
-            |> List.min
+            lowestVertex model frame points
 
         let gripper = side + "_gripper"
         let hulls = model.Surfaces |> List.filter (fun part -> part.Link = gripper)
@@ -161,8 +162,247 @@ module SurfaceClearance =
                     (first, height first)
                 |> ignore
 
-    let checkFullArmPath model rows token =
-        checkPathWith fullArmLowest model rows token
+
+    [<Struct; System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)>]
+    type internal Hull =
+        { Frame: unativeint
+          Offset: unativeint
+          Count: unativeint }
+
+    [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    type private Cancel = delegate of unit -> int
+
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_check_surface_path(
+        NativeFrames.Mounted[] tree,
+        unativeint n,
+        Hull[] hulls,
+        unativeint nh,
+        NativePairs.Point[] points,
+        unativeint nv,
+        float[] path,
+        unativeint count,
+        float floor,
+        float radius,
+        int& limiting,
+        float& low,
+        Cancel cancelled
+    )
+
+    type internal HullScene =
+        { Tree: NativeFrames.Mounted array
+          Hulls: Hull array
+          Names: string array
+          Points: NativePairs.Point array }
+
+    let private hullScenes =
+        System.Runtime.CompilerServices.ConditionalWeakTable<MotionModel, HullScene>()
+
+    let private packHulls (model: MotionModel) =
+        let tree, links = NativeFrames.tree model.Robot model.NativeJoints
+        let points = ResizeArray<NativePairs.Point>()
+
+        let shape name link (vertices: Vec3 list) =
+            if vertices.IsEmpty then
+                invalidOp "Empty moving part geometry"
+
+            let index = Array.findIndex ((=) link) links
+            let offset = points.Count
+
+            for v in vertices do
+                points.Add { X = v.X; Y = v.Y; Z = v.Z }
+
+            name,
+            { Frame = unativeint index
+              Offset = unativeint offset
+              Count = unativeint vertices.Length }
+
+        let shapes =
+            [| for side in [ "left"; "right" ] do
+                   let gripper = side + "_gripper"
+                   let hulls = model.Surfaces |> List.filter (fun h -> h.Link = gripper)
+
+                   if hulls.Length <> 3 then
+                       invalidOp "Full gripper surface geometry unavailable"
+
+                   for h in hulls do
+                       yield shape h.Name h.Link h.Vertices
+
+                   let elbow =
+                       model.Envelope
+                       |> List.find (fun h -> h.Link = side + "_e2" && h.Corners.Length = 8)
+
+                   yield shape (side + "_elbow") elbow.Link elbow.Corners
+
+                   for suffix in [ "s2"; "s3"; "e1"; "w0"; "w1"; "w2" ] do
+                       let link = side + "_" + suffix
+                       let box = model.Envelope |> List.find (fun part -> part.Link = link)
+                       yield shape link link box.Corners |]
+
+        let names, hulls = Array.unzip shapes
+
+        { Tree = tree
+          Hulls = hulls
+          Names = names
+          Points = points.ToArray() }
+
+    let internal taskHulls model =
+        hullScenes.GetValue(model, fun key -> packHulls key)
+
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_scene_wrist(
+        NativeIk.ChainHandle chain,
+        float[] state,
+        unativeint offset,
+        float[] goal,
+        float[] lower,
+        float[] upper,
+        float[] settings,
+        int iterations,
+        float lift,
+        NativeFrames.Mounted[] tree,
+        unativeint count,
+        Hull[] hulls,
+        unativeint nh,
+        NativePairs.Point[] points,
+        unativeint nv,
+        float floor,
+        NativePairs.Shape[] shapes,
+        unativeint ns,
+        NativePairs.BoxShape[] boxes,
+        unativeint nb,
+        NativePairs.Rule[] rules,
+        unativeint nc,
+        unativeint nr,
+        float reserve,
+        Cancel cancel,
+        [<System.Runtime.InteropServices.Out>] float[] output
+    )
+
+    let internal fitTaskWrist
+        model
+        side
+        offset
+        chain
+        (state: float list)
+        (goal: Pose)
+        floor
+        (options: Options)
+        lift
+        (token: CancellationToken)
+        =
+        if
+            state.Length <> 14
+            || (offset, side) <> (0, "left") && (offset, side) <> (7, "right")
+        then
+            invalidArg "state" "Invalid task wrist configuration"
+
+        let scene = hullScenes.GetValue(model, fun key -> packHulls key)
+        // packHulls emits the ten calibrated shapes for each arm in profile order.
+        let hulls = if offset = 0 then scene.Hulls[..9] else scene.Hulls[10..]
+        let limits = model.Limits[offset .. offset + 6]
+        let p, r = goal.Position, goal.Orientation
+        let output = Array.zeroCreate<float> 7
+
+        let shapes, boxes, rules, capsules, reserve =
+            match MotionModel.activeRepair model side with
+            | None -> [||], [||], [||], 0, 0.
+            | Some repair ->
+                let _, links = NativeFrames.tree model.Robot model.NativeJoints
+
+                let shapes, boxes, rules =
+                    NativePairs.pack links model.Shapes model.BoxShapes (repair.Capsules @ repair.Boxes)
+
+                shapes, boxes, rules, repair.Capsules.Length, repair.Reserve
+
+        let code =
+            axol_scene_wrist (
+                NativeIk.taskHandle chain,
+                List.toArray state,
+                unativeint offset,
+                [| p.X; p.Y; p.Z; r.W; r.X; r.Y; r.Z |],
+                (limits |> List.map _.Lower |> Array.ofList),
+                (limits |> List.map _.Upper |> Array.ofList),
+                [| options.PositionTolerance
+                   options.OrientationTolerance
+                   options.MaxStep
+                   options.OrientationWeight |],
+                options.MaxIterations,
+                lift,
+                scene.Tree,
+                unativeint scene.Tree.Length,
+                hulls,
+                unativeint hulls.Length,
+                scene.Points,
+                unativeint scene.Points.Length,
+                floor,
+                shapes,
+                unativeint shapes.Length,
+                boxes,
+                unativeint boxes.Length,
+                rules,
+                unativeint capsules,
+                unativeint rules.Length,
+                reserve,
+                Cancel(fun () -> if token.IsCancellationRequested then 1 else 0),
+                output
+            )
+
+        token.ThrowIfCancellationRequested()
+
+        match code with
+        | 0 -> Some(List.ofArray output)
+        | 1 -> None
+        | _ -> invalidOp "Invalid task wrist scene"
+
+    let checkFullArmPath model (rows: float list list) (token: CancellationToken) =
+        match minimum model with
+        | None -> ()
+        | Some floor when model.RustNumerics && NativeFrames.isCanonical model.FrameProvider ->
+            token.ThrowIfCancellationRequested()
+
+            if rows.IsEmpty || rows |> List.exists (fun q -> q.Length <> 14) then
+                invalidArg "rows" "A complete 14-joint surface path is required"
+
+            let scene = hullScenes.GetValue(model, fun key -> packHulls key)
+            let mutable part = -1
+            let mutable low = 0.
+
+            let code =
+                axol_check_surface_path (
+                    scene.Tree,
+                    unativeint scene.Tree.Length,
+                    scene.Hulls,
+                    unativeint scene.Hulls.Length,
+                    scene.Points,
+                    unativeint scene.Points.Length,
+                    Array.concat (rows |> List.map List.toArray),
+                    unativeint rows.Length,
+                    floor,
+                    model.SurfaceRadius,
+                    &part,
+                    &low,
+                    Cancel(fun () -> if token.IsCancellationRequested then 1 else 0)
+                )
+
+            match code with
+            | 0 -> ()
+            | 1 ->
+                raise (
+                    SurfaceRejected
+                        { Part = scene.Names[part]
+                          Height = low
+                          Minimum = floor }
+                )
+            | 2 -> raise (OperationCanceledException(token))
+            | 3 -> invalidOp "Cannot certify scene height clearance between trajectory samples"
+            | _ -> invalidOp "Invalid full-arm surface path or collision profile"
+        | Some _ -> checkPathWith fullArmLowest model rows token
+
 
     let checkPath model rows token = checkPathWith lowest model rows token
 

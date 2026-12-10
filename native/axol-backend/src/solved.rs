@@ -86,6 +86,10 @@ fn forecast(ctx: &Value, count: usize, features: Vec<f64>) -> Result<()> {
     Ok(())
 }
 pub fn evaluate(m: &Value) -> Result<Value> {
+    evaluate_cancellable(m, &|| false)
+}
+
+pub(crate) fn evaluate_cancellable(m: &Value, cancelled: &dyn Fn() -> bool) -> Result<Value> {
     let preview = m["preview"].as_bool().ok_or("Missing preflight intent")?;
     let r = &m["request"];
     let c = &m["chunk"];
@@ -384,8 +388,9 @@ pub fn evaluate(m: &Value) -> Result<Value> {
     } else {
         num(&a["latency_budget"])?
     };
-    let timed = retime::retime(
+    let timed = retime::retime_cancellable(
         &json!({"source":src,"urdf":m["urdf"],"rows":rows,"splice":splice,"effective":effective,"lookahead":lookahead,"window":window,"travel_limit":if sequential{json!(guard("travel_mm")/1000.)}else{Value::Null}}),
+        cancelled,
     )?;
     let duration = num(&timed["duration"])? + if sequential { 1.5 } else { 0. };
     if duration > 24.0_f64.min(guard("age_s") - 1. - age - delivery) + 1e-9
@@ -401,6 +406,9 @@ pub fn evaluate(m: &Value) -> Result<Value> {
         [0.; 16]
     };
     for (i, s) in data.iter().enumerate() {
+        if i % 32 == 0 && cancelled() {
+            return Err("Planning cancelled".into());
+        }
         check_row(&s[0])?;
         if i > 0 {
             for j in (0..16).filter(|j| j % 8 != 7) {

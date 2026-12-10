@@ -67,11 +67,11 @@ def main():
                             raise ValueError("Incomplete desktop task upload")
                         accepted = accept_desktop_task(request["desktop_request"], payload, simulate)
                     timings = accepted.pop('_planner_timings', {})
-                    for source, target in (("jetson_plan_seconds", "jetson_planning_ms"),
+                    for timing_name, target in (("jetson_plan_seconds", "jetson_planning_ms"),
                                            ("robot_plan_seconds", "jetson_planning_ms"),
                                            ("robot_validation_seconds", "jetson_validation_ms")):
-                        if timings.get(source) is not None:
-                            timings[target] = timings[source] * 1000
+                        if timings.get(timing_name) is not None:
+                            timings[target] = timings[timing_name] * 1000
                     response = dict(ok=True, request_id=request_id, plan=accepted, timings=timings)
                 response["worker_seconds"] = time.perf_counter() - began
             except Exception as error:

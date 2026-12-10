@@ -24,89 +24,98 @@ module CartesianActions =
     [<Literal>]
     let Contract = "axol_cartesian_tools_v1"
 
-    let private unit name value =
-        let magnitude = Geometry.norm value
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_decode_tools(float[] row, [<System.Runtime.InteropServices.Out>] float[] output)
 
-        if magnitude < 1e-8 || not (Double.IsFinite magnitude) then
-            invalidArg name "Degenerate rotation column"
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_encode_tools(float[] row, [<System.Runtime.InteropServices.Out>] float[] output)
 
-        Geometry.scale (1. / magnitude) value
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_compose_tools(
+        float[] anchor,
+        float[] target,
+        int relative,
+        [<System.Runtime.InteropServices.Out>] float[] output
+    )
 
-    let private rotation (values: float list) : Quaternion =
-        let x = unit "rotation" (Geometry.v values[0] values[1] values[2])
-        let rawY = Geometry.v values[3] values[4] values[5]
-        let dot = x.X * rawY.X + x.Y * rawY.Y + x.Z * rawY.Z
-        let y = unit "rotation" (Geometry.subtract rawY (Geometry.scale dot x))
-        let z = Geometry.cross x y
-        // Stable matrix-to-quaternion conversion; the 6D values are columns.
-        let w, a, b, c =
-            if x.X + y.Y + z.Z > 0. then
-                let s = 2. * sqrt (1. + x.X + y.Y + z.Z)
-                s / 4., (y.Z - z.Y) / s, (z.X - x.Z) / s, (x.Y - y.X) / s
-            elif x.X > y.Y && x.X > z.Z then
-                let s = 2. * sqrt (1. + x.X - y.Y - z.Z)
-                (y.Z - z.Y) / s, s / 4., (y.X + x.Y) / s, (z.X + x.Z) / s
-            elif y.Y > z.Z then
-                let s = 2. * sqrt (1. + y.Y - x.X - z.Z)
-                (z.X - x.Z) / s, (y.X + x.Y) / s, s / 4., (z.Y + y.Z) / s
-            else
-                let s = 2. * sqrt (1. + z.Z - x.X - y.Y)
-                (x.Y - y.X) / s, (z.X + x.Z) / s, (z.Y + y.Z) / s, s / 4.
+    let internal pack (value: DualToolAction) =
+        [| for tool in [ value.Left; value.Right ] do
+               let p, q = tool.Pose.Position, tool.Pose.Orientation
+               yield! [| p.X; p.Y; p.Z; q.W; q.X; q.Y; q.Z; tool.Jaw |] |]
 
-        let length = sqrt (w * w + a * a + b * b + c * c)
+    let private unpack (v: float array) =
+        let tool i =
+            { Pose =
+                { Position = Geometry.v v[i] v[i + 1] v[i + 2]
+                  Orientation =
+                    { W = v[i + 3]
+                      X = v[i + 4]
+                      Y = v[i + 5]
+                      Z = v[i + 6] } }
+              Jaw = v[i + 7] }
 
-        { W = w / length
-          X = a / length
-          Y = b / length
-          Z = c / length }
+        { Left = tool 0; Right = tool 8 }
 
-    let private readTool (values: float list) : ToolAction =
-        { Pose =
-            { Position = Geometry.v values[0] values[1] values[2]
-              Orientation = rotation values[3..8] }
-          Jaw = values[9] }
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_task_targets(
+        float[] anchor,
+        float[] rows,
+        [<System.Runtime.InteropServices.Out>] float[] output,
+        int& failed
+    )
+
+    let internal taskTargets anchor (source: System.Text.Json.JsonElement) =
+        if source.GetArrayLength() <> 32 then
+            invalidOp "Expected 32 Cartesian source rows"
+
+        let rows =
+            source.EnumerateArray() |> Seq.collect (MotionJson.numbers 20) |> Seq.toArray
+
+        let output = Array.zeroCreate<float> (32 * 16)
+        let mutable failed = 0
+
+        match axol_task_targets (pack anchor, rows, output, &failed) with
+        | 0 -> output
+        | 1 -> invalidOp $"Cosmos row {failed}: Degenerate rotation column (Parameter 'rotation')"
+        | _ -> invalidOp $"Cosmos row {failed}: Invalid Cartesian tool action"
 
     let decode (values: float list) : Result<DualToolAction, string> =
-        if values.Length <> 20 || not (List.forall Double.IsFinite values) then
+        if values.Length <> 20 then
             Error "Cartesian action requires twenty finite values"
         else
-            try
-                Ok
-                    { Left = readTool values[0..9]
-                      Right = readTool values[10..19] }
-            with :? ArgumentException as error ->
-                Error error.Message
+            let output = Array.zeroCreate<float> 16
 
-    let private writeTool (value: ToolAction) =
-        let p = value.Pose.Position
-        let x = Geometry.rotate value.Pose.Orientation (Geometry.v 1. 0. 0.)
-        let y = Geometry.rotate value.Pose.Orientation (Geometry.v 0. 1. 0.)
-        [ p.X; p.Y; p.Z; x.X; x.Y; x.Z; y.X; y.Y; y.Z; value.Jaw ]
+            match axol_decode_tools (List.toArray values, output) with
+            | 0 -> Ok(unpack output)
+            | 1 -> Error "Degenerate rotation column (Parameter 'rotation')"
+            | _ -> Error "Cartesian action requires twenty finite values"
 
-    let encode (value: DualToolAction) : float list =
-        writeTool value.Left @ writeTool value.Right
+    let encode value =
+        let output = Array.zeroCreate<float> 20
 
-    let private inverse (pose: Pose) : Pose =
-        let orientation = Geometry.conjugate pose.Orientation
+        if axol_encode_tools (pack value, output) <> 0 then
+            invalidArg "value" "Invalid Cartesian tool pose"
 
-        { Orientation = orientation
-          Position = Geometry.rotate orientation (Geometry.scale -1. pose.Position) }
+        Array.toList output
 
-    let relative (anchor: DualToolAction) (target: DualToolAction) : DualToolAction =
-        { Left =
-            { target.Left with
-                Pose = Geometry.compose (inverse anchor.Left.Pose) target.Left.Pose }
-          Right =
-            { target.Right with
-                Pose = Geometry.compose (inverse anchor.Right.Pose) target.Right.Pose } }
+    let private compose relative anchor target =
+        let output = Array.zeroCreate<float> 16
 
-    let absolute (anchor: DualToolAction) (target: DualToolAction) : DualToolAction =
-        { Left =
-            { target.Left with
-                Pose = Geometry.compose anchor.Left.Pose target.Left.Pose }
-          Right =
-            { target.Right with
-                Pose = Geometry.compose anchor.Right.Pose target.Right.Pose } }
+        if axol_compose_tools (pack anchor, pack target, relative, output) <> 0 then
+            invalidArg "target" "Invalid Cartesian tool pose"
+
+        unpack output
+
+    let relative anchor target = compose 1 anchor target
+    let absolute anchor target = compose 0 anchor target
 
     let measured (model: MotionModel) (native: float list) : Result<DualToolAction, string> =
         if native.Length <> 16 || not (List.forall Double.IsFinite native) then

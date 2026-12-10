@@ -1,7 +1,6 @@
 mod basic;
 mod preview;
-mod retime;
-mod solved;
+use axol_camera::{retime, solved};
 
 use fsik::{
     geometry::{Chain, Vec3},

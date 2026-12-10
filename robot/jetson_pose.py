@@ -9,7 +9,7 @@ import numpy as np
 
 from arm_model import RATE, vector
 from native_actions import LINKS
-from preparation_geometry import DEFAULT_PROFILES, scene_default_pose_target
+from preparation_geometry import DEFAULT_PROFILES, DEFAULT_DESTINATIONS, asset, default_pose_target, scene_default_pose_target
 from preparation_kinematics import all_tips, transforms, tips
 
 
@@ -77,6 +77,35 @@ def trajectory(model, start, goal, limits):
                 process.kill()
 
 
+def transfer_points(model, start, goal, profile):
+    calibration = asset("training_ready_pose.json", model.id).get("vr_table_routes", {}).get(model.id)
+    if calibration:
+        vr_profile = DEFAULT_DESTINATIONS["vr_ready"]
+        vr = default_pose_target(vr_profile, model.id)
+        via = [vector(q, 14) for q in calibration["waypoints"]]
+        endpoints = [vector(q, 14) for q in calibration["table_endpoints"]]
+        if (profile != vr_profile and any(np.array_equal(goal, q) for q in endpoints)
+                and np.max(np.abs(start - vr)) <= np.deg2rad(calibration["near_vr_degrees"])):
+            return [start] + ([] if np.array_equal(start, vr) else [vr]) + via + [goal]
+        if profile == vr_profile and any(np.max(np.abs(start - q)) <= np.deg2rad(
+                calibration["near_table_degrees"]) for q in endpoints):
+            return [start, *reversed(via), goal]
+    return [start, goal]
+
+
+def named_trajectory(model, start, goal, profile, limits):
+    points = transfer_points(model, start, goal, profile)
+    parts, stages = [], []
+    for a, b in zip(points, points[1:]):
+        path, ends = trajectory(model, a, b, limits)
+        offset = stages[-1] if stages else 0.
+        stages.extend(offset + end for end in ends)
+        if stages[-1] + .2 * (len(stages) - 1) > 600. + 1e-8:
+            raise ValueError("Named transfer exceeds the total duration limit")
+        parts.append(path[1:] if parts else path)
+    return np.vstack(parts), stages
+
+
 def named_pose(request, simulate, limits):
     from app_motion_bridge import accept_plan, digest
     from app_motion_model import collision_context, model_bundle
@@ -92,7 +121,7 @@ def named_pose(request, simulate, limits):
     start, adjustments = model.planning_pose(vector(request["start"], 14), "start")
     goal = scene_default_pose_target(profile, model, action)
     model.validate(goal)
-    path, stages = trajectory(model, start, goal, limits)
+    path, stages = named_trajectory(model, start, goal, profile, limits)
     sample = path[np.rint(np.linspace(0, len(path)-1, 33)).astype(int)]
     frames = transforms(model, sample)
     hands = tips(frames)

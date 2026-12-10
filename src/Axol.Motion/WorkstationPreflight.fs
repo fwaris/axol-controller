@@ -144,6 +144,151 @@ module WorkstationPreflight =
                             invalidOp $"Arm/table clearance below 35 mm at sample {i}"
 
 
+    [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    type private Cancel = delegate of unit -> int
+
+    [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    type private Reply = delegate of nativeint * unativeint -> unit
+
+    [<System.Runtime.InteropServices.DllImport("axol_camera",
+                                               CallingConvention =
+                                                   System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    extern int private axol_preflight_task(
+        byte[] request,
+        unativeint length,
+        NativeFrames.Mounted[] tree,
+        unativeint n,
+        unativeint[] links,
+        SurfaceClearance.Hull[] hulls,
+        unativeint nh,
+        NativePairs.Point[] points,
+        unativeint nv,
+        NativePairs.Shape[] shapes,
+        unativeint ns,
+        NativePairs.BoxShape[] boxes,
+        unativeint nb,
+        NativePairs.Rule[] rules,
+        unativeint nc,
+        unativeint nr,
+        float surfaceRadius,
+        float radius,
+        float margin,
+        float pathReserve,
+        Cancel cancel,
+        Reply reply
+    )
+
+    let private taskScene model =
+        let _, links = NativeFrames.tree model.Robot model.NativeJoints
+
+        let indices =
+            [| for side in [ "left"; "right" ] do
+                   for suffix in [ "s2"; "s3"; "e1"; "e2"; "w0"; "w1"; "w2"; "gripper" ] ->
+                       Array.findIndex ((=) (side + "_" + suffix)) links |> unativeint |]
+
+        let shapes, boxes, rules =
+            NativePairs.pack links model.Shapes model.BoxShapes (model.PairRules @ model.BoxRules)
+
+        let hull = SurfaceClearance.taskHulls model
+
+        let radius =
+            0.5
+            + (Model.jointDefinitions model.Robot
+               |> Seq.sumBy (fun j -> FsIK.Geometry.norm j.Origin.Position))
+
+        System.Func<byte array, CancellationToken, JsonElement>(fun request token ->
+            let mutable bytes = Array.empty<byte>
+
+            let reply =
+                Reply(fun address count ->
+                    if count <= 65536un then
+                        bytes <- Array.zeroCreate (int count)
+                        System.Runtime.InteropServices.Marshal.Copy(address, bytes, 0, bytes.Length))
+
+            let code =
+                axol_preflight_task (
+                    request,
+                    unativeint request.Length,
+                    hull.Tree,
+                    unativeint hull.Tree.Length,
+                    indices,
+                    hull.Hulls,
+                    unativeint hull.Hulls.Length,
+                    hull.Points,
+                    unativeint hull.Points.Length,
+                    shapes,
+                    unativeint shapes.Length,
+                    boxes,
+                    unativeint boxes.Length,
+                    rules,
+                    unativeint model.PairRules.Length,
+                    unativeint rules.Length,
+                    model.SurfaceRadius,
+                    radius,
+                    SurfacePolicy.Margin,
+                    TaskSurfaceRetarget.pathReserve,
+                    Cancel(fun () -> if token.IsCancellationRequested then 1 else 0),
+                    reply
+                )
+
+            token.ThrowIfCancellationRequested()
+
+            if code <> 0 || bytes.Length = 0 then
+                invalidOp "Invalid workstation Rust preflight request or response"
+
+            use doc = JsonDocument.Parse(bytes)
+            let r = doc.RootElement
+
+            let num key =
+                MotionJson.number (r.GetProperty(key: string))
+
+            match MotionJson.optional "kind" r |> Option.map MotionJson.text with
+            | Some("surface" | "terminal" as kind) ->
+                let part = hull.Names[r.GetProperty("part").GetInt32()]
+                let low, required = num "low", num "required"
+
+                let why =
+                    if kind = "terminal" then
+                        $"Terminal clearance: {part} reaches {low:F6} m; requires {required:F6} m"
+                    else
+                        SurfaceClearance.describe
+                            { Part = part
+                              Height = low
+                              Minimum = required }
+
+                JsonSerializer.SerializeToElement {| rejected = why |}
+            | Some "body" ->
+                let index = r.GetProperty("rule").GetInt32()
+                let first = model.ShapeNames[rules[index].First]
+
+                let second =
+                    if index < model.PairRules.Length then
+                        model.ShapeNames[rules[index].Second]
+                    else
+                        model.BoxShapes[rules[index].Second].Name
+
+                JsonSerializer.SerializeToElement
+                    {| first = first
+                       second = second
+                       sample = r.GetProperty("sample").GetInt32()
+                       distance = num "distance"
+                       required = num "required"
+                       reserve = num "reserve" |}
+            | None -> r.Clone()
+            | _ -> invalidOp "Unknown Rust trajectory verdict")
+
+    let private taskScenes =
+        System.Runtime.CompilerServices.ConditionalWeakTable<
+            MotionModel,
+            System.Func<byte array, CancellationToken, JsonElement>
+         >()
+
+    let nativeTaskScene model =
+        model.RustNumerics && NativeFrames.isCanonical model.FrameProvider
+
+    let checkSolvedTask model message token =
+        taskScenes.GetValue(model, fun key -> taskScene key).Invoke(message, token)
+
     let private validateRest model (rows: JsonElement) token =
         let measure q =
             MotionModel.collisionMeasurements model (MotionModel.frames model (MotionJson.numbers 14 q))

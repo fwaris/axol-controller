@@ -330,8 +330,13 @@ module PreparationPlanner =
             if goals.IsEmpty then
                 invalidOp "No forward-fold carry endpoint satisfies this model's posture requirements."
 
+            let corridor =
+                destination
+                |> Option.bind (fun pose -> DefaultPose.transferRoute model start pose goals.Head)
+
             let liftFirst =
-                (destination |> Option.exists DefaultPose.isTable)
+                corridor.IsNone
+                && (destination |> Option.exists DefaultPose.isTable)
                 && TableReadyLift.requiresRetraction model start (List.exactlyOne goals)
 
             let startBounds = MotionGeometry.bounds model start
@@ -435,7 +440,9 @@ module PreparationPlanner =
             let tryCandidate (points, limits) =
                 try
                     let points, corrected, maximumLift =
-                        if liftFirst then
+                        if corridor.IsSome then
+                            points, 0, 0.
+                        elif liftFirst then
                             TableReadyLift.checkWaypoints model points TableReadyLift.liftWaypoint token
                             points, 0, 0.
                         else
@@ -610,7 +617,10 @@ module PreparationPlanner =
 
                 let! selectedRoutes =
                     async {
-                        if not liftFirst then
+                        if corridor.IsSome then
+                            emit "Checking sideways VR–Table ready transfer" 0 1
+                            return [ corridor.Value, limitsFor goals.Head ]
+                        elif not liftFirst then
                             return routes
                         else
                             emit "Lifting arms before moving to Table ready" 0 8
@@ -671,6 +681,9 @@ module PreparationPlanner =
                     // Reserve part of the full-path validation budget for lift retargeting.
                     let! _ = evaluateUpTo (if liftFirst then 4 else 8) remaining
                     ()
+
+                if corridor.IsSome && accepted.IsEmpty then
+                    invalidOp ("Sideways VR–Table ready transfer rejected. " + String.concat "; " errors)
 
                 if liftFirst && accepted.IsEmpty && fullyChecked < 8 then
                     emit "Checking retargeted elbow lifts" 0 1
